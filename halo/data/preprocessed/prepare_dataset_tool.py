@@ -1,6 +1,7 @@
 """The offline preparation tool's run around the bake, behind ``scripts/before_training/prepare_dataset.py``:
 arguments, input, staging and the publish to a local path, S3 or the Hub."""
 
+import concurrent.futures
 import contextlib
 import hashlib
 import logging
@@ -111,7 +112,7 @@ def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     logger.info(f"Loading dataset from {args.input}")
 
-    dataset = load_dataset_from_source(args.input)
+    dataset = load_dataset_from_source(args.input, in_memory_parquet=True)
 
     if isinstance(dataset, Dataset):
         if args.test_size:
@@ -344,8 +345,11 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-        dataset = load_input_dataset(args)
+        load_model_fn = load_vlm_processor if config.is_vlm else load_tokenizer
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            m_fut = pool.submit(load_model_fn, config)
+            d_fut = pool.submit(load_input_dataset, args)
+            tokenizer_or_processor, dataset = m_fut.result(), d_fut.result()
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)
