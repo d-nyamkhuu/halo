@@ -206,6 +206,7 @@ class _CountingSort(torch.autograd.Function):
         offs = cu_seqlens[1:]
         ctx.save_for_backward(dest)
         ctx.weights_shape = weights.shape
+        ctx.all_local = counts is None
         ctx.mark_non_differentiable(sorted_token_idx, sorted_expert_ids, offs, inv_map, cu_seqlens)
         # The integer outputs take no gradient; materialized, each would cost a zero-fill in every backward.
         ctx.set_materialize_grads(False)
@@ -216,9 +217,10 @@ class _CountingSort(torch.autograd.Function):
         if sorted_weights_grad is None:
             return None, None, None, None
         (dest,) = ctx.saved_tensors
-        # The zero padded on at n_valid is every non-local slot's gradient. gather, as index_select takes a separate
-        # kernel for an index of up to 16 rows: one kernel at every receive size, loaded by the warm-up.
-        grad = F.pad(sorted_weights_grad, (0, 1)).gather(0, dest)
+        # At ep_size 1 every slot is local (verified by ok), so dest never indexes the sentinel at n_valid.
+        # Under EP>1 the zero padded on at n_valid is every non-local slot's gradient.
+        src = sorted_weights_grad if ctx.all_local else F.pad(sorted_weights_grad, (0, 1))
+        grad = src.gather(0, dest)
         return grad.view(ctx.weights_shape), None, None, None
 
 
