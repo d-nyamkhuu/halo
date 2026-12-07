@@ -12,7 +12,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from transformers import NemotronHConfig, NemotronHForCausalLM
-from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHMoE
+from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHMoE, NemotronHTopkRouter
 from trl.trainer.utils import selective_log_softmax
 
 from halo.checkpoint.parallel.ep import _reject_unmergeable_hub_keys
@@ -39,7 +39,7 @@ from tests.common.checkpoint_io import safetensors_state_dict
 from tests.common.ep_reference import stores_expert_tp_split_experts, zero_filled_expert_banks
 from tests.common.ep_stubs import stubbed_rank_ep_layer
 from tests.common.models import NEMOTRON_H_RELEASE_TEXT_CONFIG, TINY_NEMOTRON_H_CONFIG
-from tests.common.nemotron_h import wire_width_checks
+from tests.common.nemotron_h import nemotron_h_lightning_config, wire_width_checks
 from tests.common.parallelism import single_process_ep_config
 from tests.common.rosters import ep_layer_class_by_model_type
 from tests.common.tiny_models import (
@@ -277,6 +277,44 @@ def test_the_gate_weights_are_the_routers_own_in_fp32():
     bf16_scores = in_bf16.float().sigmoid().gather(1, indices)
     scale = layer.routed_scaling_factor
     assert not torch.equal(scale * bf16_scores / (bf16_scores.sum(-1, keepdim=True) + 1e-20), router_weights)
+
+
+def test_router_projection_keeps_the_fp32_gradient_of_the_logits():
+    _, layer = _wrapped_block(torch.bfloat16)
+    flat = _tokens(torch.bfloat16).reshape(-1, H).requires_grad_()
+    weight = layer.gate.weight
+    logits = layer._router_logits(flat)
+    stock = torch.nn.functional.linear(flat.float(), weight.float())
+    grad = torch.randn(stock.shape, generator=torch.Generator().manual_seed(27))
+    ours = torch.autograd.grad(logits, (flat, weight), grad)
+    expected = torch.autograd.grad(stock, (flat, weight), grad)
+    assert logits.dtype == torch.float32 and torch.equal(logits, stock)
+    for value, reference in zip(ours, expected, strict=True):
+        assert torch.equal(value, reference)
+
+
+def test_lightning_router_selects_the_release_top_six_with_fp32_bias():
+    config = NemotronHConfig(**nemotron_h_lightning_config())
+    torch.manual_seed(175)
+    _, layer = _wrapped_block(torch.bfloat16)
+    layer.gate = NemotronHTopkRouter(config).to(torch.bfloat16)
+    with torch.no_grad():
+        layer.gate.weight.normal_(std=0.018)
+        layer.gate.e_score_correction_bias = torch.linspace(42.0, 42.125, config.n_routed_experts)
+    layer.top_k = config.num_experts_per_tok
+    layer.routed_scaling_factor = config.routed_scaling_factor
+    flat = torch.randn(8, config.hidden_size, dtype=torch.bfloat16, requires_grad=True)
+    _, reference_weights, reference_ids = layer.gate(flat)
+    ids, weights = layer._route_hidden_states(flat)
+    assert ids.shape == (8, 6) and torch.equal(ids, reference_ids)
+    assert torch.equal(weights, reference_weights)
+    probe = torch.randn_like(weights)
+    for grad, ref in zip(
+        torch.autograd.grad(weights, (flat, layer.gate.weight), probe),
+        torch.autograd.grad(reference_weights, (flat, layer.gate.weight), probe),
+        strict=True,
+    ):
+        assert torch.equal(grad, ref)
 
 
 def test_the_router_module_never_runs(monkeypatch):

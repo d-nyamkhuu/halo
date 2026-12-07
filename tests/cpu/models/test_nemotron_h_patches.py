@@ -31,8 +31,10 @@ from halo.models.families.nemotron_h import (
     UPSTREAM_MAMBA2_MIXER_FORWARD,
     UPSTREAM_MAMBA2_MIXER_INIT,
     UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED,
+    UPSTREAM_NEMOTRON_MLP_FORWARD,
     UPSTREAM_PEFT_MAMBA_TARGET_CHECK,
     UPSTREAM_RADIO_LAYER_SCALE_INIT,
+    UPSTREAM_RMSNORM_GATED_FORWARD,
     apply_nemotron_h_patches,
 )
 from halo.models.segment_markers import reject_pipeline_packed_rows, segment_markers_for
@@ -51,6 +53,8 @@ _STOCK_ATTRIBUTES = {
     (nemotron_modeling, "mamba2_split_conv1d_scan_combined"): UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED,
     (_MIXER, "__init__"): UPSTREAM_MAMBA2_MIXER_INIT,
     (_MIXER, "forward"): UPSTREAM_MAMBA2_MIXER_FORWARD,
+    (nemotron_modeling.NemotronHRMSNormGated, "forward"): UPSTREAM_RMSNORM_GATED_FORWARD,
+    (nemotron_modeling.NemotronHMLP, "forward"): UPSTREAM_NEMOTRON_MLP_FORWARD,
     (_SCALE, "__init__"): UPSTREAM_RADIO_LAYER_SCALE_INIT,
     (peft_tuners_utils, "_check_lora_target_modules_mamba"): UPSTREAM_PEFT_MAMBA_TARGET_CHECK,
 }
@@ -753,6 +757,96 @@ def test_the_accessors_tie_nothing_and_change_no_saved_key(tmp_path, monkeypatch
     stock_keys = load_file(tmp_path / "stock" / "model.safetensors")
     assert patched.keys() == stock_keys.keys()
     assert "language_model.lm_head.weight" in patched
+
+
+def test_shared_mlp_patch_routes_relu2_cuda_through_squared_relu(patched, monkeypatch):
+    config = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
+    mlp = nemotron_modeling.NemotronHMLP(config)
+    calls: list[str] = []
+    monkeypatch.setattr(nemotron_h, "squared_relu", lambda t: calls.append("squared_relu") or t.relu().square())
+    x_cpu = torch.randn(2, 4, config.hidden_size)
+    out_cpu = mlp(x_cpu)
+    assert calls == []
+
+    class _StubModule(torch.nn.Module):
+        def __init__(self, fn):
+            super().__init__()
+            self._fn = fn
+
+        def forward(self, x):
+            return self._fn(x)
+
+    fake_cuda = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16)
+    monkeypatch.setattr(mlp, "up_proj", _StubModule(lambda _: fake_cuda))
+    monkeypatch.setattr(mlp, "down_proj", _StubModule(lambda t: t))
+    monkeypatch.setattr(nemotron_h, "squared_relu", lambda t: calls.append("cuda_squared_relu") or t)
+    assert mlp(fake_cuda) is fake_cuda
+    assert calls == ["cuda_squared_relu"]
+    assert out_cpu.shape == x_cpu.shape
+
+
+def test_conv_scan_falls_back_when_conv_has_hooks(patched, monkeypatch):
+    """M9: module or global hooks on conv1d must disable the direct conv-scan bypass and run the module call."""
+    model = _crossing_model().train()
+    mixer = model.model.layers[0].mixer
+    bf16_mixer = _crossing_model().train().to(torch.bfloat16).model.layers[0].mixer
+    assert nemotron_h._uses_conv_scan(bf16_mixer) is True
+
+    class _CudaBf16View(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    probe = torch.zeros(1, 4, bf16_mixer.hidden_size, dtype=torch.bfloat16).as_subclass(_CudaBf16View)
+    assert nemotron_h._supports_conv_scan_inputs(bf16_mixer, probe, None) is True
+
+    # Each local and global hook type must disable _uses_conv_scan and _supports_conv_scan_inputs.
+    for register in (
+        lambda: bf16_mixer.conv1d.register_forward_hook(lambda *_a: None),
+        lambda: bf16_mixer.conv1d.register_forward_pre_hook(lambda *_a: None),
+        lambda: bf16_mixer.conv1d.register_full_backward_hook(lambda *_a: None),
+        lambda: bf16_mixer.conv1d.register_full_backward_pre_hook(lambda *_a: None),
+        lambda: torch.nn.modules.module.register_module_forward_hook(lambda *_a: None),
+        lambda: torch.nn.modules.module.register_module_forward_pre_hook(lambda *_a: None),
+        lambda: torch.nn.modules.module.register_module_full_backward_hook(lambda *_a: None),
+        lambda: torch.nn.modules.module.register_module_full_backward_pre_hook(lambda *_a: None),
+    ):
+        handle = register()
+        try:
+            assert nemotron_h._uses_conv_scan(bf16_mixer) is False
+            assert nemotron_h._supports_conv_scan_inputs(bf16_mixer, probe, None) is False
+        finally:
+            handle.remove()
+    assert nemotron_h._uses_conv_scan(bf16_mixer) is True
+
+    # Without hooks, a CUDA+bf16 training input enters _conv_scan_training; with a hook on conv1d, it bypasses
+    # _conv_scan_training and falls back to upstream's original_forward.
+    seen: list[str] = []
+    monkeypatch.setattr(nemotron_h, "_conv_scan_training", lambda *_a, **_k: seen.append("conv_scan") or probe)
+    assert bf16_mixer(probe) is probe
+    assert seen == ["conv_scan"]
+
+    # End-to-end parity: a hooked conv1d skips _conv_scan_training and matches the unhooked mixer output and gradients.
+    hidden = torch.randn(1, 12, mixer.hidden_size, generator=torch.Generator().manual_seed(_SEED))
+    ref_in = hidden.clone().requires_grad_(True)
+    ref_out = mixer(ref_in)
+    ref_grads = torch.autograd.grad(ref_out.pow(2).sum(), [ref_in, *mixer.parameters()])
+
+    h_fwd = mixer.conv1d.register_forward_hook(lambda *_a: None)
+    h_bwd = mixer.conv1d.register_full_backward_hook(lambda *_a: None)
+    try:
+        assert nemotron_h._uses_conv_scan(mixer) is False
+        hooked_in = hidden.clone().requires_grad_(True)
+        hooked_out = mixer(hooked_in)
+        hooked_grads = torch.autograd.grad(hooked_out.pow(2).sum(), [hooked_in, *mixer.parameters()])
+    finally:
+        h_fwd.remove()
+        h_bwd.remove()
+
+    assert seen == ["conv_scan"]
+    assert _rel(hooked_out, ref_out) < _EXACT
+    for got, want in zip(hooked_grads, ref_grads, strict=True):
+        assert _rel(got, want) < _EXACT
 
 
 if __name__ == "__main__":

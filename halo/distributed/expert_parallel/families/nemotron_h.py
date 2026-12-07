@@ -6,9 +6,11 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
+from transformers.activations import ReLUSquaredActivation
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.fp32_matmul import linear_fp32
+from halo.kernels.squared_relu import squared_relu
 from halo.models.moe.family_specs import NEMOTRON_H
 
 
@@ -32,6 +34,8 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         super()._adopt_expert_compute(original_layer, experts)
         self.fc1_latent_proj = original_layer.fc1_latent_proj
         self.fc2_latent_proj = original_layer.fc2_latent_proj
+        # Only these EP layouts warm the activation before expert compute.
+        self._squared_relu = (self._use_grouped_mm or self.ep_size > 1) and type(self.act_fn) is ReLUSquaredActivation
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
         start, end = self._local_expert_range(weights_already_sharded)
@@ -43,7 +47,10 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         self.down_proj = nn.Parameter(down.transpose(1, 2).contiguous())
 
     def _expert_activation(self, tokens: torch.Tensor) -> torch.Tensor:
-        """Autocast off: its relu2 squares, which autocast returns in fp32, and ``grouped_mm`` casts nothing back."""
+        """Autocast off: its relu2 squares, which autocast returns in fp32, and ``grouped_mm`` casts nothing back. On
+        CUDA relu2 runs one kernel each way, bit for bit the eager form's."""
+        if self._squared_relu and tokens.is_cuda and tokens.dtype in (torch.float32, torch.bfloat16, torch.float16):
+            return squared_relu(tokens)
         with torch.amp.autocast("cuda", enabled=False):
             return self.act_fn(tokens)
 
@@ -57,9 +64,8 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         return self._expert_activation(gate_up)
 
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
-        """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them."""
-        with torch.amp.autocast("cuda", enabled=False):
-            return F.linear(flat.float(), self.gate.weight.float())
+        """Use the native fp32 router projection and save the original inputs for backward."""
+        return linear_fp32(flat, self.gate.weight)
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
