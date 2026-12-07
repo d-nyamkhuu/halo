@@ -3,6 +3,7 @@
 
 import logging
 
+import pyarrow.compute as pc
 from trl import SFTConfig
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
@@ -175,6 +176,21 @@ def _packs_rows(sft_config, metadata) -> bool:
     """A pre-processed corpus as it was baked, since offline-packed rows still need the packing collator's per-document
     position_ids; a raw one as ``packing`` says."""
     return metadata.packed if metadata is not None else sft_config.packing
+
+
+def _has_uniform_max_length_rows(train_dataset, max_length: int | None) -> bool:
+    """Whether every pre-tokenized row in ``train_dataset`` has exact length ``max_length`` (fixed-length corpora such
+    as joined reference benchmarks have uniform micro-batch footprints even when ``metadata.packed`` is false).
+    Returns ``False`` for indexed views (``_indices is not None``) so unselected backing rows are never misread."""
+    if max_length is None or max_length <= 0 or train_dataset is None:
+        return False
+    if getattr(train_dataset, "_indices", None) is not None:
+        return False
+    table = getattr(train_dataset, "data", None)
+    if table is None or "input_ids" not in getattr(table, "column_names", ()) or table.num_rows == 0:
+        return False
+    bounds = pc.min_max(pc.list_value_length(table.column("input_ids"))).as_py()
+    return bounds is not None and bounds["min"] == bounds["max"] == max_length
 
 
 def _flat_text_collator(
@@ -510,6 +526,7 @@ def main():
         context,
         generate_callback=generate_callback,
         packed_rows=_packs_rows(sft_config, metadata),
+        uniform_length_rows=_has_uniform_max_length_rows(train_dataset, sft_config.max_length),
         multimodal_rows=is_vlm,
     )
     if token_run:

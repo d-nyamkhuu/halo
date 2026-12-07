@@ -415,6 +415,25 @@ def test_each_refusal_fires_alone(change):
     assert "Set gradient_checkpointing_plan: off" in str(refusal.value)
 
 
+def test_looped_layers_with_layer_passes_are_accepted_and_priced_per_pass():
+    looped = dataclasses.replace(_CLEAN, num_layers=6, looped_layers=True, layer_passes=(1, 4, 4, 4, 4, 1))
+    assert refusal_reasons(looped) == []
+    step = _memory(
+        peak=1000,
+        head_phase_peak=900,
+        backward_peak=950,
+        layer_recompute_bytes=110,
+        layer_input_bytes=10,
+        reserved_peak=1000,
+        non_torch_bytes=0,
+    )
+    # 18 total passes when checkpointing is off: extra = 18 * (110 - 10) = 1800 -> head_phase = 2700.
+    assert predict_peak(step, 6, CHECKPOINTING_OFF, looped.layer_passes) == 2700
+    # every_n_layers=2 checkpoints indices 0, 2, 4 (passes 1+4+4=9); unchecked indices 1, 3, 5 hold 4+4+1=9 passes.
+    assert predict_peak(step, 6, 2, looped.layer_passes) == 1850
+    assert resolve_policy(step, 6, 2000, layer_passes=looped.layer_passes) == (2, 1850)
+
+
 def _consensus_worker(rank: int, out_dir: str):
     # Routing skew: each rank's hot-rank receive count, hence its readings, differs.
     local = _memory(
@@ -678,11 +697,29 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
         "pipeline": build(
             sft(packing=True), parallelism_config=ParallelismConfig(pp_size=2, world_size=4, gpus_per_node=2)
         ),
-        "loops": build(sft(packing=True), model=tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])),
     }
     for word, context in refused.items():
         reasons = refusal_reasons(context)
         assert len(reasons) == 1 and word in reasons[0], (word, reasons)
+    # Looped models (Inkling-2-Mini) are accepted once layer_passes covers every layer, and refused without it.
+    looped = build(sft(packing=True), model=tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]))
+    assert refusal_reasons(looped) == [] and len(looped.layer_passes) == looped.num_layers
+    assert any(p > 1 for p in looped.layer_passes)
+    missing_passes = dataclasses.replace(looped, layer_passes=())
+    assert len(refusal_reasons(missing_passes)) == 1 and "loops" in refusal_reasons(missing_passes)[0]
+    # predict_peak charges every unchecked pass of a looped layer.
+    step = StepMemory(
+        peak=100,
+        head_phase_peak=80,
+        backward_peak=90,
+        layer_recompute_bytes=10,
+        layer_input_bytes=2,
+        reserved_peak=100,
+        non_torch_bytes=0,
+    )
+    assert predict_peak(step, 4, CHECKPOINTING_OFF, (1, 3, 3, 1)) > predict_peak(
+        step, 4, CHECKPOINTING_OFF, (1, 1, 1, 1)
+    )
 
 
 def _callback_worker(rank: int, out_dir: str, budget_case: str):
@@ -862,6 +899,9 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
         mock.patch.object(script_entry, "configure_moe_balancing", return_value="none"),
         mock.patch.object(script_entry, "build_run_callbacks", side_effect=lambda *_args, **_kwargs: []),
         mock.patch.object(script_entry, "build_gradient_checkpointing_plan_callback", return_value="plan") as build,
+        mock.patch.object(
+            script_entry, "maybe_build_auto_gradient_checkpointing_plan_callback", return_value="auto_plan"
+        ) as auto_build,
     ):
         args = SimpleNamespace(gradient_checkpointing_plan="auto")
         assert configure_balancing_and_build_callbacks(
@@ -871,9 +911,22 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
         # A script that names no rows (every trainer but SFT) hands the plan unpacked text rows, which it refuses.
         configure_balancing_and_build_callbacks(args, "config", "model", context)
         assert build.call_args.kwargs == {"packed_rows": False, "multimodal_rows": False}
+        # Explicit "off" disables both strict and default auto-planning.
         args.gradient_checkpointing_plan = "off"
-        assert configure_balancing_and_build_callbacks(args, "config", "model", context) == []
+        assert (
+            configure_balancing_and_build_callbacks(
+                args, "config", "model", context, packed_rows=True, uniform_length_rows=True
+            )
+            == []
+        )
         assert build.call_count == 2
+        assert auto_build.call_count == 0
+        # Sentinel None (unset) engages auto-planning with packed_rows or uniform_length_rows.
+        args.gradient_checkpointing_plan = None
+        assert configure_balancing_and_build_callbacks(
+            args, "config", "model", context, packed_rows=False, uniform_length_rows=True
+        ) == ["auto_plan"]
+        assert auto_build.call_args.kwargs == {"packed_rows": True, "multimodal_rows": False}
 
 
 class _Stop(Exception):
@@ -907,9 +960,8 @@ def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None
         captured.update(packed_rows=kwargs["packed_rows"], multimodal_rows=kwargs["multimodal_rows"])
         raise _Stop
 
-    no_op = {
-        name: mock.DEFAULT
-        for name in (
+    no_op = dict.fromkeys(
+        (
             "reject_multi_document_rows",
             "reject_unsupported_vlm_sft_options",
             "install_resolved_tokenizer",
@@ -917,8 +969,9 @@ def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None
             "apply_vision_options",
             "log_model_info",
             "log_script_dataset_examples",
-        )
-    }
+        ),
+        mock.DEFAULT,
+    )
     data = (dataset["train"], dataset["test"], None, mock.Mock())
     with (
         mock.patch.multiple(module, **no_op),
@@ -963,6 +1016,47 @@ def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None
 def test_sft_hands_the_plan_the_rows_its_collator_builds(tmp_path, yaml_body, preprocessed_packed, vlm, packed_rows):
     captured = _sft_main_rows(tmp_path, yaml_body, preprocessed_packed=preprocessed_packed, vlm=vlm)
     assert captured == {"packed_rows": packed_rows, "multimodal_rows": vlm}
+
+
+def test_has_uniform_max_length_rows_and_indices_guard():
+    module = load_script_module("scripts/training/sft.py", "halo_test_sft_uniform_rows")
+    uniform = Dataset.from_dict({"input_ids": [[1, 2, 3, 4], [5, 6, 7, 8]]})
+    mixed = Dataset.from_dict({"input_ids": [[1, 2, 3, 4], [5, 6]]})
+    empty = Dataset.from_dict({"input_ids": []})
+    indexed = SimpleNamespace(_indices=object(), data=uniform.data)
+
+    assert module._has_uniform_max_length_rows(uniform, 4) is True
+    assert module._has_uniform_max_length_rows(uniform, 8) is False
+    assert module._has_uniform_max_length_rows(mixed, 4) is False
+    assert module._has_uniform_max_length_rows(empty, 4) is False
+    assert module._has_uniform_max_length_rows(indexed, 4) is False
+    assert module._has_uniform_max_length_rows(None, 4) is False
+
+
+def _divergent_auto_gc_plan_worker(rank: int, results_dir: str) -> None:
+    os.environ["HALO_AUTO_GC_PLAN"] = "1" if rank == 0 else "0"
+    error = None
+    try:
+        plan_callback.maybe_build_auto_gradient_checkpointing_plan_callback(
+            SimpleNamespace(),
+            None,
+            ParallelismConfig(),
+            _PlainTrainer,
+            packed_rows=True,
+            multimodal_rows=False,
+        )
+    except ValueError as exc:
+        error = str(exc)
+    with open(os.path.join(results_dir, f"rank{rank}.json"), "w") as handle:
+        json.dump({"error": error}, handle)
+
+
+def test_auto_gc_plan_divergent_env_raises_before_rank_min(tmp_path):
+    """A rank with HALO_AUTO_GC_PLAN=0 must agree with peers before returning, never skipping rank_min."""
+    run_gloo_ranks(_divergent_auto_gc_plan_worker, 2, str(tmp_path))
+    for rank in range(2):
+        result = json.loads((tmp_path / f"rank{rank}.json").read_text())
+        assert result["error"] is not None and "HALO_AUTO_GC_PLAN" in result["error"], result
 
 
 if __name__ == "__main__":

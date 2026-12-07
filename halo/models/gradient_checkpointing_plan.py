@@ -9,6 +9,7 @@ from typing import Any
 import torch
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.env import env_flag, env_str
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.unwrapping import base_transformers_model
 
@@ -21,6 +22,24 @@ EP_BUDGET_FRACTION = 0.75
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
 )
+
+
+def auto_gc_plan_enabled() -> bool:
+    """Whether eligible CUDA runs auto-plan gradient checkpointing when ``gradient_checkpointing_plan`` is unset."""
+    return env_flag("HALO_AUTO_GC_PLAN", True)
+
+
+def auto_gc_fractional_setting() -> bool | None:
+    """Resolved ``HALO_AUTO_GC_FRACTIONAL`` override for rank-uniform checks, or ``None`` when using the default."""
+    raw = env_str("HALO_AUTO_GC_FRACTIONAL")
+    if raw is None or not raw.strip():
+        return None
+    return env_flag("HALO_AUTO_GC_FRACTIONAL")
+
+
+def auto_gc_fractional_enabled(ep_group_size: int) -> bool:
+    """Whether fractional checkpoint relaxation is enabled for ``ep_group_size`` (default on for ``<= 2``)."""
+    return env_flag("HALO_AUTO_GC_FRACTIONAL", ep_group_size <= 2)
 
 
 @dataclass(frozen=True)
@@ -54,6 +73,7 @@ class PlanContext:
     multimodal_rows: bool
     ep_group_size: int
     looped_layers: bool
+    layer_passes: tuple[int, ...] = ()
     fingerprint: dict[str, Any] = field(default_factory=dict)
 
 
@@ -63,6 +83,7 @@ class GradientCheckpointingPlan:
     fingerprint: dict[str, Any]
     finished: bool = False
     version: int = RUN_PLAN_VERSION
+    unchecked_layers: tuple[int, ...] = ()
 
 
 def refusal_reasons(ctx: PlanContext) -> list[str]:
@@ -100,7 +121,7 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
         )
     if ctx.multimodal_rows:
         reasons.append("multimodal rows: vision activations do not scale with the measured text shape")
-    if ctx.looped_layers:
+    if ctx.looped_layers and len(ctx.layer_passes) != ctx.num_layers:
         reasons.append(
             "the model loops some of its layers (Inkling-2-Mini): an unchecked looped layer keeps one activation set "
             "per pass, where the plan prices one per layer"
@@ -124,12 +145,23 @@ def checkpointed_layer_count(num_layers: int, every_n_layers: int) -> int:
     return -(-num_layers // every_n_layers)
 
 
-def predict_peak(step: StepMemory, num_layers: int, every_n_layers: int) -> int:
-    """A layer that stops being checkpointed holds ``layer_recompute_bytes - layer_input_bytes`` more through the
-    forward and the backward, and with no layer checkpointed the backward loses its recompute; the optimizer phase,
+def _unchecked_pass_count(num_layers: int, every_n_layers: int, layer_passes: tuple[int, ...] = ()) -> int:
+    if len(layer_passes) == num_layers:
+        return sum(
+            passes
+            for index, passes in enumerate(layer_passes)
+            if every_n_layers == CHECKPOINTING_OFF or index % every_n_layers != 0
+        )
+    return num_layers - checkpointed_layer_count(num_layers, every_n_layers)
+
+
+def predict_peak(step: StepMemory, num_layers: int, every_n_layers: int, layer_passes: tuple[int, ...] = ()) -> int:
+    """A layer that stops being checkpointed holds ``layer_recompute_bytes - layer_input_bytes`` more per pass through
+    the forward and the backward, and with no layer checkpointed the backward loses its recompute; the optimizer phase,
     after the activations are freed, is the same under every policy."""
     checkpointed = checkpointed_layer_count(num_layers, every_n_layers)
-    extra = (num_layers - checkpointed) * (step.layer_recompute_bytes - step.layer_input_bytes)
+    unchecked_passes = _unchecked_pass_count(num_layers, every_n_layers, layer_passes)
+    extra = unchecked_passes * max(0, step.layer_recompute_bytes - step.layer_input_bytes)
     head_phase = step.head_phase_peak + extra
     backward = step.backward_peak + extra - (step.layer_recompute_bytes if checkpointed == 0 else 0)
     return max(head_phase, backward, step.peak)
@@ -155,10 +187,16 @@ def plan_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: 
     return device_share * step.peak // max(step.reserved_peak, step.peak)
 
 
-def resolve_policy(step: StepMemory, num_layers: int, budget_bytes: int, floor_index: int = 0) -> tuple[int, int]:
+def resolve_policy(
+    step: StepMemory,
+    num_layers: int,
+    budget_bytes: int,
+    floor_index: int = 0,
+    layer_passes: tuple[int, ...] = (),
+) -> tuple[int, int]:
     """The least-recompute policy from ``floor_index`` on whose predicted peak fits, with that prediction."""
     for k in candidate_policies(num_layers)[floor_index:]:
-        predicted = predict_peak(step, num_layers, k)
+        predicted = predict_peak(step, num_layers, k, layer_passes)
         if predicted <= budget_bytes or k == 1:
             return k, predicted
     raise AssertionError("unreachable: full checkpointing is always a candidate")
@@ -196,7 +234,66 @@ def plan_layers(model: torch.nn.Module) -> list[GradientCheckpointingLayer]:
     return layers if all(isinstance(layer, GradientCheckpointingLayer) for layer in layers) else []
 
 
-def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> int:
+def resolve_fractional_unchecked_layers(
+    step: StepMemory,
+    num_layers: int,
+    budget_bytes: int,
+    layer_passes: tuple[int, ...] = (),
+) -> tuple[tuple[int, ...], int]:
+    """Select an evenly-spaced subset of layers to uncheckpoint when ``every_n_layers=2`` exceeds ``budget_bytes``.
+
+    Respects per-layer ``layer_passes`` (e.g. Inkling-2-Mini looped layers) and always keeps at least one layer
+    checkpointed (all-off is already tested by :func:`resolve_policy`). Returns ``(unchecked_indices, predicted_peak)``."""
+    base_peak = max(step.head_phase_peak, step.backward_peak, step.peak)
+    per_pass = max(0, step.layer_recompute_bytes - step.layer_input_bytes)
+    headroom = budget_bytes - base_peak
+    if num_layers <= 1 or per_pass <= 0 or headroom < per_pass:
+        return (), base_peak
+    max_unchecked_passes = headroom // per_pass
+    passes = layer_passes if len(layer_passes) == num_layers else (1,) * num_layers
+    # Uniform passes: pick k evenly spaced indices directly.
+    if len(set(passes)) == 1:
+        p = passes[0]
+        if p <= 0:
+            return (), base_peak
+        k = min(num_layers - 1, max_unchecked_passes // p)
+        if k <= 0:
+            return (), base_peak
+        chosen = tuple((i * num_layers) // k for i in range(k))
+        used_passes = k * p
+    else:
+        # Looped / non-uniform passes: traverse in bit-reversed / evenly-spread order, accepting any layer that fits.
+        # Build a deterministic low-discrepancy traversal (golden-ratio / halton-like) over [0, num_layers).
+        chosen_list: list[int] = []
+        used_passes = 0
+        # Spread selection across the full depth by stepping through fractional buckets.
+        visited: set[int] = set()
+        order: list[int] = []
+        step_size = max(1, num_layers // 2)
+        while len(order) < num_layers:
+            for idx in range(0, num_layers, step_size):
+                if idx not in visited:
+                    visited.add(idx)
+                    order.append(idx)
+            step_size = max(1, step_size // 2)
+        for idx in order:
+            p = passes[idx]
+            if p <= 0:
+                continue
+            if len(chosen_list) + 1 < num_layers and used_passes + p <= max_unchecked_passes:
+                chosen_list.append(idx)
+                used_passes += p
+        if not chosen_list:
+            return (), base_peak
+        chosen = tuple(sorted(chosen_list))
+    extra = used_passes * per_pass
+    predicted = max(step.head_phase_peak + extra, step.backward_peak + extra, step.peak)
+    return chosen, predicted
+
+
+def apply_checkpointing_policy(
+    model: torch.nn.Module, every_n_layers: int, unchecked_layers: tuple[int, ...] = ()
+) -> int:
     """Only the flags move, as ``gradient_checkpointing_disable``/``enable`` would replace the installed scoped
     checkpoint function. Returns the count checkpointed."""
     layers = plan_layers(model)
@@ -204,6 +301,11 @@ def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> i
         raise RuntimeError(
             f"{type(model).__name__} has no text decoder GradientCheckpointingLayer to set a policy on."
         )
-    for index, layer in enumerate(layers):
-        layer.gradient_checkpointing = every_n_layers != CHECKPOINTING_OFF and index % every_n_layers == 0
+    if unchecked_layers:
+        unchecked = set(unchecked_layers)
+        for index, layer in enumerate(layers):
+            layer.gradient_checkpointing = index not in unchecked
+    else:
+        for index, layer in enumerate(layers):
+            layer.gradient_checkpointing = every_n_layers != CHECKPOINTING_OFF and index % every_n_layers == 0
     return sum(layer.gradient_checkpointing for layer in layers)

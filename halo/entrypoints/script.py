@@ -16,7 +16,10 @@ from transformers import TrainingArguments
 from halo.callbacks.balancing import configure_moe_balancing
 from halo.callbacks.early_stop import StopsTrainingEarly
 from halo.callbacks.factory import build_run_callbacks, reorder_integration_callbacks_last
-from halo.callbacks.gradient_checkpointing_plan import build_gradient_checkpointing_plan_callback
+from halo.callbacks.gradient_checkpointing_plan import (
+    build_gradient_checkpointing_plan_callback,
+    maybe_build_auto_gradient_checkpointing_plan_callback,
+)
 from halo.config_validation import differs_from_default
 from halo.configs.parallelism_arguments import (
     parallelism_config_from_args,
@@ -217,6 +220,7 @@ def configure_balancing_and_build_callbacks(
     generate_callback=None,
     max_seq_len: int | None = None,
     packed_rows: bool = False,
+    uniform_length_rows: bool = False,
     multimodal_rows: bool = False,
     teacher_is_student_checkpoint: bool = False,
 ) -> list:
@@ -252,6 +256,17 @@ def configure_balancing_and_build_callbacks(
                 multimodal_rows=multimodal_rows,
             )
         )
+    elif args.gradient_checkpointing_plan is None and getattr(args, "mtp_train_scope", None) != "head_only":
+        auto_plan = maybe_build_auto_gradient_checkpointing_plan_callback(
+            training_config,
+            model,
+            context.parallelism_config,
+            context.trainer_cls,
+            packed_rows=packed_rows or uniform_length_rows,
+            multimodal_rows=multimodal_rows,
+        )
+        if auto_plan is not None:
+            callbacks.append(auto_plan)
     return callbacks
 
 
