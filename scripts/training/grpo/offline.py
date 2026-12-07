@@ -1,28 +1,35 @@
 #!/usr/bin/env python
 """Distributed offline GRPO: group-relative policy optimization over pre-computed completions and rewards."""
 
-from functools import partial
+import sys
 
-from halo.callbacks.generate_examples import GenerateExamplesCallback
-from halo.configs.grpo_offline import OfflineGRPOConfig, OfflineGRPOScriptArguments
-from halo.configs.parallelism_arguments import ParallelismArguments
-from halo.configs.script_arguments import ModelArguments
-from halo.data.chat_render import render_chat_template
-from halo.data.conversation import chat_template_kwargs, reject_image_content, template_column_kwargs
-from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_proc
-from halo.data.pipeline.prompt_completion import render_prompt_completions
-from halo.data.pipeline.text_rows import prepare_generative_row
-from halo.data.render_columns import render_column_checks_across_ranks
-from halo.data.vlm_detection import reject_image_columns
-from halo.entrypoints.data_setup import load_script_datasets, log_script_dataset_examples
-from halo.entrypoints.model_setup import (
+from halo.runtime.cuda_connections import raise_cuda_max_connections
+
+# Before trl/accelerate or any submodule probes CUDA (cuInit).
+raise_cuda_max_connections(sys.argv[1:])
+
+from functools import partial  # noqa: E402
+
+from halo.callbacks.generate_examples import GenerateExamplesCallback  # noqa: E402
+from halo.configs.grpo_offline import OfflineGRPOConfig, OfflineGRPOScriptArguments  # noqa: E402
+from halo.configs.parallelism_arguments import ParallelismArguments  # noqa: E402
+from halo.configs.script_arguments import ModelArguments  # noqa: E402
+from halo.data.chat_render import render_chat_template  # noqa: E402
+from halo.data.conversation import chat_template_kwargs, reject_image_content, template_column_kwargs  # noqa: E402
+from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_proc  # noqa: E402
+from halo.data.pipeline.prompt_completion import render_prompt_completions  # noqa: E402
+from halo.data.pipeline.text_rows import prepare_generative_row  # noqa: E402
+from halo.data.render_columns import render_column_checks_across_ranks  # noqa: E402
+from halo.data.vlm_detection import reject_image_columns  # noqa: E402
+from halo.entrypoints.data_setup import load_script_datasets, log_script_dataset_examples  # noqa: E402
+from halo.entrypoints.model_setup import (  # noqa: E402
     apply_prompt_completion_window,
     default_padded_attn_implementation,
     load_export_processor,
     load_model_and_tokenizer,
     log_model_info,
 )
-from halo.entrypoints.script import (
+from halo.entrypoints.script import (  # noqa: E402
     ScriptContext,
     configure_balancing_and_build_callbacks,
     distributed_trainer_kwargs,
@@ -31,11 +38,11 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
-from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
-from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
-from halo.runtime.collectives import barrier
-from halo.trainers.grpo.offline.offline_rules import reject_unsupported_reference_input
-from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
+from halo.model_loading.parallel.frozen_models import load_frozen_reference_model  # noqa: E402
+from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model  # noqa: E402
+from halo.runtime.collectives import barrier  # noqa: E402
+from halo.trainers.grpo.offline.offline_rules import reject_unsupported_reference_input  # noqa: E402
+from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer  # noqa: E402
 
 
 def render_offline_grpo_row(row, tokenizer, tools_field: str | None, reasoning_effort_field: str | None):
