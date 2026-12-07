@@ -13,7 +13,13 @@ import torch
 from transformers import AutoModel, AutoModelForCausalLM, AutoModelForImageTextToText
 from transformers.utils import is_flash_attn_2_available
 
-from halo.hardware import is_blackwell_gpu, is_hopper_gpu, supports_flash_attention
+from halo.hardware import (
+    is_datacenter_blackwell_gpu as is_blackwell_gpu,
+)
+from halo.hardware import (
+    is_hopper_gpu,
+    supports_flash_attention,
+)
 from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
 from halo.models.attention.gpt_oss_sinks import (
     RESOLVED_SINKS_RESET_ATTR,
@@ -50,6 +56,7 @@ _FLASH_KERNEL_MODULES = {
 # Varlen backends consume cu_seqlens from packed position_ids; dense backends isolate packed documents only where the
 # model plumbs position_ids into its mask.
 VARLEN_ATTN_IMPLEMENTATIONS = tuple(_FLASH_KERNEL_MODULES)
+SDPA_FLEX_SLIDING = "sdpa_flex_sliding"
 
 # The names transformers forwards a learnable sink under: FA3's ``s_aux``, FA4's ``learnable_sink``.
 FLASH_SINK_PARAM_NAMES = ("s_aux", "learnable_sink")
@@ -350,7 +357,7 @@ def select_supported_attn_implementation(
     # Hopper the arch's own FA3 comes first.
     candidates = [attn_impl]
     if has_sinks or softcapped:
-        if live_sinks:
+        if live_sinks and (not torch.cuda.is_available() or (not is_hopper_gpu() and is_blackwell_gpu())):
             candidates.append("flash_attention_4")
         if dtype != torch.float32 and not has_head_dim_beyond_flash(model_config):
             if is_hopper_gpu() and _flash_build_imports("flash_attention_3"):
@@ -458,6 +465,14 @@ def resolve_attn_implementation(
     deterministic FA4 on multi-document rows depend on the rows, so the scripts' requests apply them."""
     pinned = attn_implementation
     attn_implementation = attn_implementation or _detect_attention_impl()
+    if attn_implementation == "flash_attention_4" and torch.cuda.is_available() and not is_blackwell_gpu():
+        cap = torch.cuda.get_device_capability()
+        arch_desc = f"SM{cap[0]}{cap[1]} (SM12x)" if cap[0] == 12 else f"SM{cap[0]}{cap[1]}"
+        raise ValueError(
+            f"attn_implementation='flash_attention_4' requires datacenter Blackwell (SM100/103/110) with "
+            f"tcgen05/TMEM, but this GPU is {arch_desc}. Use attn_implementation: 'flash_attention_2' "
+            f"(or 'flash_attention_3' on Hopper) or omit it to auto-select."
+        )
 
     if dtype == torch.float32 and is_flash_attn_implementation(attn_implementation):
         # flex carries the sinks SDPA drops and the softcap it refuses.

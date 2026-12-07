@@ -85,6 +85,15 @@ def selective_logprobs(
     return logps if row_mask is None else logps.masked_fill(row_mask == 0, 0.0)
 
 
+def supervised_rows(targets: torch.Tensor) -> torch.Tensor:
+    """Flat positions of ``targets`` that carry a label, so a head scores those rows alone. A plane with rows but none
+    supervised keeps its first: the head still runs, so it takes a zero gradient and every rank joins the backward's
+    gradient reduction. Host-syncing (``nonzero``)."""
+    flat = targets.reshape(-1)
+    rows = (flat != LABEL_IGNORE_INDEX).nonzero().squeeze(1)
+    return rows if rows.numel() or not flat.numel() else rows.new_zeros(1)
+
+
 def shift_labels_left(labels: torch.Tensor) -> torch.Tensor:
     """Slicing the logits instead would turn the caller's ``reshape`` view into a ``[B, S, V]`` copy."""
     shifted = torch.full_like(labels, LABEL_IGNORE_INDEX)

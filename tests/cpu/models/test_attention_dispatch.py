@@ -137,17 +137,28 @@ def test_below_sm80_only_an_unpinned_pick_moves_off_fa2(capability, requested, r
 
 
 @pytest.mark.parametrize(
-    ("capability", "is_blackwell", "is_hopper"),
-    [((9, 0), False, True), ((10, 0), True, False), ((10, 3), True, False), ((11, 0), True, False)],
+    ("capability", "is_blackwell", "is_dc_blackwell", "is_hopper", "is_sm120"),
+    [
+        ((9, 0), False, False, True, False),
+        ((10, 0), True, True, False, False),
+        ((10, 3), True, True, False, False),
+        ((11, 0), True, True, False, False),
+        ((12, 0), True, False, False, True),
+        ((12, 1), True, False, False, True),
+        ((13, 0), True, False, False, False),
+    ],
 )
-def test_arch_predicates_classify_the_capability_range(capability, is_blackwell, is_hopper):
-    """A test stopping at major 10 makes the attention dispatch pick FA4 while the CP resolver falls back to FA2."""
+def test_arch_predicates_classify_the_capability_range(capability, is_blackwell, is_dc_blackwell, is_hopper, is_sm120):
+    """A test stopping at major 10 makes the attention dispatch pick FA4 while the CP resolver falls back to FA2.
+    SM120 (RTX PRO 6000) lacks tcgen05/TMEM, so it classifies as Blackwell overall but not datacenter Blackwell."""
     with (
         patch.object(hardware.torch.cuda, "is_available", lambda: True),
         patch.object(hardware.torch.cuda, "get_device_capability", lambda *a, **k: capability),
     ):
         assert hardware.is_blackwell_gpu() is is_blackwell
+        assert hardware.is_datacenter_blackwell_gpu() is is_dc_blackwell
         assert hardware.is_hopper_gpu() is is_hopper
+        assert hardware.is_sm120_gpu() is is_sm120
 
 
 @pytest.mark.parametrize("capability", [(10, 0), (10, 3), (11, 0)])
@@ -168,7 +179,9 @@ def test_fa4_dispatch_reaches_every_sm100_plus_capability(capability):
 def test_context_parallelism_resolves_fa4_over_the_same_capability_range(capability):
     """CP resolves its own ``flash_attn_func`` and must not carry a second SM-major test.
     Only ``ImportError`` is caught there, so a RuntimeError out of the FA4-only cache setup proves the branch ran."""
-    cp_base_layer._flash_attn_func.cache_clear()
+    cache_clear = getattr(cp_base_layer._flash_attn_func, "cache_clear", None)
+    if cache_clear is not None:
+        cache_clear()
     try:
         with (
             patch.object(cp_base_layer.torch.cuda, "is_available", lambda: True),
@@ -179,7 +192,8 @@ def test_context_parallelism_resolves_fa4_over_the_same_capability_range(capabil
         ):
             cp_base_layer._flash_attn_func()
     finally:
-        cp_base_layer._flash_attn_func.cache_clear()
+        if cache_clear is not None:
+            cache_clear()
 
 
 @pytest.mark.parametrize(
@@ -188,6 +202,7 @@ def test_context_parallelism_resolves_fa4_over_the_same_capability_range(capabil
         ((9, 0), True, "flash_attention_3"),
         ((10, 0), True, "flash_attention_4"),
         ((11, 0), True, "flash_attention_4"),
+        ((12, 0), True, "flash_attention_2"),
         ((10, 0), False, "flash_attention_2"),
         ((8, 0), True, "flash_attention_2"),
     ],
@@ -198,6 +213,25 @@ def test_the_preferred_flash_backend_follows_the_architecture(capability, allow_
         patch.object(hardware.torch.cuda, "get_device_capability", lambda *a, **k: capability),
     ):
         assert attention_mod.preferred_flash_impl(allow_fa4=allow_fa4) == preferred
+
+
+def test_explicit_fa4_hd256_is_refused_on_sm120():
+    config = Qwen3Config(
+        num_hidden_layers=1,
+        hidden_size=512,
+        intermediate_size=1024,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=256,
+    )
+    with (
+        patch.object(hardware.torch.cuda, "is_available", lambda: True),
+        patch.object(hardware.torch.cuda, "get_device_capability", lambda *a, **k: (12, 0)),
+        pytest.raises(ValueError, match="SM12x"),
+    ):
+        attention_mod.resolve_attn_implementation(
+            config, "flash_attention_4", torch.bfloat16, sinks_policy=SinksPolicy.NEUTRALIZED
+        )
 
 
 @pytest.mark.parametrize(

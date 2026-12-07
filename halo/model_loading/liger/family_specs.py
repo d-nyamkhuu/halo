@@ -4,11 +4,17 @@ model."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal, get_args
 
 # Upstream flags a delegating spec may withhold, each mapped to the spec field that must then be non-empty.
-_WITHHOLDABLE_UPSTREAM_ROLES = {"rms_norm": "rms_norm", "swiglu": "glu_mlp", "geglu": "glu_mlp"}
+_WITHHOLDABLE_UPSTREAM_ROLES = {
+    "rms_norm": "rms_norm",
+    "swiglu": "glu_mlp",
+    "geglu": "glu_mlp",
+    "fused_linear_cross_entropy": "causal_lm",
+}
 
 _RMS_NORM_CASTING_MODES = ("llama", "gemma")
 
@@ -60,6 +66,9 @@ class LigerFamilySpec:
     # Upstream flags a delegating spec passes as False because it fills that role itself, where upstream's
     # variant is not the family's function or does not survive the EP layer.
     upstream_off: tuple[str, ...] = ()
+    # Optional hook invoked with ``fused_loss_applied`` when a multimodal wrapper resolves through this text-tower
+    # spec and runs a chunked composite head under ``fused_linear_cross_entropy``.
+    composite_head: Callable[[Callable[..., bool]], None] | None = None
 
     def __post_init__(self) -> None:
         if not (self.modeling_module or self.remote_classes):

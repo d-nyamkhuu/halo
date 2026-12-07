@@ -33,10 +33,14 @@ FAMILIES = {
 }
 
 
-def _torch_fused_loss(hidden_states, lm_head_weight, labels, hidden_size, shift_labels=None, **kwargs):
-    """``LigerForCausalLMLoss``'s contraction on any device."""
+def _torch_fused_loss(
+    hidden_states, lm_head_weight, labels, hidden_size, shift_labels=None, final_logit_softcapping=None, **kwargs
+):
+    """``LigerForCausalLMLoss``'s contraction on any device, its softcap in fp32 as the kernel's."""
     logits = hidden_states.reshape(-1, hidden_size) @ lm_head_weight.T
     logits = logits.view(*hidden_states.shape[:-1], -1)
+    if final_logit_softcapping is not None:
+        logits = final_logit_softcapping * torch.tanh(logits.float() / final_logit_softcapping)
     return ForCausalLMLoss(logits, labels, vocab_size=logits.shape[-1], shift_labels=shift_labels, **kwargs)
 
 
@@ -74,20 +78,32 @@ def test_fused_loss_trains_the_configured_logit_scale(family, monkeypatch):
     torch.testing.assert_close(unfused.loss, native.loss)
 
 
-def test_fused_loss_refuses_a_softcapped_head(monkeypatch):
-    model = _tiny_fused_model("glm4_moe_lite", monkeypatch, final_logit_softcapping=30.0)
+def test_fused_loss_trains_a_softcapped_head(monkeypatch):
+    """The kernel's softcap is the head transform's: a tight cap saturates the tiny model's logits, so dropping it moves
+    the loss. GLM-4's own forward ignores the field, so it gives the uncapped logits."""
+    model = _tiny_fused_model("glm4_moe_lite", monkeypatch, final_logit_softcapping=0.5)
     input_ids, labels = _batch(model)
-    with pytest.raises(ValueError, match="fused_linear_cross_entropy: false"):
-        model(input_ids=input_ids, labels=labels)
+    with torch.no_grad():
+        fused = model(input_ids=input_ids, labels=labels)
+        projected = model(input_ids=input_ids, labels=labels, skip_logits=False)
+        uncapped = type(model).forward(model, input_ids=input_ids, labels=labels)
+    assert fused.logits is None, "the forward did not take the fused path"
+    torch.testing.assert_close(projected.logits, 0.5 * torch.tanh(uncapped.logits / 0.5))
+    torch.testing.assert_close(fused.loss, projected.loss)
+    assert not torch.isclose(fused.loss, uncapped.loss), "the cap did not move the loss"
 
 
-def test_fused_loss_refuses_a_vocabulary_cut(monkeypatch):
+def test_fused_loss_contracts_only_the_kept_vocabulary(monkeypatch):
     model = _tiny_fused_model("glm4_moe_lite", monkeypatch)
     truncating = types.SimpleNamespace(transform=lambda config: HeadTransform(vocab_size=config.vocab_size // 2))
     monkeypatch.setattr(cross_entropy, "resolve_head_transform_spec", lambda model_class: truncating)
     input_ids, labels = _batch(model)
-    with pytest.raises(ValueError, match="fused_linear_cross_entropy: false"):
-        model(input_ids=input_ids, labels=labels)
+    labels = labels % (model.config.vocab_size // 2)
+    with torch.no_grad():
+        fused = model(input_ids=input_ids, labels=labels)
+        unfused = model(input_ids=input_ids, labels=labels, skip_logits=False)
+    assert fused.logits is None and unfused.logits.shape[-1] == model.config.vocab_size // 2
+    torch.testing.assert_close(fused.loss, unfused.loss)
 
 
 @pytest.mark.parametrize("packed", [False, True], ids=["plain", "packed"])

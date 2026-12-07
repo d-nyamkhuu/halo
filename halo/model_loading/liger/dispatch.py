@@ -241,6 +241,8 @@ def trl_reapplication_config(model_config, applied: dict) -> dict:
     reapplier = MODEL_TYPE_TO_APPLY_LIGER_FN.get(getattr(model_config, "model_type", None))
     reapplied_flags = set(inspect.signature(reapplier).parameters) - {"model"} if reapplier is not None else set()
     owned = {flag for flag in reapplied_flags if not toolkit.hands_upstream(flag)} | set(toolkit.spec.upstream_off)
+    if toolkit.spec.composite_head is not None and applied.get("fused_linear_cross_entropy"):
+        owned.add("fused_linear_cross_entropy")
     return {**applied, **dict.fromkeys(sorted(owned), False)}
 
 
@@ -269,12 +271,34 @@ def _resolves_fused_loss(model_type: str | None, fallback_type: str | None, user
     return bool(_layered_liger_config(resolved_type, user_overrides)["fused_linear_cross_entropy"])
 
 
+def _composite_head_for(resolved_type: str | None) -> Callable[[Callable[..., bool]], None] | None:
+    """Optional composite-head patcher registered on the resolved toolkit family spec."""
+    if resolved_type is None:
+        return None
+    toolkit = _TOOLKIT_LIGER_APPLIERS.get(resolved_type)
+    spec = getattr(toolkit, "spec", None)
+    return getattr(spec, "composite_head", None)
+
+
+def _uses_composite_head(composite_head: Callable[[Callable[..., bool]], None] | None, user_overrides: dict) -> bool:
+    """Whether a multimodal wrapper whose text-tower spec declares ``composite_head`` runs its chunked SFT head:
+    default on, yielding to an explicit ``fused_linear_cross_entropy: false``, a parallelism force-off, or an explicit
+    ``cross_entropy: true`` without ``fused_linear_cross_entropy: true``."""
+    if composite_head is None:
+        return False
+    if "fused_linear_cross_entropy" in user_overrides:
+        return bool(user_overrides["fused_linear_cross_entropy"])
+    return not user_overrides.get("cross_entropy")
+
+
 def _build_liger_config(
     apply_fn: Callable,
     model_type: str,
     user_overrides: dict,
     requested_kernels: frozenset[str],
     wrapper_head: bool,
+    *,
+    default_flce: bool = False,
 ) -> dict:
     """The flags ``apply_fn`` is called with: defaults under the user's overrides, no fused loss under a wrapper's own
     head, CE yielding to a requested FLCE, the applier's default-off flags kept off, unaccepted keys dropped."""
@@ -282,6 +306,14 @@ def _build_liger_config(
     valid_params = set(signature_params.keys())
 
     config = _layered_liger_config(model_type, user_overrides)
+    if (
+        default_flce
+        and "fused_linear_cross_entropy" in valid_params
+        and "fused_linear_cross_entropy" not in user_overrides
+    ):
+        config["fused_linear_cross_entropy"] = True
+        if "cross_entropy" not in user_overrides:
+            config["cross_entropy"] = False
 
     flce_requested = bool(user_overrides.get("fused_linear_cross_entropy"))
     if wrapper_head and "fused_linear_cross_entropy" in valid_params:
@@ -344,6 +376,8 @@ def _run_resolved_applier(
     # Resolved through a multimodal wrapper's text tower: the fused loss patches the tower's `*ForCausalLM`, which that
     # model never instantiates, so it would report as applied while the logits plane materializes.
     wrapper_head = apply_fn is not None and resolved_type != model_type
+    composite_head = _composite_head_for(resolved_type) if wrapper_head else None
+    use_composite_head = _uses_composite_head(composite_head, user_overrides)
     if wrapper_head:
         suffix = " (toolkit applier)" if resolved_type in _TOOLKIT_LIGER_APPLIERS else ""
         if is_global_main_process():
@@ -369,7 +403,14 @@ def _run_resolved_applier(
             )
         return None
 
-    filtered_config = _build_liger_config(apply_fn, model_type, user_overrides, requested_kernels, wrapper_head)
+    filtered_config = _build_liger_config(
+        apply_fn,
+        model_type,
+        user_overrides,
+        requested_kernels,
+        wrapper_head and not use_composite_head,
+        default_flce=use_composite_head,
+    )
     upstream = model_type not in _TOOLKIT_LIGER_APPLIERS
 
     # Called before the model exists, an upstream applier swaps LayerNorm by rebinding `torch.nn.LayerNorm` (its
@@ -384,6 +425,9 @@ def _run_resolved_applier(
 
     # The scoped CE patch serves an upstream applier's CE; a toolkit applier withholds the flag itself.
     call_config = dict(filtered_config)
+    if use_composite_head and composite_head is not None and call_config.get("fused_linear_cross_entropy"):
+        call_config["fused_linear_cross_entropy"] = False
+        composite_head(fused_loss_applied)
     if upstream and call_config.get("cross_entropy"):
         call_config["cross_entropy"] = False
         patch_loss_utils_cross_entropy()

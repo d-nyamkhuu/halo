@@ -8,6 +8,7 @@ import os
 import sys
 import types
 from functools import partial
+from importlib.machinery import ModuleSpec
 from typing import NamedTuple
 
 import torch
@@ -209,8 +210,14 @@ def install_compile_counting_cute(monkeypatch) -> CompileCountingCute:
     fake = CompileCountingCute()
     monkeypatch.setitem(sys.modules, "flash_attn.cute", fake)
     # ``import flash_attn.cute as cute`` reads the package attribute first, which an earlier real import has set.
-    if "flash_attn" in sys.modules:
-        monkeypatch.setattr(sys.modules["flash_attn"], "cute", fake, raising=False)
+    if "flash_attn" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "flash_attn", types.ModuleType("flash_attn"))
+    flash_package = sys.modules["flash_attn"]
+    # Remote attention modules ask transformers for the installed flash-attn version while the CPU stub is active.
+    # A package without a spec makes importlib.find_spec raise instead of reporting the stub as unavailable.
+    if getattr(flash_package, "__spec__", None) is None:
+        monkeypatch.setattr(flash_package, "__spec__", ModuleSpec("flash_attn", loader=None, is_package=True))
+    monkeypatch.setattr(flash_package, "cute", fake, raising=False)
     monkeypatch.delenv(FA4_BWD_PACK_GQA_ENV, raising=False)
     for name in _FLASH_CACHE_GLOBALS:
         monkeypatch.setattr(flash_utils, name, getattr(flash_utils, name))

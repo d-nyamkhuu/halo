@@ -21,7 +21,7 @@ from halo.model_loading.liger import dispatch
 from halo.model_loading.liger.applier import LigerApplier
 from halo.model_loading.liger.cross_entropy import _TORCH_CROSS_ENTROPY, liger_cross_entropy
 from halo.model_loading.liger.dispatch import finalize_liger_after_direct_load
-from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
+from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS, LigerFamilySpec
 from halo.models.attention.gpt_oss_sinks import RESOLVED_SINKS_RESET_ATTR, SinksPolicy
 from halo.models.attention.selection import select_supported_attn_implementation
 from halo.models.introspection.config_access import (
@@ -124,6 +124,89 @@ def test_a_wrapper_upstream_registers_still_resolves_to_its_towers_toolkit_appli
     monkeypatch.setitem(MODEL_TYPE_TO_APPLY_LIGER_FN, "wrapper_of_an_upstream_tower", upstream_wrapper)
     dispatch.apply_liger_kernel(_wrapper_config("wrapper_of_an_upstream_tower", "llama"), {"cross_entropy": False})
     assert len(upstream_wrapper.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("overrides", "parallel", "expected_flce", "expected_ce"),
+    [
+        (None, {}, True, False),
+        ({"fused_linear_cross_entropy": True}, {}, True, False),
+        ({"cross_entropy": False}, {}, True, False),
+        ({"fused_linear_cross_entropy": False}, {}, False, True),
+        ({"cross_entropy": True}, {}, False, True),
+        ({"cross_entropy": False, "fused_linear_cross_entropy": False}, {}, False, False),
+        (None, {"tp_size": 2}, False, False),
+        (None, {"cp_size": 2}, False, False),
+        (None, {"pp_size": 2}, False, False),
+    ],
+    ids=[
+        "default",
+        "explicit_flce",
+        "ce_off_keeps_default_flce",
+        "opt_out_flce_false",
+        "opt_out_ce_true",
+        "both_off",
+        "tp_force_off",
+        "cp_force_off",
+        "pp_force_off",
+    ],
+)
+def test_composite_head_hook_default_and_opt_outs(monkeypatch, overrides, parallel, expected_flce, expected_ce):
+    """A text-tower spec declaring ``composite_head`` defaults its chunked wrapper head on while honoring opt-outs."""
+    hook_calls: list[object] = []
+    tower = _RecordingApplier()
+    tower.spec = LigerFamilySpec(
+        model_types=("synthetic_text",),
+        modeling_module="synthetic.modeling",
+        rms_norm=("SyntheticRMSNorm",),
+        composite_head=hook_calls.append,
+    )
+    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "synthetic_text", tower)
+    applied = dispatch.apply_liger_kernel(
+        _wrapper_config("synthetic_wrapper", "synthetic_text"), overrides, **parallel
+    )
+    assert applied["fused_linear_cross_entropy"] is expected_flce
+    assert applied["cross_entropy"] is expected_ce
+    assert tower.calls == [{**applied, "fused_linear_cross_entropy": False}]
+    assert hook_calls == ([dispatch.fused_loss_applied] if expected_flce else [])
+
+
+def test_composite_head_hook_refuses_explicit_ce_and_flce_together(monkeypatch):
+    tower = _RecordingApplier()
+    tower.spec = LigerFamilySpec(
+        model_types=("synthetic_text",),
+        modeling_module="synthetic.modeling",
+        rms_norm=("SyntheticRMSNorm",),
+        composite_head=lambda _enabled: None,
+    )
+    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "synthetic_text", tower)
+    with pytest.raises(ValueError, match="cross_entropy"):
+        dispatch.apply_liger_kernel(
+            _wrapper_config("synthetic_wrapper", "synthetic_text"),
+            {"cross_entropy": True, "fused_linear_cross_entropy": True},
+        )
+    assert tower.calls == []
+
+
+def test_composite_head_hook_withholds_flce_from_trl_reapplication(monkeypatch):
+    spec = LigerFamilySpec(
+        model_types=("gemma4_text",),
+        modeling_module="transformers.models.gemma4.modeling_gemma4",
+        rms_norm=("Gemma4RMSNorm",),
+        rms_norm_casting_mode="gemma",
+        rms_norm_kernel="native",
+        glu_mlp=("Gemma4TextMLP",),
+        delegates_to_upstream=True,
+        upstream_off=("geglu", "rms_norm"),
+        composite_head=lambda _enabled: None,
+    )
+    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "gemma4_text", LigerApplier(spec))
+    wrapper = _wrapper_config("gemma4", "gemma4_text")
+    geglu_applied = {"rope": False, "cross_entropy": False, "fused_linear_cross_entropy": True, "geglu": True}
+    reapplied = dispatch.trl_reapplication_config(wrapper, geglu_applied)
+    assert reapplied["geglu"] is False and reapplied["rms_norm"] is False
+    assert reapplied["fused_linear_cross_entropy"] is False
+    assert not any(reapplied.values())
 
 
 def test_an_upstream_applier_gets_cross_entropy_off_and_the_scoped_patch(monkeypatch):

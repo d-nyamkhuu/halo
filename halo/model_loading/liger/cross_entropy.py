@@ -4,6 +4,7 @@ toolkit causal-LM spec installs, and the fused head loss a caller scoring hidden
 from __future__ import annotations
 
 import functools
+import inspect
 from collections.abc import Callable
 
 import torch
@@ -15,7 +16,14 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
+from halo.kernels.aligned_head_loss import aligned_fused_linear_cross_entropy
+from halo.kernels.logprobs import (
+    LABEL_IGNORE_INDEX,
+    chunked_token_sum,
+    cross_entropy_sum,
+    logit_chunk_rows,
+    supervised_rows,
+)
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -23,6 +31,7 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+_UPSTREAM_LIGER_CAUSAL_LM_LOSS = LigerForCausalLMLoss
 
 
 @functools.lru_cache(maxsize=1)
@@ -92,22 +101,28 @@ def patch_loss_utils_cross_entropy() -> None:
     loss_utils.nn = _LOSS_UTILS_NN
 
 
+def _plain_linear_head(model: nn.Module) -> bool:
+    """Whether the output embedding computes ``hidden @ weight.T`` alone, the contraction the fused loss runs: not an
+    adapter wrapper (a PEFT tuner, ``modules_to_save``) whose own forward adds or swaps weights."""
+    head = model.lm_head
+    return isinstance(head, nn.Linear) and type(head).forward is nn.Linear.forward
+
+
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
-    """Whether a forward scores through the fused loss (unset, a training forward with labels does), and the family's
-    head transform; checked before the backbone runs."""
+    """Whether a forward scores through the fused loss (unset, a labelled training forward on a plain head does), and
+    the family's head transform, whose vocabulary cut, scales and softcap the fused loss applies; checked before the
+    backbone runs."""
     if skip_logits and not has_labels:
         raise ValueError("skip_logits is True, but labels and shift_labels are None")
-    if skip_logits is None:
-        skip_logits = model.training and has_labels
-    transform = resolve_head_transform_spec(type(model)).transform(model.config)
-    if skip_logits and (transform.softcap is not None or transform.vocab_size is not None):
+    if skip_logits and not _plain_linear_head(model):
         raise ValueError(
-            f"Liger fused_linear_cross_entropy cannot reproduce the head of {type(model).__name__} "
-            f"({transform}): the fused loss contracts the hidden states with lm_head.weight directly, "
-            f"so a softcap or a vocabulary cut would be dropped. Set fused_linear_cross_entropy: false "
-            f"in liger_kernel_config."
+            f"Liger fused_linear_cross_entropy contracts with lm_head.weight, but {type(model).__name__}'s output "
+            f"embedding is a {type(model.lm_head).__name__}, whose own forward the fused loss would skip. Leave "
+            f"skip_logits unset, or remove lm_head from the adapter's targets."
         )
-    return skip_logits, transform
+    if skip_logits is None:
+        skip_logits = model.training and has_labels and _plain_linear_head(model)
+    return skip_logits, resolve_head_transform_spec(type(model)).transform(model.config)
 
 
 def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_aux_loss_in_head: bool) -> bool | None:
@@ -127,8 +142,28 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
+_UNSUPPORTED_ALIGNED_LOSS_KWARGS = frozenset(
+    {"ce_weight", "use_token_scaling", "return_z_loss", "ce_impl", "ce_mode", "reduction"}
+)
+
+
+def _uses_aligned_cuda_loss(hidden: torch.Tensor, kwargs: dict) -> bool:
+    """Use the aligned bounded-chunk path on CUDA when Liger is unmocked and no exotic CE option is requested."""
+    if not hidden.is_cuda or LigerForCausalLMLoss is not _UPSTREAM_LIGER_CAUSAL_LM_LOSS:
+        return False
+    return not any(
+        kwargs.get(key) is not None and kwargs.get(key) is not False for key in _UNSUPPORTED_ALIGNED_LOSS_KWARGS
+    )
+
+
 def _fused_causal_lm_loss(
-    model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
+    model: nn.Module,
+    transform,
+    hidden_states: torch.Tensor,
+    labels,
+    shift_labels,
+    kwargs: dict,
+    selected_rows: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them."""
     if getattr(model.lm_head, "bias", None) is not None:
@@ -138,31 +173,69 @@ def _fused_causal_lm_loss(
             f"differ from the unfused one. Set fused_linear_cross_entropy: false for this "
             f"checkpoint."
         )
-    # LigerForCausalLMLoss applies the shift, the `num_items_in_batch` normalisation matching ForCausalLMLoss (a mean
-    # would normalise per-rank, scaling the loss by world_size), and the token accuracy TRL reads under
-    # use_liger_kernel.
-    fused_hidden_states = transform.scale_hidden(hidden_states)
+    # LigerForCausalLMLoss applies the `num_items_in_batch` normalisation matching ForCausalLMLoss (a mean would
+    # normalise per-rank, scaling the loss by world_size), and the token accuracy TRL reads under use_liger_kernel.
+    # Only the supervised rows reach it: the kernel runs the head GEMM on every row it is given, ignored ones included.
+    # The head transform in the order HeadTransform.project applies it: the vocabulary cut as the weight's kept rows,
+    # the logit scale folded onto the hidden states, the softcap inside the kernel, in fp32.
+    hidden_size = model.lm_head.weight.shape[-1]  # off the head: a composite wrapper's config.hidden_size is its own
+    if shift_labels is None:
+        shift_labels = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:]
+    shift_labels = shift_labels.to(hidden_states.device)
+    if selected_rows is not None and selected_rows.numel() > 0:
+        rows = selected_rows.to(hidden_states.device, non_blocking=True)
+        all_supervised = True
+    else:
+        rows = supervised_rows(shift_labels)
+        all_supervised = False
+    fused_hidden_states = transform.scale_hidden(hidden_states.reshape(-1, hidden_size).index_select(0, rows))
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
+    selected_targets = shift_labels.reshape(-1).index_select(0, rows)
+    if _uses_aligned_cuda_loss(fused_hidden_states, kwargs):
+        num_items_in_batch = kwargs.get("num_items_in_batch")
+        loss, token_accuracy, _ = aligned_fused_linear_cross_entropy(
+            fused_hidden_states,
+            model.lm_head.weight,
+            selected_targets,
+            valid_vocab=transform.vocab_size,
+            ignore_index=kwargs.get("ignore_index", LABEL_IGNORE_INDEX),
+            lse_square_scale=kwargs.get("lse_square_scale", 0.0),
+            label_smoothing=kwargs.get("label_smoothing", 0.0),
+            reduction="sum" if num_items_in_batch is not None else "mean",
+            softcap=transform.softcap,
+            accum_dtype=kwargs.get("accum_dtype"),
+            return_token_accuracy=bool(kwargs.get("return_token_accuracy", False)),
+            loss_divisor=num_items_in_batch,
+            all_supervised=all_supervised,
+        )
+        return loss, token_accuracy
+    weight, _ = transform.kept_rows(model.lm_head.weight, None)
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
-        lm_head_weight=model.lm_head.weight,
-        labels=labels,
-        shift_labels=shift_labels,
-        # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
-        hidden_size=model.lm_head.weight.shape[-1],
+        lm_head_weight=weight,
+        labels=None,
+        shift_labels=selected_targets,
+        hidden_size=hidden_size,
+        final_logit_softcapping=transform.softcap,
         **kwargs,
     )
     loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
     return loss, token_accuracy
 
 
-def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool = False) -> Callable:
+def build_lce_forward(
+    router_aux_loss_in_head: bool = False,
+    fp32_logits: bool = False,
+    load_balancing_loss_fn: Callable | None = None,
+) -> Callable:
     """A fused-loss ``forward`` applying the family's head transform. A logit scale folds onto the hidden states
-    (``(s·h) @ Wᵀ == s·(h @ Wᵀ)``), bit-exact in bf16 for power-of-two scales; a softcap or vocabulary cut is refused.
-    ``router_aux_loss_in_head`` refuses ``output_router_logits``, since nothing would add that term to the
-    objective. ``fp32_logits`` casts the logits of a forward that returns them, as the family's own head does. The
-    backbone takes and returns the cache under the name its forward declares, since remote code keeps the legacy one."""
+    (``(s·h) @ Wᵀ == s·(h @ Wᵀ)``), bit-exact in bf16 for power-of-two scales; a vocabulary cut keeps the weight's first
+    rows and a softcap runs in the kernel. An output embedding that is not a plain linear (an adapted head) projects.
+    ``router_aux_loss_in_head`` refuses ``output_router_logits`` unless ``load_balancing_loss_fn`` computes and adds the
+    aux loss inside this forward. ``fp32_logits`` casts the logits of a forward that returns them before the scale and
+    softcap, as the family's own head does. The backbone takes and returns the cache under the name its forward
+    declares, since remote code keeps the legacy one."""
 
     @takes_legacy_cache_names
     def lce_forward(
@@ -179,12 +252,12 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         **kwargs,
     ) -> LigerMoeCausalLMOutputWithPast:
         shift_labels = kwargs.pop("shift_labels", None)
+        selected_rows = kwargs.pop("supervised_rows", None)
         # From kwargs: `honors_router_logits_flag` looks for this parameter on the forward, and declaring it would
         # report that a family whose head lacks it honors the flag, moving its router balancing off `bias_update`.
         explicit_router_logits = kwargs.pop("output_router_logits", None)
-        skip_logits, transform = _resolve_fused_scoring(
-            self, skip_logits, labels is not None or shift_labels is not None
-        )
+        has_labels = labels is not None or shift_labels is not None
+        skip_logits, transform = _resolve_fused_scoring(self, skip_logits, has_labels)
         router_logits_flag = _resolve_router_logits_flag(self, explicit_router_logits, router_aux_loss_in_head)
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
@@ -202,24 +275,32 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
 
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         kept_hidden_states = outputs.last_hidden_state[:, slice_indices, :]
-        logits = loss = token_accuracy = None
+        logits = loss = token_accuracy = aux_loss = None
         if skip_logits:
             loss, token_accuracy = _fused_causal_lm_loss(
-                self, transform, kept_hidden_states, labels, shift_labels, kwargs
+                self, transform, kept_hidden_states, labels, shift_labels, kwargs, selected_rows=selected_rows
             )
         else:
-            logits = transform.project(self.lm_head, kept_hidden_states)
-            if fp32_logits:
-                logits = logits.float()
-            if labels is not None or shift_labels is not None:
+            logits = transform.project(self.lm_head, kept_hidden_states, fp32=fp32_logits)
+            if has_labels:
                 loss = self.loss_function(
                     logits=logits, labels=labels, shift_labels=shift_labels, vocab_size=logits.shape[-1], **kwargs
                 )
 
+        if load_balancing_loss_fn is not None and bool(router_logits_flag):
+            aux_loss = load_balancing_loss_fn(
+                outputs.router_logits,
+                self.num_experts,
+                self.num_experts_per_tok,
+                attention_mask,
+            )
+            if has_labels and loss is not None:
+                loss = loss + self.router_aux_loss_coef * aux_loss.to(loss.device)
+
         # Liger's own output class: TRL reads token_accuracy off it whenever use_liger_kernel is on.
         return LigerMoeCausalLMOutputWithPast(
             loss=loss,
-            aux_loss=None,
+            aux_loss=aux_loss,
             token_accuracy=token_accuracy,
             logits=logits,
             cache=getattr(outputs, cache_name),
@@ -228,6 +309,23 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             router_logits=getattr(outputs, "router_logits", None),
         )
 
+    if load_balancing_loss_fn is not None:
+        # Expose output_router_logits in the signature so honors_router_logits_flag recognizes that this forward
+        # computes and adds the router aux loss (unlike router_aux_loss_in_head families that refuse it).
+        sig = inspect.signature(lce_forward)
+        params = list(sig.parameters.values())
+        params.insert(
+            -1,
+            inspect.Parameter(
+                "output_router_logits",
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                default=None,
+                annotation="bool | None",
+            ),
+        )
+        lce_forward.__signature__ = sig.replace(parameters=params)
+
+    lce_forward._halo_accepts_supervised_rows = True
     return lce_forward
 
 

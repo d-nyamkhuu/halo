@@ -241,8 +241,9 @@ def test_every_text_only_composite_load_applies_liger_to_the_config_its_model_ca
     composite = _composite_config(model_type)
 
     def meta_build(source, pc, model_class, model_config, dtype, **kwargs):
+        factory = getattr(model_class, "from_config", None) or model_class._from_config
         with torch.device("meta"):
-            return model_class.from_config(model_config)
+            return factory(model_config)
 
     model = _load(composite, meta_build, text_only=True, liger_kernel_config=None)
 

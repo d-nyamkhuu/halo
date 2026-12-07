@@ -105,11 +105,21 @@ application that still leaves `torch.nn.LayerNorm` rebound raises. No Halo spec 
 One fused head serves the roster. Every family declaring a fused loss installs the same forward
 (`halo/model_loading/liger/cross_entropy.py`), which applies the head transform the family's `HeadTransformSpec`
 declares ([Adding a Model](../models/adding-a-model.md#declare-the-head-transform)): a logit scale (Cohere's
-`logit_scale`) folds onto the hidden states. It refuses the shapes it cannot reproduce: a softcap or a vocabulary
-cut, an `lm_head` bias, and `output_router_logits` on a family whose head adds the router aux loss *after* the
-projection the fused loss replaces (DeepSeek-V4, Laguna and Qwen3.8-Flash-Next, which declare `router_aux_loss_in_head`).
+`logit_scale`) folds onto the hidden states, a vocabulary cut keeps the weight's first rows and a softcap runs inside
+the kernel in fp32. It refuses the shapes it cannot reproduce: an `lm_head` bias, and `output_router_logits` on a
+family whose head adds the router aux loss *after* the projection the fused loss replaces (DeepSeek-V4, Laguna and
+Qwen3.8-Flash-Next, which declare `router_aux_loss_in_head`). An output embedding that is not a plain `nn.Linear` (a
+LoRA or `modules_to_save` head) projects through its own forward instead, and an explicit `skip_logits=True` on one raises.
 A head that casts its logits to fp32 (Nemotron-H, declared `fp32_logits`) keeps the cast on a forward with no labels, so
 a log-softmax over them runs in the dtype it does unfused.
+
+The kernel runs the head GEMM on every row it is handed, ignored targets included, so this forward hands it only the
+rows with a target (`supervised_rows`, or pre-selected `supervised_rows` indices from the collator): a completion-only
+batch skips the prompt's share of the head. On CUDA, bounded-chunk aligned fused linear cross-entropy
+(`halo/kernels/aligned_head_loss.py`) keeps 16-aligned TensorCore widths over truncated vocabularies and scales the
+transient logits chunk budget with device memory (`HALO_ALIGNED_HEAD_CHUNK_MB`, `HALO_CE_TILE_TUNE`). The loss, its
+`num_items_in_batch` denominator and the token accuracy are unchanged; a batch with no target still sends one row,
+so the head takes a zero gradient on every rank.
 
 There the term would silently leave the objective, so use `moe_balancing: bias_update`, or
 `bias_update_transient` on Qwen3.8-Flash-Next, which has no bias slot. A head that only
@@ -127,7 +137,8 @@ and scores the loss itself, so the fused path never runs there either.
 A fused loss there would report as applied while the logits plane materializes anyway, and trade away the
 CE kernel that does reach the decoder. The dispatch therefore forces `fused_linear_cross_entropy` off
 whenever it resolved through the text config, warning if the config requested it, and keeps `cross_entropy`
-on.
+on — unless the text tower's `LigerFamilySpec` registers a `composite_head` hook, which dispatch invokes with
+`fused_loss_applied` while withholding `fused_linear_cross_entropy` from the text-tower applier.
 
 RMSNorm, the fused GLU, RoPE and CE all reach the decoder as usual. For the fused head, train a text-only
 checkpoint (`model_type` = the text tower's), or load a wrapper checkpoint that admits it text-only

@@ -68,7 +68,9 @@ def test_the_delegating_families_resolve_on_the_toolkit_branch():
             f"{model_type} does not delegate to the applier liger_kernel registers for it"
         )
         spec = applier.spec
-        assert spec.rms_norm or spec.gated_rms_norm or spec.glu_mlp, f"{model_type} delegates but adds no role"
+        assert spec.rms_norm or spec.gated_rms_norm or spec.glu_mlp or spec.causal_lm, (
+            f"{model_type} delegates but adds no role"
+        )
 
 
 def test_the_taken_over_roles_are_declared_where_upstreams_variant_is_wrong():
@@ -112,10 +114,10 @@ def test_a_delegating_applier_offers_upstreams_knobs_with_the_toolkit_loss_conve
     parameters = inspect.signature(applier).parameters
     upstream = inspect.signature(applier.upstream).parameters
     assert set(parameters) == set(upstream)
-    # Liger defaults to FLCE on / CE off; the toolkit's are the reverse, because CE keeps the logits every metric
-    # reads.
-    assert parameters["cross_entropy"].default is True
-    assert parameters["fused_linear_cross_entropy"].default is False
+    # Liger defaults to FLCE on / CE off; the toolkit's are the reverse except on large-vocab families declaring
+    # ``flce_default=True``.
+    assert parameters["cross_entropy"].default is (not spec.flce_default)
+    assert parameters["fused_linear_cross_entropy"].default is spec.flce_default
     for name in set(upstream) - {"cross_entropy", "fused_linear_cross_entropy", "model"}:
         assert parameters[name].default == upstream[name].default, f"{name} default drifted from upstream's"
 
@@ -317,11 +319,14 @@ for spec in [s for s in LIGER_FAMILY_SPECS if s.delegates_to_upstream]:
     rope_before = getattr(module, "apply_rotary_pos_emb", None)
     applier = liger_applier(spec.model_types[0])
     names = set(inspect.signature(applier).parameters) - {"model"}
-    # The norm flag proves upstream ran unless the spec took that role over; then its fused-loss head,
-    # which every delegating family leaves to upstream, does (Liger computes no rotary for some of them).
-    proof = "fused_linear_cross_entropy" if "rms_norm" in spec.upstream_off else "rms_norm"
+    # Pick a flag that still delegates to upstream (e.g. rope for gpt_oss where both rms_norm and FLCE are taken over).
+    proof = next(
+        flag
+        for flag in ("rms_norm", "fused_linear_cross_entropy", "rope")
+        if flag in names and flag not in spec.upstream_off
+    )
     applier(**{name: name in ("rms_norm", proof) for name in names})
-    toolkit_roles = set(spec.gated_rms_norm) | set(spec.rms_norm)
+    toolkit_roles = set(spec.gated_rms_norm) | set(spec.rms_norm) | set(spec.causal_lm)
     swapped = {n for n, obj in vars(module).items() if isinstance(obj, type) and before.get(n) is not obj}
     for name in spec.gated_rms_norm:
         role = getattr(getattr(module, name), "_halo_liger_patched_role", None)
