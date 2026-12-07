@@ -8,9 +8,12 @@ from unittest import mock
 
 import pytest
 import torch
-from transformers import Trainer
+from peft import LoraConfig, get_peft_model
+from transformers import Qwen3Config, Qwen3ForCausalLM, Trainer
+from trl import SFTTrainer
 from trl.trainer.utils import entropy_from_logits
 
+import halo.trainers.sft as sft_module
 from halo.data.collators.supervised_rows import SUPERVISED_ROWS_KEY, UNPADDED_MASK_KEY, SupervisedRowsCollator
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.trainers.metrics import world_metrics
@@ -291,6 +294,74 @@ def test_supervised_rows_collator_emits_indices_and_optional_unpadded_mask():
     assert out_unpadded[SUPERVISED_ROWS_KEY].tolist() == [0, 1]
     assert out_unpadded[UNPADDED_MASK_KEY] == ((1, 4), True)
     assert UNPADDED_MASK_KEY not in with_mask(padded)
+
+
+def test_supervised_rows_collator_guard_handles_stubs_and_real_models():
+    """Stub models in unit tests skip ``base_transformers_model``; real ``PreTrainedModel`` and ``PeftModel`` keep
+    identical ``SupervisedRowsCollator`` wrapping."""
+
+    def _build(model_obj):
+        def inner_collator(features):
+            return features
+
+        args = types.SimpleNamespace(
+            use_liger_kernel=True,
+            loss_type="nll",
+            accelerator_config=types.SimpleNamespace(dispatch_batches=False),
+        )
+
+        def _fake_super_init(self, *a, **k):
+            self.model = model_obj
+            self.args = args
+            self.data_collator = inner_collator
+            self.train_dataset = []
+
+        def _fake_init_dist(self, kwargs, **_):
+            self.parallelism_config = types.SimpleNamespace(is_cp_mode=False)
+            return kwargs
+
+        with (
+            mock.patch.object(DistributedSFTTrainer, "_init_distributed_config", _fake_init_dist),
+            mock.patch.object(SFTTrainer, "__init__", _fake_super_init),
+            mock.patch.object(DistributedSFTTrainer, "_configure_distributed_modes"),
+            mock.patch.object(sft_module, "fused_loss_applied", return_value=True),
+        ):
+            return DistributedSFTTrainer(), inner_collator
+
+    for stub in (None, types.SimpleNamespace(config=None)):
+        trainer, inner = _build(stub)
+        assert trainer.data_collator is inner
+
+    cfg = Qwen3Config(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+    )
+    plain = Qwen3ForCausalLM(cfg)
+
+    def plain_fwd(*a, **k):
+        return None
+
+    plain_fwd._halo_accepts_supervised_rows = True
+    plain.forward = plain_fwd
+    trainer, _ = _build(plain)
+    assert isinstance(trainer.data_collator, SupervisedRowsCollator)
+    assert trainer.data_collator.include_unpadded_mask is False
+
+    peft_base = Qwen3ForCausalLM(cfg)
+
+    def peft_fwd(*a, **k):
+        return None
+
+    peft_fwd._halo_accepts_unpadded_mask = True
+    peft_base.forward = peft_fwd
+    peft_model = get_peft_model(peft_base, LoraConfig(r=2, target_modules=["q_proj"]))
+    trainer, _ = _build(peft_model)
+    assert isinstance(trainer.data_collator, SupervisedRowsCollator)
+    assert trainer.data_collator.include_unpadded_mask is True
 
 
 if __name__ == "__main__":
