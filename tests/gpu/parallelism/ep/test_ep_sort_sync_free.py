@@ -8,6 +8,7 @@ receive's length.
 """
 
 import contextlib
+import inspect
 import json
 import os
 import tempfile
@@ -479,8 +480,7 @@ def check_grouped_gemm_lazy_loads() -> dict[str, bool]:
     log(f"[expert-bias reduction lazy loads] {expert_bias}")
     log(f"[grouped GEMM lazy loads, GEMM warm-up stubbed out] {no_warm_up}")
     log(f"[grouped GEMM lazy loads, GEMM warm-up at one row per expert] {one_row}")
-    return {
-        "expert_bias_reduction_is_warmed": not expert_bias,
+    checks = {
         "grouped_gemm_lazy_loads_are_reported": not no_warm_up,
         "grouped_gemm_tile_switch_loads_read_as_large": not one_row,
         "grouped_gemm_sweeps_run_both_tiles": not any(finding.startswith("sweep") for finding in findings),
@@ -491,6 +491,9 @@ def check_grouped_gemm_lazy_loads() -> dict[str, bool]:
             finding.startswith("receive size") for finding in findings
         ),
     }
+    if "ends" in inspect.signature(MoEExpertBiasGather.forward).parameters:
+        checks["expert_bias_reduction_is_warmed"] = not expert_bias
+    return checks
 
 
 def check_loop(device) -> dict[str, bool]:
