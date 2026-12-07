@@ -179,5 +179,23 @@ def test_mamba_diag_tile_mb_override_scales_tile_chunks(monkeypatch):
     scan_mod._adaptive_diag_tile_bytes.cache_clear()
 
 
+def test_fast_host_kill_switch_matches_the_torch_construction():
+    assert _probe("scan_findings", 'os.environ["HALO_MAMBA_FAST_HOST"] = "0"\n') == []
+
+
+def test_chunk_document_starts_memoizes_repeated_calls():
+    device = torch.device("cpu")
+    a = scan_mod._chunk_document_starts(None, 2, 4, 8, device, use_cache=True)
+    b = scan_mod._chunk_document_starts(None, 2, 4, 8, device, use_cache=True)
+    assert a is b
+    starts = torch.tensor([[0, 0, 2, 2, 2, 5, 5, 5]], dtype=torch.int64)
+    c1 = scan_mod._chunk_document_starts(starts, 1, 1, 8, device, use_cache=True)
+    c2 = scan_mod._chunk_document_starts(starts, 1, 1, 8, device, use_cache=True)
+    assert c1 is c2
+    starts[0, 5] = 4
+    c3 = scan_mod._chunk_document_starts(starts, 1, 1, 8, device, use_cache=True)
+    assert c3 is not c1 and c3[0, 0, 5].item() == 4
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

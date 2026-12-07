@@ -5,6 +5,8 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from halo.kernels.mamba2_chunk_scan import _direct_ready, _launch_triton, mamba_fast_host_enabled
+
 _CONV_BWD_BLOCK_T = 64
 _CONV_BWD_TILE = 128
 
@@ -202,12 +204,25 @@ class _ConvStep(torch.autograd.Function):
         # The two inputs are slices of the same contiguous projection.
         convolved = torch.empty(raw.shape, device=raw.device, dtype=raw.dtype)
         steps = torch.empty(dt.shape, device=dt.device, dtype=torch.float32)
-        _conv_step_kernel[(batch * length, triton.cdiv(channels, 128) + 1)](
-            raw, weight, bias, dt, dt_bias, starts, valid, convolved, steps, length, raw.stride(1), *limits,
-            channels, heads, bias is not None, starts is not None, valid is not None, 128, triton.next_power_of_2(heads),
+        fast_host = mamba_fast_host_enabled()
+        ptrs = (
+            weight.data_ptr(), dt_bias.data_ptr(), 0 if bias is None else bias.data_ptr(),
+            0 if starts is None else starts.data_ptr(), 0 if valid is None else valid.data_ptr(),
+        )  # fmt: skip
+        dev, stream = _direct_ready(fast_host, raw, ptrs, (length, raw.stride(1)))
+        ce = (channels, heads, bias is not None, starts is not None, valid is not None, 128, triton.next_power_of_2(heads))  # fmt: skip
+        key = (
+            ("csf_in", dev, raw.dtype, weight.dtype, None if bias is None else bias.dtype, dt.dtype, dt_bias.dtype,
+             None if starts is None else starts.dtype, None if valid is None else valid.dtype, ce)
+            if dev >= 0 else None
+        )  # fmt: skip
+        _launch_triton(
+            _conv_step_kernel, (batch * length, triton.cdiv(channels, 128) + 1, 1), stream, key, ce,
+            raw, weight, bias, dt, dt_bias, starts, valid, convolved, steps, length, raw.stride(1), limits[0], limits[1],
         )  # fmt: skip
         ctx.save_for_backward(raw, dt, weight, bias, dt_bias, starts, valid)
         ctx.limits = limits
+        ctx.fast_host = fast_host
         return convolved, steps
 
     @staticmethod
@@ -216,7 +231,7 @@ class _ConvStep(torch.autograd.Function):
         batch, length, channels = raw.shape
         t_blocks = triton.cdiv(length, _CONV_BWD_BLOCK_T)
         total_blocks = batch * t_blocks
-        dy_c = dy.contiguous()
+        dy_c = dy if dy.is_contiguous() else dy.contiguous()
         draw = torch.empty((batch, length, channels), device=raw.device, dtype=raw.dtype)
         dw_part = torch.empty((total_blocks, channels, 4), device=raw.device, dtype=torch.float32)
         dbias_part = (
@@ -224,10 +239,20 @@ class _ConvStep(torch.autograd.Function):
             if bias is not None
             else dw_part
         )
-        _conv_step_bwd_kernel[(total_blocks, triton.cdiv(channels, _CONV_BWD_TILE))](
-            raw, dy_c, weight, bias, starts, valid, draw, dw_part, dbias_part, length, raw.stride(0), raw.stride(1),
-            t_blocks, channels, bias is not None, starts is not None, valid is not None, _CONV_BWD_BLOCK_T,
-            _CONV_BWD_TILE,
+        ptrs = (
+            dy_c.data_ptr(), weight.data_ptr(), 0 if bias is None else bias.data_ptr(),
+            0 if starts is None else starts.data_ptr(), 0 if valid is None else valid.data_ptr(),
+        )  # fmt: skip
+        dev, stream = _direct_ready(ctx.fast_host, raw, ptrs, (length, raw.stride(0), raw.stride(1), t_blocks))
+        ce = (channels, bias is not None, starts is not None, valid is not None, _CONV_BWD_BLOCK_T, _CONV_BWD_TILE)
+        key = (
+            ("csb_in", dev, raw.dtype, dy_c.dtype, weight.dtype, None if bias is None else bias.dtype,
+             None if starts is None else starts.dtype, None if valid is None else valid.dtype, ce)
+            if dev >= 0 else None
+        )  # fmt: skip
+        _launch_triton(
+            _conv_step_bwd_kernel, (total_blocks, triton.cdiv(channels, _CONV_BWD_TILE), 1), stream, key, ce,
+            raw, dy_c, weight, bias, starts, valid, draw, dw_part, dbias_part, length, raw.stride(0), raw.stride(1), t_blocks,
         )  # fmt: skip
         dw = dw_part.sum(0).to(weight.dtype) if ctx.needs_input_grad[2] else None
         dbias = dbias_part.sum(0).to(bias.dtype) if (bias is not None and ctx.needs_input_grad[3]) else None
@@ -237,8 +262,12 @@ class _ConvStep(torch.autograd.Function):
 
 def mamba_conv_scan_inputs(projected, inner, channels, weight, bias, dt_bias, limits, starts, mask):
     """Convolve each document and activate its time steps in one launch. The gate stays a projection view."""
-    gate, raw, dt = projected.contiguous().split((inner, channels, dt_bias.numel()), -1)
-    convolved, steps = _ConvStep.apply(
-        raw, dt, weight, bias, dt_bias.contiguous(), limits, starts, None if mask is None else mask.contiguous()
-    )
+    if not projected.is_contiguous():
+        projected = projected.contiguous()
+    gate, raw, dt = projected.split((inner, channels, dt_bias.numel()), -1)
+    if not dt_bias.is_contiguous():
+        dt_bias = dt_bias.contiguous()
+    if mask is not None and not mask.is_contiguous():
+        mask = mask.contiguous()
+    convolved, steps = _ConvStep.apply(raw, dt, weight, bias, dt_bias, limits, starts, mask)
     return gate, convolved, steps

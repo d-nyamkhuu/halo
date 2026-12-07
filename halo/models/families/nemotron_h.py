@@ -318,7 +318,8 @@ def _conv_scan_training(mixer, hidden, mask, seq_idx):
         raise ValueError("seq_idx must match the scan batch and sequence dimensions")
     report_backend("mamba", "conv_scan_training", diag_tile=f"{diag_tile_bytes(hidden) // (1024 * 1024)}MiB")
     starts = None if seq_idx is None else _row_starts(seq_idx)
-    projected = mixer.in_proj(nemotron_modeling.apply_mask_to_padding_states(hidden, mask))
+    masked_hidden = hidden if mask is None else nemotron_modeling.apply_mask_to_padding_states(hidden, mask)
+    projected = mixer.in_proj(masked_hidden)
     gate, y, steps = mamba_conv_scan_inputs(
         projected,
         mixer.intermediate_size,
@@ -332,11 +333,12 @@ def _conv_scan_training(mixer, hidden, mask, seq_idx):
     )
     groups = mixer.n_groups * mixer.ssm_state_size
     x, b, c = y.split((mixer.intermediate_size, groups, groups), -1)
+    a_log = mixer.A_log if mixer.A_log.dtype == torch.float32 else mixer.A_log.float()
     with torch.autocast(hidden.device.type, enabled=False):
         out, _ = mamba2_chunk_scan(
             x.unflatten(-1, (mixer.num_heads, mixer.head_dim)),
             steps,
-            -mixer.A_log.float().exp(),
+            -a_log.exp(),
             b.unflatten(-1, (mixer.n_groups, mixer.ssm_state_size)),
             c.unflatten(-1, (mixer.n_groups, mixer.ssm_state_size)),
             mixer.D,
