@@ -53,6 +53,9 @@ class LigerFamilySpec:
     # The head adds the router aux loss after the projection the fused loss replaces, so the fused forward refuses
     # `output_router_logits`; a head that only forwards the flag passes it through.
     router_aux_loss_in_head: bool = False
+    # Name of the module-level load-balancing loss function (e.g. ``load_balancing_loss_func``) the toolkit fused head
+    # calls when ``output_router_logits`` is active, reproducing the model's in-head aux-loss addition.
+    router_aux_loss_fn: str = ""
     # Whether Liger's generic rotary computes this family's `apply_rotary_pos_emb`. False for every
     # partial, interleaved, mrope, YARN or per-layer-type rotary.
     rope: bool = False
@@ -88,6 +91,12 @@ class LigerFamilySpec:
             )
         if self.router_aux_loss_in_head and not self.causal_lm:
             raise ValueError(f"LigerFamilySpec for {self.model_types} declares an in-head aux loss but no causal_lm")
+        if self.router_aux_loss_fn and not self.causal_lm:
+            raise ValueError(f"LigerFamilySpec for {self.model_types} declares router_aux_loss_fn but no causal_lm")
+        if self.router_aux_loss_fn and self.router_aux_loss_in_head:
+            raise ValueError(
+                f"LigerFamilySpec for {self.model_types} sets both router_aux_loss_fn and router_aux_loss_in_head"
+            )
         if self.fp32_logits and not self.causal_lm:
             raise ValueError(f"LigerFamilySpec for {self.model_types} declares fp32 logits but no causal_lm")
         if self.rms_norm_casting_mode not in _RMS_NORM_CASTING_MODES:
@@ -253,18 +262,21 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         delegates_to_upstream=True,
         upstream_off=("rms_norm",),
     ),
-    # GptOss: upstream owns the rotary (half-width cos/sin, algebraically `rotate_half`) and the head, but applies the
-    # llama-cast `LigerRMSNorm` to a norm multiplying its weight in fp32 before the cast back, Gemma's mode, so the
-    # norm is taken over on torch's fused kernel. Upstream's `swiglu` is a no-op and the EP layer runs the clamped GLU
-    # through its own fused kernel.
+    # GptOss: upstream owns the rotary (half-width cos/sin, algebraically `rotate_half`); Halo takes over the norm
+    # (Gemma casting mode on torch's fused kernel) and the fused causal-LM head (supervised-row filtering and bounded
+    # chunks with `load_balancing_loss_func`, default on because the `[B*S, 201088]` logits plane binds memory and
+    # compute). Upstream's `swiglu` is a no-op and the EP layer runs the clamped GLU through its own fused kernel.
     LigerFamilySpec(
         model_types=("gpt_oss",),
         modeling_module="transformers.models.gpt_oss.modeling_gpt_oss",
         rms_norm=("GptOssRMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
+        causal_lm=("GptOssForCausalLM",),
+        router_aux_loss_fn="load_balancing_loss_func",
+        flce_default=True,
         delegates_to_upstream=True,
-        upstream_off=("rms_norm",),
+        upstream_off=("rms_norm", "fused_linear_cross_entropy"),
     ),
     # Gemma 4: the norms (fp32 normalize and weight multiply, some weightless) take torch's fused kernel.
     # Upstream owns the rotary (off) and the head. `geglu` is taken over for `Gemma4TextMLP`, the dense

@@ -229,5 +229,20 @@ def test_core_ep_flags_are_rank_uniform_and_catch_divergence(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
+def test_gptoss_track_flags_are_rank_uniform_and_catch_divergence(monkeypatch):
+    """GPT-OSS track rank-symmetric flags resolve via their owners and catch a single-rank flip."""
+    gptoss_flags = ("HALO_GPTOSS_PACKED_GATE_UP", "HALO_RESIDUAL_RMS_NORM")
+    for name in gptoss_flags:
+        monkeypatch.delenv(name, raising=False)
+    baseline = rank_uniform_env.rank_uniform_settings()
+    for name in gptoss_flags:
+        assert baseline[name] is True, name
+        monkeypatch.setenv(name, "1")
+        assert rank_uniform_env.rank_uniform_settings()[name] is True, name
+        monkeypatch.setenv(name, "0")
+        assert rank_uniform_env.rank_uniform_settings()[name] is False, name
+        monkeypatch.delenv(name, raising=False)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

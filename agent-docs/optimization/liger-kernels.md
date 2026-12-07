@@ -165,7 +165,7 @@ over (`upstream_off`) a role upstream gets wrong for the family.
 | Qwen3.5 / 3.6 dense | `qwen3_5`, `qwen3_5_text` | RMSNorm, `Qwen3_5MLP`, FLCE | GDN gated norm → `fla` |
 | Qwen3.5 / 3.6 MoE | `qwen3_5_moe`, `qwen3_5_moe_text` | RMSNorm, FLCE | GDN gated norm → `fla`; takes over `swiglu`: shared-expert `Qwen3_5MoeMLP`, withholding upstream's [routed-expert swap](#routed-experts) |
 | Qwen3-Next | `qwen3_next` | RMSNorm, FLCE | GDN gated norm → `fla`; takes over `swiglu`: dense + shared-expert `Qwen3NextMLP`, withholding upstream's [routed-expert swap](#routed-experts) |
-| GptOss | `gpt_oss` | RoPE, FLCE | takes over RMSNorm with torch's fused `F.rms_norm` (`rms_norm_kernel="native"`): `GptOssRMSNorm` multiplies its weight in fp32 before the cast back (Gemma's casting mode); upstream applies the llama-cast `LigerRMSNorm`, a bf16-ULP deviation on every norm |
+| GptOss | `gpt_oss` | RoPE | takes over RMSNorm with torch's fused `F.rms_norm` (`rms_norm_kernel="native"`): `GptOssRMSNorm` multiplies its weight in fp32 before the cast back (Gemma's casting mode); upstream applies the llama-cast `LigerRMSNorm`, a bf16-ULP deviation on every norm. Takes over FLCE (`GptOssForCausalLM`, `flce_default=True`, `router_aux_loss_fn="load_balancing_loss_func"`) with supervised-row filtering and bounded chunks |
 | Gemma 4 | `gemma4_text` (the `gemma4` wrapper resolves here) | FLCE | takes over RMSNorm with torch's fused `F.rms_norm` (`rms_norm_kernel="native"`: fp32 normalize and weight multiply, one cast; covers the weightless `with_scale=False` norms too). At [2048, 2816] bf16 on one B300 it runs fwd+bwd in 51 µs against LigerRMSNorm's gemma mode at 203 µs, and launches in 75 µs against 218 µs, with the same error against fp64. Takes over GeGLU: `Gemma4TextMLP` is the dense MLP every decoder layer keeps beside its experts, so the EP layer never replaces it; Halo's fused GLU probes its activation and survives EP, where upstream's swap is forced off |
 
 `delegates_to_upstream` makes that a build-time contract: the upstream applier is looked up in liger-kernel's
@@ -414,9 +414,11 @@ clamped/interleaved expert FFN has no standard-SwiGLU equivalent, so `swiglu` is
 defaults off. FLCE is supported ([measured](#crossentropy-vs-fusedlinearcrossentropy)).
 
 The effective options are `rope`, `cross_entropy`, `fused_linear_cross_entropy` and `rms_norm`. Halo's spec
-serves the last with Gemma's casting mode (`GptOssRMSNorm` multiplies its weight in fp32 before the cast
-back). Upstream's llama-cast swap rounds before the multiply and moves every norm by a bf16 ULP, on the
-family the on-policy RL trainers score against a vLLM copy running the eager norm.
+takes over `fused_linear_cross_entropy` by default, calling `load_balancing_loss_func` when
+`output_router_logits` is active with supervised-row filtering and bounded chunks. It also serves `rms_norm`
+with Gemma's casting mode (`GptOssRMSNorm` multiplies its weight in fp32 before the cast back). Upstream's
+llama-cast swap rounds before the multiply and moves every norm by a bf16 ULP, on the family the on-policy RL
+trainers score against a vLLM copy running the eager norm.
 
 The EP MoE layer's own clamped SwiGLU is independent of Liger. The per-expert loop,
 [grouped GEMM](grouped-gemm.md) and ETP all run the same fused Triton kernel `GluCombine.gptoss`

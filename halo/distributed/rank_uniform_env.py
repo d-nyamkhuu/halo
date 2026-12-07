@@ -16,6 +16,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
+from halo.distributed.expert_parallel.families.gpt_oss import gptoss_packed_gate_up_enabled
 from halo.distributed.expert_parallel.moe_layer.layer import ep_wgrad_overlap_enabled
 from halo.distributed.fsdp import fsdp_early_head_reduce_enabled
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB, async_grad_reduce_enabled
@@ -23,6 +24,7 @@ from halo.env import env_flag, fs_probe_timeout, nccl_timeout, store_timeout, we
 from halo.kernels import fp32_matmul, moe_permute, quack_grouped_mm
 from halo.kernels.fused_router import fused_router_enabled
 from halo.kernels.gradient_norm import fused_grad_norm_enabled
+from halo.kernels.residual_rms_norm import residual_rms_norm_enabled
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
@@ -78,6 +80,8 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_ASYNC_GRAD_REDUCE": async_grad_reduce_enabled(),
         "HALO_FSDP_EARLY_HEAD_REDUCE": fsdp_early_head_reduce_enabled(),
         "HALO_AUTO_CUDA_MAX_CONNECTIONS": auto_cuda_max_connections_enabled(),
+        "HALO_GPTOSS_PACKED_GATE_UP": gptoss_packed_gate_up_enabled(),
+        "HALO_RESIDUAL_RMS_NORM": residual_rms_norm_enabled(),
         "HALO_EP_CAPACITY_DEDUP": EP_CAPACITY_DEDUP,
         "HALO_DEEPEP_GPU_TIMEOUT_SECONDS": DEEPEP_GPU_TIMEOUT_S,
         "HALO_DEEPEP_NUM_SMS": DEEPEP_NUM_SMS,

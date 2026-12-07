@@ -644,7 +644,7 @@ def test_finalize_turns_the_withheld_roles_off_for_trls_reapplication():
     training_config = _training_config(None)
     finalize_liger_after_direct_load(training_config, True, model)
     assert training_config.use_liger_kernel is True
-    assert training_config.liger_kernel_config == {**applied, "rms_norm": False}
+    assert training_config.liger_kernel_config == {**applied, "rms_norm": False, "fused_linear_cross_entropy": False}
     assert model.config._halo_liger_applied_config == applied, "the effective record must not change"
 
     # Through a wrapper's text config too: Gemma 4's dense GeGLU and its norms are the toolkit's.

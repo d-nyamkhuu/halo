@@ -74,11 +74,14 @@ def test_the_delegating_families_resolve_on_the_toolkit_branch():
 
 
 def test_the_taken_over_roles_are_declared_where_upstreams_variant_is_wrong():
-    """Upstream's llama-cast norm miscasts ``GptOssRMSNorm``, its ``geglu`` would be force-stripped under EP, and
-    its Qwen ``swiglu`` also swaps the routed experts."""
+    """Upstream's llama-cast norm miscasts ``GptOssRMSNorm`` and its fused head scores ignored rows without chunk
+    bounds; Gemma 4's ``geglu`` would be force-stripped under EP, and Qwen ``swiglu`` also swaps the routed experts."""
     by_type = {spec.model_types[0]: spec for spec in DELEGATING_SPECS}
-    assert by_type["gpt_oss"].upstream_off == ("rms_norm",)
+    assert by_type["gpt_oss"].upstream_off == ("rms_norm", "fused_linear_cross_entropy")
     assert by_type["gpt_oss"].rms_norm == ("GptOssRMSNorm",) and by_type["gpt_oss"].rms_norm_casting_mode == "gemma"
+    assert by_type["gpt_oss"].causal_lm == ("GptOssForCausalLM",)
+    assert by_type["gpt_oss"].router_aux_loss_fn == "load_balancing_loss_func"
+    assert by_type["gpt_oss"].flce_default is True
     assert by_type["gemma4_text"].upstream_off == ("geglu", "rms_norm")
     assert by_type["gemma4_text"].rms_norm == ("Gemma4RMSNorm",)
     assert by_type["gemma4_text"].rms_norm_kernel == "native"

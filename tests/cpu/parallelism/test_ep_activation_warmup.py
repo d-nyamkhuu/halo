@@ -262,12 +262,13 @@ def _gather_kernels(top_k: int, local_slots: int, padded: bool) -> set[tuple]:
     tokens = torch.zeros(rows, width, dtype=torch.bfloat16)[:, :HIDDEN]
     token_idx = torch.arange(local_slots) % rows
     inv_map = torch.zeros(rows, top_k, dtype=torch.long)
-    expert_ids = torch.arange(local_slots) % LOCAL_EXPERTS
+    expert_ids = (torch.arange(local_slots) % LOCAL_EXPERTS).sort().values
+    ends = expert_ids.bincount(minlength=LOCAL_EXPERTS).cumsum(0).int()
     biases = [torch.zeros(LOCAL_EXPERTS, HIDDEN, dtype=dtype) for dtype in (torch.bfloat16, torch.float32)]
     with KernelLaunches() as launches:
         moe_permute.MoEGatherPermute.apply(tokens, token_idx, inv_map)
         for bias in biases:
-            moe_permute.MoEExpertBiasGather.apply(bias, expert_ids)
+            moe_permute.MoEExpertBiasGather.apply(bias, expert_ids, ends)
     return launches.kernels
 
 

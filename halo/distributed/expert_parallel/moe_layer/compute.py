@@ -189,7 +189,11 @@ class EPExpertComputeMixin:
                 if grouped:
                     self._warm_expert_gemm(device, dtype, hidden)
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
-                    warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
+                    unpermute_bias = self._unpermute_bias()
+                    if unpermute_bias is None:
+                        warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
+                    else:
+                        warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype, unpermute_bias.dtype)
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
@@ -267,6 +271,10 @@ class EPExpertComputeMixin:
             return self._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
         return self._compute_experts_loop(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
+    def _unpermute_bias(self) -> torch.Tensor | None:
+        """Optional per-expert output bias fused directly into :class:`MoEWeightedUnpermute`."""
+        return None
+
     def _compute_experts_grouped(
         self,
         tokens: torch.Tensor,
@@ -285,6 +293,17 @@ class EPExpertComputeMixin:
         with torch.amp.autocast("cuda", dtype=output_dtype):
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
+        unpermute_bias = self._unpermute_bias()
+        if unpermute_bias is not None:
+            return MoEWeightedUnpermute.apply(
+                expert_out.to(output_dtype).contiguous(),
+                sorted_weights.to(output_dtype),
+                sorted_token_idx,
+                inv_map,
+                unpermute_bias,
+                sorted_expert_ids,
+                offs,
+            )
         return MoEWeightedUnpermute.apply(
             expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
         )
