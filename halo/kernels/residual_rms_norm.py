@@ -10,6 +10,17 @@ import triton.language as tl
 import halo.hardware as _hardware
 from halo.env import env_flag
 
+try:
+    from halo.kernels.triton_fast_launch import launch_triton_fast
+except ImportError:
+
+    def launch_triton_fast(jit_fn, grid, _cache_key, args, *, device_index, kwargs=None):
+        jit_fn[grid](*args, **(kwargs or {}))
+
+
+_FP_NO_FUSION = {"enable_fp_fusion": False}
+_BWD_KWARGS = {"num_warps": 8, "enable_fp_fusion": False}
+
 
 def residual_rms_norm_enabled() -> bool:
     """Whether fused residual-add + RMSNorm is enabled (default on)."""
@@ -91,17 +102,14 @@ class _AddRMSNorm(torch.autograd.Function):
         n_rows = residual_c.numel() // width
         rstd = torch.empty((n_rows,), dtype=torch.float32, device=residual_c.device)
         if n_rows:
-            _add_rms_norm_fwd[(n_rows,)](
-                residual_c,
-                delta_c,
-                weight_c,
-                s,
-                y,
-                rstd,
-                width,
-                eps,
-                triton.next_power_of_2(width),
-                enable_fp_fusion=False,
+            block = triton.next_power_of_2(width)
+            launch_triton_fast(
+                _add_rms_norm_fwd,
+                (n_rows,),
+                (residual_c.dtype, delta_c.dtype, weight_c.dtype, width, eps),
+                (residual_c, delta_c, weight_c, s, y, rstd, width, eps, block),
+                device_index=residual_c.device.index,
+                kwargs=_FP_NO_FUSION,
             )
         ctx.save_for_backward(s, weight_c, rstd)
         return y, s
@@ -128,23 +136,40 @@ class _AddRMSNorm(torch.autograd.Function):
         dev = torch.cuda.current_device() if s.device.index is None else s.device.index
         num_progs = 2 * _hardware.device_sm_count(dev)
         dw_part = torch.empty((num_progs, width), dtype=torch.float32, device=s.device) if needs_w else weight
-        _add_rms_norm_bwd[(num_progs,)](
-            s,
-            weight,
-            rstd,
-            grad_y_c,
-            grad_s_c,
-            dx,
-            dw_part,
-            n_rows,
-            width,
-            triton.next_power_of_2(width),
-            num_progs,
-            HAS_DS_IN=has_ds,
-            NEED_DX=needs_x,
-            NEED_DW=needs_w,
-            num_warps=8,
-            enable_fp_fusion=False,
+        block = triton.next_power_of_2(width)
+        launch_triton_fast(
+            _add_rms_norm_bwd,
+            (num_progs,),
+            (
+                s.dtype,
+                weight.dtype,
+                grad_y_c.dtype,
+                grad_s_c.dtype,
+                dw_part.dtype,
+                width,
+                num_progs,
+                has_ds,
+                needs_x,
+                needs_w,
+            ),
+            (
+                s,
+                weight,
+                rstd,
+                grad_y_c,
+                grad_s_c,
+                dx,
+                dw_part,
+                n_rows,
+                width,
+                block,
+                num_progs,
+                has_ds,
+                needs_x,
+                needs_w,
+            ),
+            device_index=dev,
+            kwargs=_BWD_KWARGS,
         )
         dw = dw_part.sum(dim=0).to(weight.dtype) if needs_w else None
         return (dx if needs_r else None), (dx if needs_d else None), dw, None

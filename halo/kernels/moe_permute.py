@@ -11,16 +11,26 @@ import halo.hardware as _hardware
 from halo.env import env_flag
 from halo.kernels.histogram import sync_free_bincount
 
+try:
+    from halo.kernels.triton_fast_launch import launch_triton_fast
+except ImportError:
+
+    def launch_triton_fast(jit_fn, grid, _cache_key, args, *, device_index, kwargs=None):
+        jit_fn[grid](*args, **(kwargs or {}))
+
+
 _BLOCK_H = 1024
 _UNPERMUTE_ROWS_PER_CTA = 4
 _SEG_BWD_BLOCK_H = 1024
 _SEG_BWD_NUM_WARPS = 8
+_SEG_BWD_KWARGS = {"num_warps": _SEG_BWD_NUM_WARPS}
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
 _SMALL_INDEX_ROWS = 16
 # Dynamic row-split bounds for per-expert bias reduction: saturates wide GPUs and breaks routing
 # skew without atomics while keeping the fp32 partial buffer small (<=1024 rows).
 _BIAS_SUM_BLOCK_COLS = 256
 _BIAS_SUM_NUM_WARPS = 4
+_BIAS_SUM_KWARGS = {"num_warps": _BIAS_SUM_NUM_WARPS}
 _BIAS_SPLIT_R_MIN_ROWS = 64
 _BIAS_SPLIT_R_MAX_PROGRAMS = 1024
 _BIAS_SPLIT_R_SMS_MULT = 8
@@ -251,24 +261,45 @@ def _gather_reduce(
     if n_out == 0:
         return out
     src = src.contiguous()
+    has_weight = weight is not None
+    w_arg = weight.contiguous() if has_weight else src
     has_bias = bias is not None and expert_ids is not None
     bias_c = bias.contiguous() if has_bias else src
     eids_c = expert_ids.contiguous() if has_bias else inv_map
+    inv_c = inv_map.contiguous()
+    same_bias_dtype = has_bias and bias_c.dtype == src.dtype
     grid = (n_out, triton.cdiv(hidden, _BLOCK_H))
-    _gather_reduce_kernel[grid](
-        src,
-        weight.contiguous() if weight is not None else src,
-        bias_c,
-        eids_c,
-        inv_map.contiguous(),
-        out,
-        src.shape[0],
-        hidden,
-        TOP_K=top_k,
-        HAS_WEIGHT=weight is not None,
-        HAS_BIAS=has_bias,
-        SAME_BIAS_DTYPE=has_bias and bias_c.dtype == src.dtype,
-        BLOCK_H=_BLOCK_H,
+    launch_triton_fast(
+        _gather_reduce_kernel,
+        grid,
+        (
+            src.dtype,
+            w_arg.dtype,
+            bias_c.dtype,
+            eids_c.dtype,
+            inv_c.dtype,
+            hidden,
+            top_k,
+            has_weight,
+            has_bias,
+            same_bias_dtype,
+        ),
+        (
+            src,
+            w_arg,
+            bias_c,
+            eids_c,
+            inv_c,
+            out,
+            src.shape[0],
+            hidden,
+            top_k,
+            has_weight,
+            has_bias,
+            same_bias_dtype,
+            _BLOCK_H,
+        ),
+        device_index=src.device.index,
     )
     return out
 
@@ -324,18 +355,25 @@ def _reduce_sorted_bias_grad(grad_out: torch.Tensor, ends: torch.Tensor, bias_dt
         split_r = _bias_split_r(experts, grad_out.shape[0], grad_out.device)
         partial = grad_out.new_empty((split_r * experts, width), dtype=torch.float32)
         row_stride, col_stride = grad_out.stride()
-        _expert_bias_sum_kernel[(experts * split_r, triton.cdiv(width, _BIAS_SUM_BLOCK_COLS))](
-            grad_out,
-            ends,
-            partial,
-            experts,
-            width,
-            split_r,
-            row_stride,
-            col_stride,
-            CONTIGUOUS_COLS=col_stride == 1,
-            COLS=_BIAS_SUM_BLOCK_COLS,
-            num_warps=_BIAS_SUM_NUM_WARPS,
+        contig_cols = col_stride == 1
+        launch_triton_fast(
+            _expert_bias_sum_kernel,
+            (experts * split_r, triton.cdiv(width, _BIAS_SUM_BLOCK_COLS)),
+            (grad_out.dtype, ends.dtype, experts, width, contig_cols),
+            (
+                grad_out,
+                ends,
+                partial,
+                experts,
+                width,
+                split_r,
+                row_stride,
+                col_stride,
+                contig_cols,
+                _BIAS_SUM_BLOCK_COLS,
+            ),
+            device_index=grad_out.device.index,
+            kwargs=_BIAS_SUM_KWARGS,
         )
         if split_r == 1:
             return partial.to(bias_dtype)
@@ -410,27 +448,48 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                 dtype=torch.float32,
             )
             db_part = torch.empty((split_r * num_experts, hidden), device=grad_out.device, dtype=torch.float32)
-            _weighted_unpermute_bwd_segmented_kernel[(num_experts * split_r, n_col_tiles)](
-                grad_out,
-                expert_out if ctx.weight_grad else grad_expert,
-                weights,
-                bias if has_bias_bwd else grad_expert,
-                offs,
-                sorted_token_idx,
-                grad_expert,
-                grad_w_part,
-                db_part,
-                num_experts,
-                hidden,
-                n_col_tiles,
-                grad_out.stride(0),
-                split_r,
-                int(ctx.weight_grad),
-                HAS_BIAS=has_bias_bwd,
-                SAME_BIAS_DTYPE=has_bias_bwd and bias.dtype == expert_out.dtype,
-                NEED_BIAS_GRAD=True,
-                BLOCK_H=_SEG_BWD_BLOCK_H,
-                num_warps=_SEG_BWD_NUM_WARPS,
+            exp_arg = expert_out if ctx.weight_grad else grad_expert
+            bias_arg = bias if has_bias_bwd else grad_expert
+            same_bias_dtype = has_bias_bwd and bias.dtype == expert_out.dtype
+            launch_triton_fast(
+                _weighted_unpermute_bwd_segmented_kernel,
+                (num_experts * split_r, n_col_tiles),
+                (
+                    grad_out.dtype,
+                    exp_arg.dtype,
+                    weights.dtype,
+                    bias_arg.dtype,
+                    offs.dtype,
+                    sorted_token_idx.dtype,
+                    num_experts,
+                    hidden,
+                    n_col_tiles,
+                    has_bias_bwd,
+                    same_bias_dtype,
+                ),
+                (
+                    grad_out,
+                    exp_arg,
+                    weights,
+                    bias_arg,
+                    offs,
+                    sorted_token_idx,
+                    grad_expert,
+                    grad_w_part,
+                    db_part,
+                    num_experts,
+                    hidden,
+                    n_col_tiles,
+                    grad_out.stride(0),
+                    split_r,
+                    int(ctx.weight_grad),
+                    has_bias_bwd,
+                    same_bias_dtype,
+                    True,
+                    _SEG_BWD_BLOCK_H,
+                ),
+                device_index=grad_out.device.index,
+                kwargs=_SEG_BWD_KWARGS,
             )
             grad_weights = (
                 (grad_w_part.squeeze(1) if n_col_tiles == 1 else grad_w_part.sum(dim=1))
@@ -446,25 +505,47 @@ class MoEWeightedUnpermute(torch.autograd.Function):
             grad_weights = torch.empty(n_sorted if ctx.weight_grad else 0, device=grad_out.device, dtype=torch.float32)
             rows_per_cta = _UNPERMUTE_ROWS_PER_CTA if fused_unpermute_bias_bwd_enabled() else 1
             if n_sorted:
-                _weighted_unpermute_bwd_kernel[(triton.cdiv(n_sorted, rows_per_cta),)](
-                    grad_out,
-                    # Unread without the weight gradient; grad_expert has expert_out's dtype, so the binary is the same.
-                    expert_out if ctx.weight_grad else grad_expert,
-                    weights,
-                    bias if has_bias_bwd else grad_expert,
-                    expert_ids if has_bias_bwd else sorted_token_idx,
-                    sorted_token_idx,
-                    grad_expert,
-                    grad_weights,
-                    n_sorted,
-                    hidden,
-                    grad_out.stride(0),
-                    int(ctx.weight_grad),
-                    HAS_BIAS=has_bias_bwd,
-                    SAME_BIAS_DTYPE=has_bias_bwd and bias.dtype == expert_out.dtype,
-                    EXACT_H=(hidden % _BLOCK_H == 0),
-                    ROWS_PER_CTA=rows_per_cta,
-                    BLOCK_H=_BLOCK_H,
+                exp_arg = expert_out if ctx.weight_grad else grad_expert
+                bias_arg = bias if has_bias_bwd else grad_expert
+                eids_arg = expert_ids if has_bias_bwd else sorted_token_idx
+                same_bias_dtype = has_bias_bwd and bias.dtype == expert_out.dtype
+                exact_h = hidden % _BLOCK_H == 0
+                launch_triton_fast(
+                    _weighted_unpermute_bwd_kernel,
+                    (triton.cdiv(n_sorted, rows_per_cta),),
+                    (
+                        grad_out.dtype,
+                        exp_arg.dtype,
+                        weights.dtype,
+                        bias_arg.dtype,
+                        eids_arg.dtype,
+                        sorted_token_idx.dtype,
+                        hidden,
+                        has_bias_bwd,
+                        same_bias_dtype,
+                        exact_h,
+                        rows_per_cta,
+                    ),
+                    (
+                        grad_out,
+                        exp_arg,
+                        weights,
+                        bias_arg,
+                        eids_arg,
+                        sorted_token_idx,
+                        grad_expert,
+                        grad_weights,
+                        n_sorted,
+                        hidden,
+                        grad_out.stride(0),
+                        int(ctx.weight_grad),
+                        has_bias_bwd,
+                        same_bias_dtype,
+                        exact_h,
+                        rows_per_cta,
+                        _BLOCK_H,
+                    ),
+                    device_index=grad_out.device.index,
                 )
             grad_bias = _reduce_sorted_bias_grad(grad_expert, offs, ctx.bias_dtype) if ctx.bias_grad else None
         return (

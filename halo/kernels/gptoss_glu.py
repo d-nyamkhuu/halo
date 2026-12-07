@@ -14,12 +14,22 @@ import halo.hardware as _hardware
 from halo.kernels.fused_glu import fused_glu_enabled, gptoss_glu_eager
 from halo.kernels.moe_permute import MoEExpertBiasGather
 
+try:
+    from halo.kernels.triton_fast_launch import launch_triton_fast
+except ImportError:
+
+    def launch_triton_fast(jit_fn, grid, _cache_key, args, *, device_index, kwargs=None):
+        jit_fn[grid](*args, **(kwargs or {}))
+
+
 _FWD_BLOCK_M = 256
 _FWD_NUM_WARPS = 4
 # 1D per-row backward avoids Triton's 3D (ROWS, BLOCK_M, 2) tl.split/tl.interleave shared-memory spills
 # (139 -> ~32 regs), and higher SPLIT_R breaks routing-skew tail stragglers on wide Hopper/Blackwell GPUs.
 _BWD_BLOCK_M = 256
 _BWD_NUM_WARPS = 4
+_FWD_KWARGS = {"num_warps": _FWD_NUM_WARPS}
+_BWD_KWARGS = {"num_warps": _BWD_NUM_WARPS}
 _SPLIT_R_MIN_ROWS_PER_SPLIT = 64
 _SPLIT_R_MAX_PROGRAMS = 1024
 _SPLIT_R_SMS_MULT = 8
@@ -223,24 +233,31 @@ class _FusedInterleavedBiasGptOssGLU(torch.autograd.Function):
         same_bias_dtype = has_bias and bias_c.dtype == gate_up.dtype
         if n_rows > 0:
             split_r = _split_r(num_experts, n_rows, gate_up.device)
+            bias_arg = bias_c if has_bias else gate_up
             grid = (num_experts * split_r, triton.cdiv(width, _FWD_BLOCK_M))
-            _interleaved_bias_glu_fwd_kernel[grid](
-                gate_up,
-                bias_c if has_bias else gate_up,
-                offs_c,
-                out,
-                n_rows,
-                width,
-                split_r,
-                gate_up.stride(0),
-                bias_c.stride(0) if has_bias else 0,
-                out.stride(0),
-                alpha,
-                limit,
-                HAS_BIAS=has_bias,
-                SAME_BIAS_DTYPE=same_bias_dtype,
-                BLOCK_M=_FWD_BLOCK_M,
-                num_warps=_FWD_NUM_WARPS,
+            launch_triton_fast(
+                _interleaved_bias_glu_fwd_kernel,
+                grid,
+                (gate_up.dtype, bias_arg.dtype, width, has_bias, same_bias_dtype),
+                (
+                    gate_up,
+                    bias_arg,
+                    offs_c,
+                    out,
+                    n_rows,
+                    width,
+                    split_r,
+                    gate_up.stride(0),
+                    bias_c.stride(0) if has_bias else 0,
+                    out.stride(0),
+                    alpha,
+                    limit,
+                    has_bias,
+                    same_bias_dtype,
+                    _FWD_BLOCK_M,
+                ),
+                device_index=gate_up.device.index,
+                kwargs=_FWD_KWARGS,
             )
         ctx.save_for_backward(gate_up, bias_c, offs_c)
         ctx.alpha = alpha
@@ -270,30 +287,48 @@ class _FusedInterleavedBiasGptOssGLU(torch.autograd.Function):
             else d_gate_up
         )
 
+        bias_arg = bias if has_bias else gate_up
+        same_bias_dtype = has_bias and bias.dtype == gate_up.dtype
         grid = (num_experts * split_r, triton.cdiv(width, _BWD_BLOCK_M))
-        _interleaved_bias_glu_bwd_kernel[grid](
-            gate_up,
-            bias if has_bias else gate_up,
-            offs,
-            grad_out,
-            d_gate_up,
-            db_buf,
-            n_rows,
-            num_experts,
-            width,
-            split_r,
-            gate_up.stride(0),
-            bias.stride(0) if has_bias else 0,
-            grad_out.stride(0),
-            d_gate_up.stride(0),
-            db_buf.stride(0) if need_bias_grad else 0,
-            ctx.alpha,
-            ctx.limit,
-            HAS_BIAS=has_bias,
-            SAME_BIAS_DTYPE=has_bias and bias.dtype == gate_up.dtype,
-            NEED_BIAS_GRAD=need_bias_grad,
-            BLOCK_M=_BWD_BLOCK_M,
-            num_warps=_BWD_NUM_WARPS,
+        launch_triton_fast(
+            _interleaved_bias_glu_bwd_kernel,
+            grid,
+            (
+                gate_up.dtype,
+                bias_arg.dtype,
+                grad_out.dtype,
+                db_buf.dtype,
+                num_experts,
+                width,
+                has_bias,
+                same_bias_dtype,
+                need_bias_grad,
+            ),
+            (
+                gate_up,
+                bias_arg,
+                offs,
+                grad_out,
+                d_gate_up,
+                db_buf,
+                n_rows,
+                num_experts,
+                width,
+                split_r,
+                gate_up.stride(0),
+                bias.stride(0) if has_bias else 0,
+                grad_out.stride(0),
+                d_gate_up.stride(0),
+                db_buf.stride(0) if need_bias_grad else 0,
+                ctx.alpha,
+                ctx.limit,
+                has_bias,
+                same_bias_dtype,
+                need_bias_grad,
+                _BWD_BLOCK_M,
+            ),
+            device_index=gate_up.device.index,
+            kwargs=_BWD_KWARGS,
         )
         if not need_bias_grad:
             grad_bias = None
