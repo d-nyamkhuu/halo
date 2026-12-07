@@ -420,8 +420,10 @@ with Gemma's casting mode (`GptOssRMSNorm` multiplies its weight in fp32 before 
 llama-cast swap rounds before the multiply and moves every norm by a bf16 ULP, on the family the on-policy RL
 trainers score against a vLLM copy running the eager norm.
 
-The EP MoE layer's own clamped SwiGLU is independent of Liger. The per-expert loop,
-[grouped GEMM](grouped-gemm.md) and ETP all run the same fused Triton kernel `GluCombine.gptoss`
+The EP MoE layer's own clamped SwiGLU is independent of Liger. The default packed
+[grouped GEMM](grouped-gemm.md) path runs the fused interleaved Triton kernel
+`fused_interleaved_bias_gptoss_glu` (`halo/kernels/gptoss_glu.py`), while the per-expert loop,
+de-interleaved (`HALO_GPTOSS_PACKED_GATE_UP=0`) and ETP paths run `GluCombine.gptoss`
 (`halo/kernels/fused_glu.py`), the loop path splitting the halves out of one interleaved `gate_up` projection.
 
 ## Benchmarks

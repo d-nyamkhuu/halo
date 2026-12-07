@@ -162,10 +162,6 @@ class EPGptOssMoELayer(EPMoELayerBase):
         experts, weights = self._biased_route(logits)
         return logits, weights, experts.long()
 
-    def _can_use_fused_router(self) -> bool:
-        """True when ``self.router`` is an eligible ``GptOssTopKRouter`` without PEFT or an instance override."""
-        return isinstance(self.router, modeling_gpt_oss.GptOssTopKRouter) and _is_fused_router_eligible(self.router)
-
     def forward(self, hidden_states: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
         B, S, H = hidden_states.shape
         input_dtype = hidden_states.dtype

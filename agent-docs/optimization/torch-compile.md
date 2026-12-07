@@ -6,7 +6,7 @@ What fusion helps with and what it does not: [GPU Training Theory → What fusio
 
 ## Expert activations are not compiled
 
-No expert activation is wrapped in `torch.compile`. Every GLU combine on the roster is a Triton kernel taking its shape-dependent and numeric arguments at runtime (`halo/kernels/fused_glu.py`): the plain SwiGLU / tanh-GELU pair, DeepSeek-V4 and GLM-5 Next's clamped SwiGLU (`GluCombine.clamped_silu`), Step-3.7 Flash's post-activation clamp (`GluCombine.clamped_silu(..., clamp_activated=True)`), and GptOss's `GluCombine.gptoss` on the loop, grouped-GEMM and ETP paths alike.
+No expert activation is wrapped in `torch.compile`. Every GLU combine on the roster is a Triton kernel taking its shape-dependent and numeric arguments at runtime (`halo/kernels/fused_glu.py` and `halo/kernels/gptoss_glu.py`): the plain SwiGLU / tanh-GELU pair, DeepSeek-V4 and GLM-5 Next's clamped SwiGLU (`GluCombine.clamped_silu`), Step-3.7 Flash's post-activation clamp (`GluCombine.clamped_silu(..., clamp_activated=True)`), and GptOss's `fused_interleaved_bias_gptoss_glu` on the default packed grouped-GEMM path (`GluCombine.gptoss` on the loop, de-interleaved and ETP paths).
 
 A `torch.compile`d combine taking a bound (or `alpha`) as a Python float is re-traced as a symbolic input once the token count goes dynamic, and the inductor C++ backend then serves every later value from the first graph: a silently wrong clamp on every layer after the first.
 
