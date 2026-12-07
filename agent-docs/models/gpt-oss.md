@@ -1,6 +1,6 @@
 # GPT-OSS
 
-Two sizes: 20B and 120B. MoE with **attention sinks** (per-head learnable scalars) and an interleaved expert layout de-interleaved at load on the grouped-GEMM and ETP paths, then re-interleaved on save.
+Two sizes: 20B and 120B. MoE with **attention sinks** (per-head learnable scalars) and an interleaved expert layout kept packed on grouped GEMM by default (de-interleaved under ETP or `HALO_GPTOSS_PACKED_GATE_UP=0`, then re-interleaved on save).
 
 Every axis runs on both sizes ([Compatibility matrix](README.md#compatibility-matrix)). Like every MoE, it runs TP through Halo's selective-TP path, on attention only ([Tensor Parallelism](../parallelism/tensor-parallelism.md#the-selective-tp-plan)). Under pipeline parallelism balance with `bias_update` or `none` (`aux_loss` is severed by the split); two-node recipe: `examples/sft/gptoss/gptoss-20b-multinode-pp2-ep8.yaml` ([Pipeline Parallelism](../parallelism/pipeline-parallelism.md#model-support)).
 
@@ -8,14 +8,14 @@ Every axis runs on both sizes ([Compatibility matrix](README.md#compatibility-ma
 
 `EPGptOssMoELayer` (`halo/distributed/expert_parallel/families/gpt_oss.py`) replaces `GptOssMLP`.
 
-- Routing: custom router returning `(logits, weights, experts)`; softmax top-k with FP32 weights for DeepEP.
+- Routing: custom router returning `(logits, weights, experts)`; softmax top-k with FP32 weights for DeepEP. `patch_gpt_oss_router` installs the fused softmax top-k router (`halo/kernels/fused_router.py`, `HALO_FUSED_ROUTER`) once on `GptOssTopKRouter` through `patch_layer_forward`, keeping module hooks intact.
 - Storage: interleaved `gate_up_proj [E, H, 2M]` (`[g0, u0, g1, u1, …]`), `down_proj [E, M, H]`, plus the optional expert biases `gate_up_proj_bias [E, 2M]` (interleaved the same way) and `down_proj_bias [E, H]`.
-- Compute: **Grouped GEMM** (default on SM90+) reads de-interleaved `gate_proj_gmm` / `up_proj_gmm` stored as separate contiguous tensors at init, avoiding NaN gradients on the stride-2 slice; under ETP it reads the sharded pair ETP stores as `gate_proj` / `up_proj`. The **loop fallback** iterates per expert with `index_add_`.
-- Activation: clamped SwiGLU, `(clamp(up) + 1) * clamp(gate) * sigmoid(alpha * clamp(gate))`. Every path (grouped GEMM, ETP and the per-expert loop) runs the same fused Triton kernel forward and backward with fp32 accumulation: `GluCombine.gptoss` in `halo/kernels/fused_glu.py`, latched once per layer and logged as `glu_combine=gptoss`.
+- Compute: **Grouped GEMM** (default on SM90+) keeps `gate_up_proj` packed (`HALO_GPTOSS_PACKED_GATE_UP=1`, default) and runs one gate-up GEMM followed by `fused_interleaved_bias_gptoss_glu` (`halo/kernels/gptoss_glu.py`), with `down_proj_bias` fused into `MoEWeightedUnpermute` (`halo/kernels/moe_permute.py`). Setting `HALO_GPTOSS_PACKED_GATE_UP=0` or enabling expert LoRA stores de-interleaved `gate_proj_gmm` / `up_proj_gmm` with `MoEExpertBiasGather`; under ETP it reads the sharded pair ETP stores as `gate_proj` / `up_proj`. The **loop fallback** iterates per expert with `index_add_`.
+- Activation: clamped SwiGLU, `(clamp(up) + 1) * clamp(gate) * sigmoid(alpha * clamp(gate))`. Packed grouped GEMM runs `fused_interleaved_bias_gptoss_glu` (`halo/kernels/gptoss_glu.py`); de-interleaved grouped GEMM, ETP and the per-expert loop run `GluCombine.gptoss` (`halo/kernels/fused_glu.py`), latched once per layer and logged as `glu_combine=gptoss`.
 
     A fixed kernel runs in place of `torch.compile`, which would recompile on the per-step routed-token count and whose float arguments go stale once shapes are dynamic. The loop path splits the halves out of its interleaved projection output first.
 
-    All three paths read `alpha`/`limit` off `GptOssExperts` and reproduce its one fixed formula, so none needs the activation probe that arms the plain-SwiGLU kernel ([GLM-4](glm4.md#fused-swiglu)). GptOss owns these compute paths and never reaches the base `_glu_combine` seam.
+    All paths read `alpha`/`limit` off `GptOssExperts` and reproduce its one fixed formula, so none needs the activation probe that arms the plain-SwiGLU kernel ([GLM-4](glm4.md#fused-swiglu)). GptOss owns these compute paths and never reaches the base `_glu_combine` seam.
 
 ## Packing needs a flash backend
 
@@ -61,6 +61,7 @@ GptOss attention adds a per-head learnable scalar to the attention logits before
 ## Precision and kernels
 
 - `fp32_non_ep_params: true` is safe, because the router lives inside the EP layer (unlike Gemma 4).
+- **Decoder residual-add + RMSNorm.** `patch_gpt_oss_decoder` (`halo/models/families/gpt_oss.py`) fuses `post_attention_layernorm(residual + attn_out)` through `add_rms_norm` (`halo/kernels/residual_rms_norm.py`, `HALO_RESIDUAL_RMS_NORM`), falling back to eager when un-warmed or when module hooks are attached.
 - **Blackwell** auto-selects FA4 under every sink policy. At head_dim 64 GPT-OSS takes none of the head_dim-256 demotions ([Flash Attention](../optimization/flash-attention.md#model-specific-handling)).
 - **SFT alternatives.** With sinks reset, `flash_attention_2` (`sinks = None`) and `sdpa` (the `dtype.min` column contributes `exp(dtype.min)=0`) also run end to end, both JIT-free. RL cannot use them ([why](#attention-sinks)). Which kernel carries a sink, and how the resolver reads it: [Flash Attention](../optimization/flash-attention.md#model-specific-handling).
 - **Sink-free trainer, live engine.** `reject_unsyncable_model` refuses on-policy RL when the FA2 reset removed the sinks Parameter (`reset_sinks: true` + FA2): the sync sends the trainer's named parameters, so the engine would keep serving the pretrained sinks against a sink-free trainer, off-policy for the whole run with no error at sync time.

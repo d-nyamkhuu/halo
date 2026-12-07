@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""``MoEExpertBiasGather``'s atomic-free expert-bias gradient, a GEMM in place of the ``index_add_`` that serializes
+"""``MoEExpertBiasGather``'s atomic-free expert-bias gradient, segmented sums in place of the ``index_add_`` that serializes
 under eids duplication (~12% of the step)."""
 
 import torch
@@ -12,7 +12,6 @@ E, DIM, N = 32, 256, 512
 
 
 def _case(dtype, device="cuda", empty_expert=None):
-    """``eids`` need not be sorted (the GEMM backward is order-independent); sorted to mirror the real dispatch."""
     g = torch.Generator(device=device).manual_seed(0)
     eids = torch.randint(0, E, (N,), generator=g, device=device)
     if empty_expert is not None:
@@ -38,13 +37,13 @@ def _reference_bias_grad(bias, eids, grad):
 
 def _fix_bias_grad(bias, eids, grad):
     b = bias.clone().requires_grad_(True)
-    (MoEExpertBiasGather.apply(b, eids) * grad).sum().backward()
+    (MoEExpertBiasGather.apply(b, eids, eids.bincount(minlength=E).cumsum(0).int()) * grad).sum().backward()
     return b.grad
 
 
 def test_forward_is_plain_gather():
     bias, eids, _ = _case(torch.bfloat16)
-    out = MoEExpertBiasGather.apply(bias, eids)
+    out = MoEExpertBiasGather.apply(bias, eids, eids.bincount(minlength=E).cumsum(0).int())
     assert torch.equal(out, bias.index_select(0, eids))  # Byte-identical forward.
 
 

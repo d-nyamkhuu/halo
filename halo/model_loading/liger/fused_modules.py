@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import importlib
 from collections.abc import Callable
 from types import MethodType, ModuleType
 
@@ -186,6 +187,19 @@ def _fused_glu_mlp_class(original: type) -> type:
     return _rebrand(_FusedGluMLP, original, "glu_mlp")
 
 
+def _resolve_aux_loss_fn(module: ModuleType | None, spec: LigerFamilySpec) -> Callable | None:
+    if not spec.router_aux_loss_fn:
+        return None
+    target = module if module is not None else importlib.import_module(spec.modeling_module)
+    fn = getattr(target, spec.router_aux_loss_fn, None)
+    if not callable(fn):
+        raise AttributeError(
+            f"Liger applier for {spec.model_types[0]}: {target.__name__} defines no callable "
+            f"{spec.router_aux_loss_fn!r}. Update its LigerFamilySpec."
+        )
+    return fn
+
+
 def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) -> list[str]:
     """Swap every role the spec fills and the flags enable; idempotent, returns the roles patched."""
     patched: list[str] = []
@@ -214,7 +228,9 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
         patched.append("RoPE")
 
     if flags.get("fused_linear_cross_entropy") and spec.causal_lm:
-        lce_forward = build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits)
+        lce_forward = build_lce_forward(
+            spec.router_aux_loss_in_head, spec.fp32_logits, load_balancing_loss_fn=_resolve_aux_loss_fn(module, spec)
+        )
         for name in spec.causal_lm:
             patch_layer_forward(_named_class(module, name, spec), lce_forward)
         patched.append(f"FusedLinearCrossEntropy({', '.join(spec.causal_lm)})")
@@ -261,4 +277,9 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
     if flags.get("fused_linear_cross_entropy") and type(model).__name__ in spec.causal_lm:
         # A bound method, not `_bind_forward`: the closure cannot be pickled by reference anyway, and
         # `_liger_fused_head_installed` detects the head by the function's module, which a partial hides.
-        model.forward = MethodType(build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits), model)
+        model.forward = MethodType(
+            build_lce_forward(
+                spec.router_aux_loss_in_head, spec.fp32_logits, load_balancing_loss_fn=_resolve_aux_loss_fn(None, spec)
+            ),
+            model,
+        )
