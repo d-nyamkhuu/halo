@@ -127,6 +127,16 @@ def test_sliced_dataset_non_zero_arrow_offset(synthetic_tokenizers, monkeypatch)
     _compare_packed(dataset, tokenizer, config, monkeypatch)
 
 
+def test_indices_mapped_dataset_after_shuffle_and_select(synthetic_tokenizers, monkeypatch):
+    pytest.importorskip("gigatoken")
+    tokenizer = synthetic_tokenizers[0]
+    rows = [r for r in VARIED_ROWS if r] * 3
+    dataset = Dataset.from_dict({"text": rows}).shuffle(seed=7).select([5, 1, 9, 2, 14])
+    assert dataset._indices is not None
+    config = PreprocessingConfig(model_name_or_path="synthetic", mode="text", max_length=64, num_proc=1)
+    _compare_unpacked(dataset, tokenizer, config, monkeypatch)
+
+
 def test_all_empty_rows_raises(synthetic_tokenizers, monkeypatch):
     pytest.importorskip("gigatoken")
     monkeypatch.setenv("HALO_FAST_TEXT_PREP", "1")
