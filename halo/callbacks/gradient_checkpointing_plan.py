@@ -7,6 +7,7 @@ import functools
 import json
 import logging
 import os
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 
@@ -17,8 +18,6 @@ from transformers import TrainerCallback
 
 from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import RUN_PLAN_FILE
-from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP
-from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.hardware import detect_gpu_model
 from halo.log import report_backend
@@ -154,10 +153,7 @@ class StepMemoryProbe:
 
         return measuring
 
-    def _measure(self, function: Callable, *args, **kwargs):
-        return self._measure_layer(None, function, *args, **kwargs)
-
-    def _measure_layer(self, layer_index: int | None, function: Callable, *args, **kwargs):
+    def _measure_layer(self, layer_index: int, function: Callable, *args, **kwargs):
         if not in_backward_pass():
             if self._in_backward_recompute:
                 self._commit_microbatch()
@@ -172,8 +168,7 @@ class StepMemoryProbe:
         output = function(*args, **kwargs)
         delta = self._reader.allocated() - start
         self._recompute.append(delta)
-        if layer_index is not None:
-            self._layer_recompute_cur[layer_index] += max(0, delta)
+        self._layer_recompute_cur[layer_index] += max(0, delta)
         return output
 
 
@@ -270,6 +265,11 @@ def _layer_is_moe(layer: torch.nn.Module) -> bool:
     """Whether ``layer`` contains a routed MoE block (subject to EP routing skew)."""
     if getattr(layer, "block_type", None) == "moe":
         return True
+    from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP  # noqa: PLC0415 — lazy EP roster import
+    from halo.distributed.expert_parallel.moe_layer.layer import (  # noqa: PLC0415 — lazy EP base import
+        EPMoELayerBase,
+    )
+
     return any(isinstance(m, EPMoELayerBase) or type(m).__name__ in MOE_LAYER_MAP for m in layer.modules())
 
 
@@ -389,11 +389,21 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         agree_plan(self.plan)
         apply_checkpointing_policy(model, every_n, unchecked_layers=unchecked_layers)
         save_gradient_checkpointing_plan(args.output_dir, self.plan)
+        layers = plan_layers(model)
+        unchecked_idx = [i for i, layer in enumerate(layers) if not layer.gradient_checkpointing]
+        moe_total = sum(self.context.layer_is_moe)
+        moe_unchecked = sum(
+            1 for i in unchecked_idx if i < len(self.context.layer_is_moe) and self.context.layer_is_moe[i]
+        )
+        per_layer_on = auto_gc_per_layer_enabled()
         report_backend(
             "gc_plan",
             "fractional" if unchecked_layers else f"every_{every_n}",
             fractional="on" if unchecked_layers else "off",
+            per_layer="on" if per_layer_on else "off",
             unchecked=len(unchecked_layers) if unchecked_layers else None,
+            moe_layers=moe_total,
+            moe_unchecked=moe_unchecked,
         )
         if is_global_main_process():
             gib = 2**30
@@ -405,8 +415,15 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             frac = (
                 f", fractional unchecked={len(unchecked_layers)}/{self.context.num_layers}" if unchecked_layers else ""
             )
+            by_type_counts = Counter(
+                str(getattr(layers[i], "block_type", None))
+                for i in unchecked_idx
+                if getattr(layers[i], "block_type", None) is not None
+            )
+            by_type_str = f", unchecked_by_type={dict(sorted(by_type_counts.items()))}" if by_type_counts else ""
             logger.info(
-                f"Checkpointing plan at step {state.global_step}: every_n_layers={every_n} (0 = off{floor}{frac}), "
+                f"Checkpointing plan at step {state.global_step}: every_n_layers={every_n} (0 = off{floor}{frac}, "
+                f"per_layer={'on' if per_layer_on else 'off'}, moe={moe_unchecked}/{moe_total}{by_type_str}), "
                 f"predicted peak {predicted / gib:.2f} GiB allocated against a {budget / gib:.2f} GiB budget (fully "
                 f"checkpointed: peak {world.peak / gib:.2f} GiB, reserved {world.reserved_peak / gib:.2f} GiB, one "
                 f"layer's activations {world.layer_recompute_bytes / gib:.3f} GiB)."

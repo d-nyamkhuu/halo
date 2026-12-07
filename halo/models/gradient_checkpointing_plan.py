@@ -3,7 +3,7 @@ step. Policies replay the same forward, so losses and gradients match full check
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import torch
@@ -18,9 +18,9 @@ CHECKPOINTING_OFF = 0
 # Device share a prediction may fill. Dropless EP routing moves the hot rank's receive count from step to
 # step, so an EP group plans with more headroom than its measured step showed.
 DENSE_BUDGET_FRACTION = 0.85
-DENSE_PER_LAYER_BUDGET_FRACTION = 0.92
-# Keep at least 14 GiB raw headroom on dense runs so physical margin stays >=10 GiB after small drift/reserve overhead.
-DENSE_MIN_FREE_BYTES = 14 * 2**30
+DENSE_PER_LAYER_BUDGET_FRACTION = 0.90
+# Keep at least 16 GiB raw headroom on dense runs so physical margin stays >=10 GiB even under >=7% prediction drift.
+DENSE_MIN_FREE_BYTES = 16 * 2**30
 EP_BUDGET_FRACTION = 0.75
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
@@ -212,8 +212,8 @@ def plan_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: 
     if ep_group_size > 1:
         target_bytes = int(total_device_bytes * EP_BUDGET_FRACTION)
     elif auto_gc_per_layer_enabled():
-        # Scale up to 92% on large-HBM GPUs while reserving at least DENSE_MIN_FREE_BYTES (14 GiB) raw headroom,
-        # falling back to 85% on smaller GPUs where 15% < 14 GiB.
+        # Scale up to 90% on large-HBM GPUs while reserving at least DENSE_MIN_FREE_BYTES (16 GiB) raw headroom,
+        # falling back to 85% on smaller GPUs where 15% < 16 GiB.
         target_bytes = min(
             int(total_device_bytes * DENSE_PER_LAYER_BUDGET_FRACTION),
             max(int(total_device_bytes * DENSE_BUDGET_FRACTION), total_device_bytes - DENSE_MIN_FREE_BYTES),
@@ -284,6 +284,33 @@ def _spread_order(num_layers: int) -> list[int]:
     return order
 
 
+def _equalize_ep_moe_recompute(
+    step: StepMemory,
+    num_layers: int,
+    layer_is_moe: tuple[bool, ...],
+    ep_group_size: int,
+    layer_passes: tuple[int, ...] = (),
+) -> StepMemory:
+    """On EP > 1, charge every MoE layer at the max per-pass MoE cost so step-2 routing skew never biases selection."""
+    if (
+        ep_group_size <= 1
+        or len(step.layer_recompute_bytes_per_layer) != num_layers
+        or len(layer_is_moe) != num_layers
+    ):
+        return step
+    passes = layer_passes if len(layer_passes) == num_layers else (1,) * num_layers
+    moe_per_pass = [
+        -(-step.layer_recompute_bytes_per_layer[i] // max(passes[i], 1)) for i in range(num_layers) if layer_is_moe[i]
+    ]
+    if not moe_per_pass:
+        return step
+    max_moe = max(moe_per_pass)
+    adjusted = tuple(
+        max_moe * passes[i] if layer_is_moe[i] else step.layer_recompute_bytes_per_layer[i] for i in range(num_layers)
+    )
+    return replace(step, layer_recompute_bytes_per_layer=adjusted)
+
+
 def resolve_fractional_unchecked_layers(
     step: StepMemory,
     num_layers: int,
@@ -302,8 +329,10 @@ def resolve_fractional_unchecked_layers(
     if num_layers <= 1 or headroom <= 0:
         return (), base_peak
     passes = layer_passes if len(layer_passes) == num_layers else (1,) * num_layers
-    extras = _layer_extra_bytes(step, num_layers, layer_passes)
     per_layer = auto_gc_per_layer_enabled()
+    if per_layer:
+        step = _equalize_ep_moe_recompute(step, num_layers, layer_is_moe, ep_group_size, layer_passes)
+    extras = _layer_extra_bytes(step, num_layers, layer_passes)
     has_moe_mask = per_layer and len(layer_is_moe) == num_layers
     eligible = [
         i
@@ -354,9 +383,14 @@ def resolve_plan_policy(
     layer_is_moe: tuple[bool, ...] = (),
     ep_group_size: int = 1,
 ) -> tuple[int, tuple[int, ...], int]:
-    """Resolve ``(every_n_layers, unchecked_layers, predicted_peak)`` including fractional relaxation."""
-    every_n, predicted = resolve_policy(step, num_layers, budget_bytes, floor_index, layer_passes)
+    """Resolve ``(every_n_layers, unchecked_layers, predicted_peak)`` including fractional relaxation.
+
+    Fractional selection never picks MoE layers at ``ep_group_size > 2``; integer ``every_0``/``every_n`` still may
+    when ``every_0`` fits or fractional relaxation yields no eligible layers."""
     per_layer = auto_gc_per_layer_enabled()
+    if per_layer:
+        step = _equalize_ep_moe_recompute(step, num_layers, layer_is_moe, ep_group_size, layer_passes)
+    every_n, predicted = resolve_policy(step, num_layers, budget_bytes, floor_index, layer_passes)
     has_mixed_moe = (
         per_layer
         and ep_group_size > 2

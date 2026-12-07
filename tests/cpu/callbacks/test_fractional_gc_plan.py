@@ -250,6 +250,14 @@ def test_offline_nemotron_52l_ep8_memsnap_plans_and_margins(monkeypatch, total_g
         phys_used_gib = (predicted / gib) * res_ratio + non_torch_gib
         margin_gib = total_gib - phys_used_gib
         assert margin_gib >= 10.0, f"{total_gib}GiB 4096x{batch}: margin={margin_gib:.2f} GiB"
+        # Explicit integer-policy check on B200: 4096x1..4 fit every_0 (all 23 MoE unchecked, as before);
+        # 4096x6..12 do not fit every_0 and switch to deterministic-only fractional (0 MoE unchecked).
+        if total_gib == 178.35:
+            if batch in (1, 2, 3, 4):
+                assert every_n == CHECKPOINTING_OFF and unchecked == ()
+            else:
+                assert every_n == 1 and len(unchecked) > 0
+                assert all(not is_moe[i] for i in unchecked)
         # Check key 4096x12 behavior on B200: uncheckpoints all 6 Attn + >=14 Mamba, 0 MoE, >=40 GiB margin.
         if total_gib == 178.35 and batch == 12:
             assert every_n == 1
@@ -263,9 +271,13 @@ def test_offline_nemotron_52l_ep8_memsnap_plans_and_margins(monkeypatch, total_g
             assert all(not is_moe[i] for i in unchecked)
 
 
-@pytest.mark.parametrize("total_gib", [178.35, 94.5, 79.2], ids=["B200_180GB", "SM120_96GB", "H100_80GB"])
+@pytest.mark.parametrize(
+    "total_gib",
+    [268.0, 178.35, 139.7, 94.5, 79.2],
+    ids=["B300_288GB", "B200_180GB", "H200_141GB", "SM120_96GB", "H100_80GB"],
+)
 def test_offline_inkling_mini_all_9_kit_points_plans_and_margins(monkeypatch, total_gib):
-    """Feed recorded PROF memsnap per-layer bytes for Inkling-2-Mini across all 9 scored kit points."""
+    """Feed recorded PROF memsnap per-layer bytes for Inkling-2-Mini across all 9 scored kit points + 18k hidden point."""
     monkeypatch.delenv("HALO_AUTO_GC_PER_LAYER", raising=False)
     monkeypatch.delenv("HALO_AUTO_GC_FRACTIONAL", raising=False)
     gib = 1024**3
@@ -280,6 +292,7 @@ def test_offline_inkling_mini_all_9_kit_points_plans_and_margins(monkeypatch, to
         ("8192x1", 8),
         ("1024x16", 16),
         ("16384x1", 16),
+        ("2048x9", 18),  # hidden worst-margin point identified in C2 review (~18k tokens)
         ("2048x12", 24),
         ("8192x3", 24),
         ("4096x7", 28),
@@ -303,31 +316,126 @@ def test_offline_inkling_mini_all_9_kit_points_plans_and_margins(monkeypatch, to
             layer_recompute_bytes_per_layer=tuple(int(x * gib) for x in per_layer_gib),
         )
         every_n, unchecked, predicted, budget = _simulate_plan_decision(
-            step, total_bytes, ep_group_size=1, num_layers=24, layer_passes=passes
+            step, total_bytes, ep_group_size=1, num_layers=24, layer_passes=passes, layer_is_moe=(True,) * 24
         )
         unchecked_set = (
             set(unchecked) if unchecked else {i for i in range(24) if every_n == CHECKPOINTING_OFF or i % every_n != 0}
         )
-        # Include the calibrated +4.5% drift observed on PROF 4096x7 memsnap (+1.89 GiB on 41.76 GiB extra).
+        # Verify >= 10 GiB physical margin even under +7% prediction drift (exceeding the +4.5% PROF 4096x7 calibration).
         extra_gib = sum(max(0.0, per_layer_gib[i] - passes[i] * inp_gib) for i in unchecked_set)
-        true_alloc_gib = fc_peak_gib + extra_gib * (1.018 if every_n == CHECKPOINTING_OFF else 1.045)
-        phys_used_gib = true_alloc_gib * res_ratio + non_torch_gib
-        margin_gib = total_gib - phys_used_gib
-        # Whenever the planner relaxes recompute, physical margin must stay >= 10 GiB.
-        if unchecked_set:
-            assert margin_gib >= 10.0, f"{total_gib}GiB {point}: margin={margin_gib:.2f} GiB"
-            assert predicted <= budget
-        # Verify concrete improvements on B200 vs old scalar 85% planner.
+        for drift in (0.045, 0.07):
+            true_alloc_gib = fc_peak_gib + extra_gib * (1.0 + drift)
+            phys_used_gib = true_alloc_gib * res_ratio + non_torch_gib
+            margin_gib = total_gib - phys_used_gib
+            if unchecked_set:
+                assert margin_gib >= 10.0, f"{total_gib}GiB {point} (drift={drift:.1%}): margin={margin_gib:.2f} GiB"
+                assert predicted <= budget
+        # Verify concrete improvements on B200 vs old scalar 85% planner under the 0.90 / 16 GiB dense budget.
         if total_gib == 178.35:
             unchecked_passes = sum(passes[i] for i in unchecked_set)
             if point == "8192x1":
                 assert every_n == CHECKPOINTING_OFF and unchecked_passes == 48
             elif point in ("1024x16", "16384x1"):
-                assert unchecked_passes >= 28  # old was 19/48
+                assert unchecked_passes >= 24  # old was 19/48
+            elif point == "2048x9":
+                assert unchecked_passes >= 21
             elif point in ("2048x12", "8192x3"):
-                assert unchecked_passes >= 17  # old was 10/48
+                assert unchecked_passes >= 15  # old was 10/48
             elif point == "4096x7":
-                assert unchecked_passes >= 14  # old was 8/48
+                assert unchecked_passes >= 12  # old was 8/48
+
+
+def test_ep_moe_equalization_and_ep8_integer_policy(monkeypatch):
+    """On EP > 1, MoE layers equalize to the max MoE cost (no lightest-first skew bias), while EP8 integer every_0
+    still runs when it fits and EP8 fractional never picks MoE."""
+    monkeypatch.delenv("HALO_AUTO_GC_PER_LAYER", raising=False)
+    monkeypatch.delenv("HALO_AUTO_GC_FRACTIONAL", raising=False)
+    # 8-layer homogeneous all-MoE model with skewed step-2 per-layer readings (layer 0 light, layer 7 heavy).
+    per_layer = (100, 110, 120, 130, 140, 150, 160, 200)
+    step = StepMemory(
+        peak=1000,
+        head_phase_peak=1000,
+        backward_peak=1000,
+        layer_recompute_bytes=200,
+        layer_input_bytes=10,
+        reserved_peak=1000,
+        non_torch_bytes=0,
+        layer_recompute_bytes_per_layer=per_layer,
+    )
+    # EP2: all MoE layers equalize to 200 (extra=190); budget 1600 -> headroom 600 -> 3 evenly spaced layers (0, 2, 5),
+    # NOT the 4 lightest layers (0, 1, 2, 3) that would regress under next-step routing skew.
+    ep2_n, ep2_unchk, ep2_pred = resolve_plan_policy(step, 8, 1600, layer_is_moe=(True,) * 8, ep_group_size=2)
+    assert ep2_n == 1 and ep2_unchk == (0, 2, 5) and ep2_pred == 1570
+    # EP8: same tight budget -> fractional excludes MoE, returning pure every_1 (no MoE unchecked).
+    ep8_tight_n, ep8_tight_unchk, _ = resolve_plan_policy(step, 8, 1600, layer_is_moe=(True,) * 8, ep_group_size=8)
+    assert ep8_tight_n == 1 and ep8_tight_unchk == ()
+    # EP8 mid budget: integer every_2 fits (1000 + 4*190 = 1760 <= 1800); fractional yields no non-MoE layers,
+    # so integer every_2 is kept (as before C2).
+    ep8_mid_n, ep8_mid_unchk, ep8_mid_pred = resolve_plan_policy(
+        step, 8, 1800, layer_is_moe=(True,) * 8, ep_group_size=8
+    )
+    assert ep8_mid_n == 2 and ep8_mid_unchk == () and ep8_mid_pred == 1760
+    # EP8 roomy budget: integer every_0 fits (1000 + 8*190 = 2520 <= 2600) and IS selected.
+    ep8_roomy_n, ep8_roomy_unchk, ep8_roomy_pred = resolve_plan_policy(
+        step, 8, 2600, layer_is_moe=(True,) * 8, ep_group_size=8
+    )
+    assert ep8_roomy_n == CHECKPOINTING_OFF and ep8_roomy_unchk == () and ep8_roomy_pred == 2520
+
+
+def test_kill_switch_matches_golden_pre_c2_plans(monkeypatch):
+    """HALO_AUTO_GC_PER_LAYER=0 pins exact pre-C2 budgets, policies and fractional layer picks across diverse inputs."""
+    monkeypatch.setenv("HALO_AUTO_GC_PER_LAYER", "0")
+    monkeypatch.delenv("HALO_AUTO_GC_FRACTIONAL", raising=False)
+    gib = 1024**3
+
+    # Case 1: Inkling 24L/48p at 4096x7 on 178.35 GiB B200 -> pre-C2 85% budget, scalar max 6.999 GiB, Halton 4 layers (0,6,12,18).
+    passes, per_layer_28k = _inkling_24l_profile()
+    ink_step = StepMemory(
+        peak=int(91.83 * gib),
+        head_phase_peak=int(91.83 * gib),
+        backward_peak=int(91.83 * gib),
+        layer_recompute_bytes=int(6.999 * gib),
+        layer_input_bytes=int(0.12305 * gib),
+        reserved_peak=int(92.22 * gib),
+        non_torch_bytes=int(2.2 * gib),
+        layer_recompute_bytes_per_layer=tuple(int(c * gib) for c in per_layer_28k),
+    )
+    ink_budget = plan_budget_bytes(ink_step, int(178.35 * gib), ep_group_size=1)
+    assert ink_budget == (int(int(178.35 * gib) * 0.85) - int(2.2 * gib)) * ink_step.peak // ink_step.reserved_peak
+    ink_n, ink_unchk, _ = resolve_plan_policy(ink_step, 24, ink_budget, layer_passes=passes, ep_group_size=1)
+    assert ink_n == 1 and ink_unchk == (0, 6, 12, 18)
+
+    # Case 2: Nemotron 52L EP8 at 4096x12 on 178.35 GiB B200 -> pre-C2 rejects every_2 and disables fractional at EP8 -> every_1 ().
+    types, is_moe = _nemotron_52l_layout()
+    nem_per_layer = tuple(int({"E": 6.174, "M": 4.121, "*": 1.295}[t] * gib) for t in types)
+    nem_step = StepMemory(
+        peak=int(44.0 * gib),
+        head_phase_peak=int(37.4 * gib),
+        backward_peak=int(44.0 * gib),
+        layer_recompute_bytes=int(6.174 * gib),
+        layer_input_bytes=int(0.246 * gib),
+        reserved_peak=int(49.28 * gib),
+        non_torch_bytes=int(10.0 * gib),
+        layer_recompute_bytes_per_layer=nem_per_layer,
+    )
+    nem_budget = plan_budget_bytes(nem_step, int(178.35 * gib), ep_group_size=8)
+    assert nem_budget == (int(int(178.35 * gib) * 0.75) - int(10.0 * gib)) * nem_step.peak // nem_step.reserved_peak
+    nem_n, nem_unchk, nem_pred = resolve_plan_policy(nem_step, 52, nem_budget, layer_is_moe=is_moe, ep_group_size=8)
+    assert nem_n == 1 and nem_unchk == () and nem_pred == nem_step.peak
+
+    # Case 3: Uniform EP2 fractional -> pre-C2 evenly spaced layers (0, 2, 5) out of 8.
+    uni_step = StepMemory(
+        peak=1000,
+        head_phase_peak=1000,
+        backward_peak=950,
+        layer_recompute_bytes=210,
+        layer_input_bytes=10,
+        reserved_peak=1000,
+        non_torch_bytes=0,
+        layer_recompute_bytes_per_layer=(100, 120, 140, 160, 180, 190, 200, 210),
+    )
+    uni_n, uni_unchk, uni_pred = resolve_plan_policy(uni_step, 8, 1650, layer_is_moe=(True,) * 8, ep_group_size=2)
+    assert uni_n == 1 and uni_unchk == (0, 2, 5) and uni_pred == 1600
 
 
 def test_step_memory_probe_records_per_layer_bytes_across_heterogeneous_layers_and_grad_accum():
@@ -399,7 +507,7 @@ def test_step_memory_probe_view_and_negative_per_pass_clamp():
     reader = MemoryReader(lambda: 0, lambda: 0, lambda: 0, lambda: None, lambda: 0)
     probe = StepMemoryProbe(model, reader)
     try:
-        probe._measure(lambda x: x, view)
+        model.layers[0](view)
         assert probe._layer_input == 64
     finally:
         probe.close()
