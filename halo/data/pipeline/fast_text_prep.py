@@ -71,6 +71,9 @@ def fast_prepare_text(
         return None
     reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
     tokenizer = tb.resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
+    # ``data`` is the backing table: a split, shuffle or select keeps its rows in ``_indices``.
+    if dataset._indices is not None:
+        dataset = dataset.flatten_indices()
     col = dataset.data.column(config.text_field).combine_chunks()
     if not (pa.types.is_string(col.type) or pa.types.is_large_string(col.type)):
         return None
