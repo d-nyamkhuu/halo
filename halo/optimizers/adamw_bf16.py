@@ -76,13 +76,15 @@ _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(10, 0), (10, 3)})
 # the GPU.
 _BLOCKS_PER_PROGRAM = 16
 # Per-architecture register cap for _adam_bf16_sr_kernel (8 warps = 256 threads/CTA). The legacy 32-register cap
-# caused 252-316 B/thread of local-memory spills on SM90/SM100/SM120 once BF16_MASTER + UNMASKED_INTERIOR grew live
-# registers to 64-80; 64 eliminates all spills across SM90, SM100/103 and SM120 at >=50% occupancy (4 CTAs/SM).
-_ADAM_MAX_REGISTERS = 64
+# spilled to local memory across SM90 (32 B stack on TABLE_SIZE=128), SM100/103 (8-32 B stack), and SM120 (16 B
+# stack). On 64-warp/SM architectures (SM90, SM100/103), 48 eliminates aligned spills while keeping 62.5% occupancy
+# (5 CTAs/SM vs 50% at 64) and won paired ABBA on SM90; on 48-warp/SM SM120, 64 retains 66.7% occupancy (4 CTAs/SM)
+# while eliminating unaligned spills and won paired ABBA on RTX PRO 6000.
+_ADAM_MAX_REGISTERS = 48
 _ADAM_MAX_REGISTERS_BY_CAPABILITY: dict[tuple[int, int], int] = {
-    (9, 0): 64,
-    (10, 0): 64,
-    (10, 3): 64,
+    (9, 0): 48,
+    (10, 0): 48,
+    (10, 3): 48,
     (12, 0): 64,
 }
 _CACHE_RING_SLOTS = 3

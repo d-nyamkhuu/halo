@@ -740,12 +740,15 @@ def test_fused_first_step_matches_the_eager_step_interpreted():
     assert probe_findings(_FUSED_VS_EAGER_PROBE, _FIRST_STEP_MARKER) == []
 
 
-@pytest.mark.parametrize("major_minor", [(9, 0), (10, 0), (10, 3), (12, 0), (8, 0)], ids=lambda c: f"sm{c[0]}{c[1]}")
-def test_adam_max_registers_defaults_and_override(monkeypatch, capability, major_minor):
+@pytest.mark.parametrize(
+    ("major_minor", "expected"),
+    [((9, 0), 48), ((10, 0), 48), ((10, 3), 48), ((12, 0), 64), ((8, 0), 48)],
+    ids=lambda c: f"sm{c[0]}{c[1]}" if isinstance(c, tuple) else f"reg{c}",
+)
+def test_adam_max_registers_defaults_and_override(monkeypatch, capability, major_minor, expected):
     capability(major_minor)
     monkeypatch.delenv("HALO_ADAMW_MAX_REGISTERS", raising=False)
     dev = torch.device("cuda", 0)
-    expected = adamw_bf16._ADAM_MAX_REGISTERS_BY_CAPABILITY.get(major_minor, adamw_bf16._ADAM_MAX_REGISTERS)
     assert adamw_bf16._adam_max_registers(dev) == expected
 
     monkeypatch.setenv("HALO_ADAMW_MAX_REGISTERS", "32")
