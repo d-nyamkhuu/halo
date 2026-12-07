@@ -3,6 +3,7 @@
 reads differently from the release and both engines. ``in_proj`` is scaled up where a row must cross: at stock init a
 crossed boundary moves the logits by rounding alone."""
 
+import logging
 from types import ModuleType, SimpleNamespace
 
 import peft.tuners.tuners_utils as peft_tuners_utils
@@ -21,6 +22,7 @@ from transformers.models.radio.configuration_radio import RadioConfig
 from halo.checkpoint.tools import adapter_merge
 from halo.data.collators.collator_rules import reject_multi_document_rows
 from halo.data.collators.factory import select_data_collator
+from halo.log import reset_backend_reports
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.lazy_safetensors.materialization import init_checkpoint_absent_modules
 from halo.model_loading.model_preparation import apply_family_patches, auto_load_model
@@ -847,6 +849,50 @@ def test_conv_scan_falls_back_when_conv_has_hooks(patched, monkeypatch):
     assert _rel(hooked_out, ref_out) < _EXACT
     for got, want in zip(hooked_grads, ref_grads, strict=True):
         assert _rel(got, want) < _EXACT
+
+
+def test_conv_scan_fallback_reports_upstream_reason(stock, monkeypatch, caplog):
+    """Training-mode Mamba mixers that miss _supports_conv_scan_inputs emit a backend-report line with the reason."""
+
+    class _CudaView(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    def stub_forward(self, hidden_states, cache=None, attention_mask=None, **kwargs):
+        del self, cache, attention_mask, kwargs
+        return hidden_states
+
+    monkeypatch.setattr(_MIXER, "forward", stub_forward)
+    apply_nemotron_h_patches()
+
+    bf16_mixer = _crossing_model().train().to(torch.bfloat16).model.layers[0].mixer
+    probe_bf16 = torch.zeros(1, 4, bf16_mixer.hidden_size, dtype=torch.bfloat16).as_subclass(_CudaView)
+
+    # Hooked conv1d on bf16 CUDA-like input -> reason=conv1d_hooks.
+    reset_backend_reports()
+    handle = bf16_mixer.conv1d.register_forward_hook(lambda *_a: None)
+    try:
+        with caplog.at_level(logging.INFO, logger="halo.log"):
+            assert bf16_mixer(probe_bf16) is probe_bf16
+    finally:
+        handle.remove()
+    assert any(
+        "[halo-backend]" in rec.message and "component=mamba choice=upstream reason=conv1d_hooks" in rec.message
+        for rec in caplog.records
+    )
+
+    # FP32 weight on CUDA-like input -> reason=dtype.
+    caplog.clear()
+    reset_backend_reports()
+    fp32_mixer = _crossing_model().train().model.layers[0].mixer
+    probe_fp32 = torch.zeros(1, 4, fp32_mixer.hidden_size, dtype=torch.float32).as_subclass(_CudaView)
+    with caplog.at_level(logging.INFO, logger="halo.log"):
+        assert fp32_mixer(probe_fp32) is probe_fp32
+    assert any(
+        "[halo-backend]" in rec.message and "component=mamba choice=upstream reason=dtype" in rec.message
+        for rec in caplog.records
+    )
 
 
 if __name__ == "__main__":

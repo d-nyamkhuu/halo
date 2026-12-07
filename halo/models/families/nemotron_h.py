@@ -286,6 +286,33 @@ def _supports_conv_scan_inputs(mixer, hidden, mask):
     )
 
 
+def _conv_scan_fallback_reason(mixer, hidden, mask) -> str:
+    conv = mixer.conv1d
+    if not hidden.is_cuda:
+        return "not_cuda"
+    if hidden.numel() == 0:
+        return "empty_input"
+    if hidden.dtype != torch.bfloat16 or conv.weight.dtype != torch.bfloat16:
+        return "dtype"
+    if conv.bias is not None and conv.bias.dtype != torch.bfloat16:
+        return "bias_dtype"
+    if torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") != torch.bfloat16:
+        return "autocast_dtype"
+    if type(conv) is not nn.Conv1d or not conv.weight.is_contiguous() or conv.kernel_size != (4,):
+        return "conv1d_layout"
+    if conv.bias is not None and not conv.bias.is_contiguous():
+        return "conv1d_bias_layout"
+    if mixer.activation not in ("silu", "swish"):
+        return "activation"
+    if hasattr(conv, "_hf_hook") or _has_module_hooks(conv):
+        return "conv1d_hooks"
+    if mask is not None and (
+        mask.shape != hidden.shape[:2] or mask.dtype not in (torch.bool, torch.int32, torch.int64)
+    ):
+        return "mask"
+    return "unsupported"
+
+
 def _conv_scan_training(mixer, hidden, mask, seq_idx):
     if seq_idx is not None and seq_idx.shape != hidden.shape[:2]:
         raise ValueError("seq_idx must match the scan batch and sequence dimensions")
@@ -336,13 +363,10 @@ def _patch_mamba_mixer() -> None:
                 f"Nemotron-H's Mamba mixer reads conv1d.weight directly, so the {type(self.conv1d).__name__} on it "
                 f"would be bypassed. Leave conv1d out of lora_target_modules; in_proj and out_proj take adapters."
             )
-        if (
-            self.training
-            and cache is None
-            and "cache_params" not in kwargs
-            and _supports_conv_scan_inputs(self, hidden_states, attention_mask)
-        ):
-            return _conv_scan_training(self, hidden_states, attention_mask, kwargs.get("seq_idx"))
+        if self.training and cache is None and "cache_params" not in kwargs:
+            if _supports_conv_scan_inputs(self, hidden_states, attention_mask):
+                return _conv_scan_training(self, hidden_states, attention_mask, kwargs.get("seq_idx"))
+            report_backend("mamba", "upstream", reason=_conv_scan_fallback_reason(self, hidden_states, attention_mask))
         if cache is not None:
             kwargs["cache"] = cache
         return original_forward(self, hidden_states, attention_mask=attention_mask, **kwargs)
