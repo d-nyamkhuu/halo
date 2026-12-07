@@ -11,6 +11,7 @@ import torch
 from transformers import Trainer
 from trl.trainer.utils import entropy_from_logits
 
+from halo.data.collators.supervised_rows import SUPERVISED_ROWS_KEY, UNPADDED_MASK_KEY, SupervisedRowsCollator
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.trainers.metrics import world_metrics
 from halo.trainers.metrics.world_metrics import WorldMetrics
@@ -266,6 +267,30 @@ def test_accumulator_resets_after_a_drain():
 
     _drain_in_lockstep(ranks)
     assert ranks[0]._total_train_tokens == first
+
+
+def test_supervised_rows_collator_emits_indices_and_optional_unpadded_mask():
+    class _Inner:
+        required_dataset_columns = ("input_ids", "labels")
+
+        def __call__(self, features):
+            return dict(features)
+
+    labels = torch.tensor([[LABEL_IGNORE_INDEX, 5, 6, LABEL_IGNORE_INDEX]])
+    unpadded = {"labels": labels, "attention_mask": torch.ones_like(labels)}
+    padded = {"labels": labels, "attention_mask": torch.tensor([[1, 1, 1, 0]])}
+
+    plain = SupervisedRowsCollator(_Inner())
+    assert plain.required_dataset_columns == ("input_ids", "labels")
+    out_plain = plain(unpadded)
+    assert out_plain[SUPERVISED_ROWS_KEY].tolist() == [0, 1]
+    assert UNPADDED_MASK_KEY not in out_plain
+
+    with_mask = SupervisedRowsCollator(_Inner(), include_unpadded_mask=True)
+    out_unpadded = with_mask(unpadded)
+    assert out_unpadded[SUPERVISED_ROWS_KEY].tolist() == [0, 1]
+    assert out_unpadded[UNPADDED_MASK_KEY] == ((1, 4), True)
+    assert UNPADDED_MASK_KEY not in with_mask(padded)
 
 
 if __name__ == "__main__":

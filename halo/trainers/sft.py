@@ -12,8 +12,10 @@ from transformers import Trainer
 from trl import SFTTrainer
 from trl.trainer.utils import entropy_from_logits
 
+from halo.data.collators.supervised_rows import SupervisedRowsCollator
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.model_loading.liger.dispatch import fused_loss_applied
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -146,6 +148,25 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             # The CP loss is its own mean: HF's num_items_in_batch scaling would inflate it cp_size x.
             self.model_accepts_loss_kwargs = False
         self._configure_distributed_modes()
+
+        base_forward = base_transformers_model(self.model).forward
+        accepts_unpadded_mask = bool(getattr(base_forward, "_halo_accepts_unpadded_mask", False))
+        accepts_supervised_rows = (
+            bool(getattr(base_forward, "_halo_accepts_supervised_rows", False)) or accepts_unpadded_mask
+        )
+        if (
+            type(self) is DistributedSFTTrainer
+            and accepts_supervised_rows
+            and fused_loss_applied(getattr(self.model, "config", None))
+            and self.args.use_liger_kernel
+            and getattr(self.args, "loss_type", "nll") == "nll"
+            and all(cfg.peft_type == "LORA" for cfg in getattr(self.model, "peft_config", {}).values())
+            and not self.args.accelerator_config.dispatch_batches
+            and not isinstance(self.train_dataset, torch.utils.data.IterableDataset)
+        ):
+            self.data_collator = SupervisedRowsCollator(
+                self.data_collator, include_unpadded_mask=accepts_unpadded_mask
+            )
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
 
