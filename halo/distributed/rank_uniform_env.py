@@ -23,6 +23,7 @@ from halo.env import env_flag, fs_probe_timeout, nccl_timeout, store_timeout, we
 from halo.kernels import fp32_matmul, moe_permute, quack_grouped_mm
 from halo.kernels.fused_router import fused_router_enabled
 from halo.kernels.gradient_norm import fused_grad_norm_enabled
+from halo.kernels.squared_relu import squared_relu_enabled
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
@@ -64,6 +65,7 @@ def rank_uniform_settings() -> dict[str, object]:
             fp32_matmul, "fp32_linear_tc_split_enabled", "HALO_FP32_LINEAR_TC_SPLIT", True
         ),
         "HALO_FUSED_GRAD_NORM": fused_grad_norm_enabled(),
+        "HALO_SQUARED_RELU": squared_relu_enabled(),
         "HALO_ADAMW_UNMASKED_INTERIOR": _resolve_owner_flag(
             adamw_bf16, "adamw_unmasked_interior_enabled", "HALO_ADAMW_UNMASKED_INTERIOR", True
         ),

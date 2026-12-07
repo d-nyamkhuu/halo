@@ -12,6 +12,7 @@ from halo.distributed.expert_parallel.families import nemotron_h as ep_nemotron_
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
+from halo.distributed.rank_uniform_env import rank_uniform_settings
 from halo.kernels.squared_relu import _SquaredReLU, squared_relu, squared_relu_enabled
 from tests.common.parallelism import single_process_ep_config
 from tests.common.repo import probe_findings
@@ -96,6 +97,13 @@ def test_empty_tensor_guards_and_cpu_fallback(monkeypatch):
     monkeypatch.setattr(_SquaredReLU, "apply", lambda *_a, **_k: pytest.fail("kill-switch bypassed"))
     assert torch.allclose(squared_relu(x.as_subclass(_ReportsCuda)), torch.tensor([0.0, 0.0, 9.0]))
     assert reported == [("squared_relu", "eager")]
+
+
+def test_squared_relu_flag_is_rank_uniform(monkeypatch):
+    monkeypatch.delenv("HALO_SQUARED_RELU", raising=False)
+    assert rank_uniform_settings()["HALO_SQUARED_RELU"] is True
+    monkeypatch.setenv("HALO_SQUARED_RELU", "0")
+    assert rank_uniform_settings()["HALO_SQUARED_RELU"] is False
 
 
 if __name__ == "__main__":
