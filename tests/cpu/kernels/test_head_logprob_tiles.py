@@ -2,6 +2,8 @@
 """The chunked head's compiled tiles (``halo/kernels/head_logprobs.py``) against the same functions run eagerly, on
 inductor's CPU backend. Nothing a run meets mid-way may add a graph."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch._dynamo
@@ -183,6 +185,19 @@ def test_candidate_targets_compile_one_graph_pair_of_their_own(monkeypatch, smal
             inputs = candidates(rows, vocab, seed, m)
             _assert_same(run(True, inputs), run(False, inputs))
     assert counters["stats"]["unique_graphs"] == 4
+
+
+def test_triton_tiles_take_single_target_bias_free_cuda_tiles_and_honor_the_kill_switch(monkeypatch):
+    raw = SimpleNamespace(is_cuda=True, is_contiguous=lambda: True)
+    one_target = torch.zeros(4, dtype=torch.long)
+    monkeypatch.delenv("HALO_HEAD_LOGPROBS_TRITON", raising=False)
+    assert head_logprobs._use_triton_tiles(raw, one_target, None)
+    assert not head_logprobs._use_triton_tiles(raw, one_target.unsqueeze(-1), None)
+    assert not head_logprobs._use_triton_tiles(raw, one_target, torch.zeros(4))
+    assert head_logprobs._bucket_rows(300, can_bucket=True) == 512
+    assert head_logprobs._bucket_rows(300, can_bucket=False) == 300
+    monkeypatch.setenv("HALO_HEAD_LOGPROBS_TRITON", "0")
+    assert not head_logprobs._use_triton_tiles(raw, one_target, None)
 
 
 if __name__ == "__main__":

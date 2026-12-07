@@ -6,13 +6,21 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
+import triton
+import triton.language as tl
 
+from halo.env import env_flag
 from halo.kernels.fp32_matmul import gemm_dtype, mm_fp32
 
 # The working set is a few [seq, vocab] fp32 tiles (4096 × 16384 × 4 B = 256 MiB each); tiles sized well below this
 # leave the sweep launch-bound on large-vocabulary models.
 SEQ_TILE = 4096
 VOCAB_TILE = 16384
+# Bucket padded row counts on CUDA so variable-length packed batches reuse cached cuBLASLt heuristics instead of
+# picking one per unique row count.
+_ROW_BUCKET = 256
+_FWD_BLOCK_N = 2048
+_BWD_BLOCK_N = 1024
 
 # A CPU compile costs seconds per graph on a path only tests take, so there the same functions run eagerly.
 _COMPILED_DEVICE_TYPES = frozenset({"cuda"})
@@ -74,11 +82,6 @@ def _head_logits(raw, bias, vocab_start, logit_scale, softcap) -> tuple[torch.Te
     return tanh * softcap, tanh
 
 
-def _is_target(targets, vocab_start, width) -> torch.Tensor:
-    """An iota compare rather than an index write, so a compiled tile keeps the one-hot inside its one kernel."""
-    return torch.arange(width, device=targets.device) == (targets - vocab_start).unsqueeze(-1)
-
-
 def _target_slots(targets, vocab_start, width) -> tuple[torch.Tensor, torch.Tensor]:
     """``(column, in_tile)`` of each ``[rows, m]`` target in this vocab tile; an id below 0 is in no tile."""
     column = targets - vocab_start
@@ -102,8 +105,9 @@ def _forward_tile(
     if targets.dim() == 2:
         column, in_tile = _target_slots(targets, vocab_start, raw.shape[1])
         return max_new, sum_exp, sum_exp_z, target_logit + torch.where(in_tile, logits.gather(1, column), 0.0)
-    is_target = _is_target(targets, vocab_start, raw.shape[1])
-    target_logit = target_logit + torch.where(is_target, logits, 0.0).sum(dim=-1)
+    column, in_tile = _target_slots(targets.unsqueeze(-1), vocab_start, raw.shape[1])
+    picked = logits.gather(1, column).squeeze(-1)
+    target_logit = target_logit + torch.where(in_tile.squeeze(-1), picked, 0.0)
     return max_new, sum_exp, sum_exp_z, target_logit
 
 
@@ -120,9 +124,10 @@ def _backward_tile(raw, bias, targets, vocab_start, log_z, grad, inv_t, logit_sc
         picked = torch.zeros_like(probs).scatter_add(1, column, torch.where(in_tile, grad, 0.0))
         grad_logits = (picked - grad.sum(dim=-1, keepdim=True) * probs) * inv_t
     else:
-        grad = grad.unsqueeze(-1)
-        is_target = _is_target(targets, vocab_start, raw.shape[1])
-        grad_logits = (torch.where(is_target, grad, 0.0) - grad * probs) * inv_t
+        column, in_tile = _target_slots(targets.unsqueeze(-1), vocab_start, raw.shape[1])
+        grad_logits = (-grad.unsqueeze(-1) * probs).scatter_add(
+            1, column, torch.where(in_tile, grad.unsqueeze(-1), 0.0)
+        ) * inv_t
     if tanh is not None:
         grad_logits = grad_logits * (1.0 - tanh.square())
     if logit_scale is not None:
@@ -136,6 +141,157 @@ def _compile_tile(fn):
 
 
 _COMPILED_TILES = (_compile_tile(_forward_tile), _compile_tile(_backward_tile))
+
+
+@triton.jit
+def _stable_tanh(x):
+    """Overflow-free FP32 tanh: ``sign(x) * (1 - exp(-2|x|)) / (1 + exp(-2|x|))``."""
+    abs_x = tl.abs(x)
+    e = tl.exp(-2.0 * abs_x)
+    t = (1.0 - e) / (1.0 + e)
+    return tl.where(x >= 0.0, t, -t)
+
+
+@triton.jit
+def _head_forward_tile_kernel(
+    raw_ptr,
+    targets_ptr,
+    max_old_ptr,
+    sum_exp_ptr,
+    sum_exp_z_ptr,
+    target_logit_ptr,
+    stride_m,
+    width,
+    vocab_start,
+    inv_t,
+    logit_scale,
+    softcap,
+    inv_softcap,
+    HAS_SCALE: tl.constexpr,
+    HAS_SOFTCAP: tl.constexpr,
+    COMPUTE_ENTROPY: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Single-pass online softmax + target gather over one ``[M, width]`` fp32 logits tile."""
+    row = tl.program_id(0).to(tl.int64)
+    row_base = raw_ptr + row * stride_m
+    m = tl.load(max_old_ptr + row).to(tl.float32)
+    s = tl.load(sum_exp_ptr + row).to(tl.float32)
+    sz = tl.load(sum_exp_z_ptr + row).to(tl.float32) if COMPUTE_ENTROPY else 0.0
+
+    lane = tl.arange(0, BLOCK_N)
+    for col_base in range(0, width, BLOCK_N):
+        cols = col_base + lane
+        mask = cols < width
+        val = tl.load(row_base + cols, mask=mask, other=0.0).to(tl.float32)
+        if HAS_SCALE:
+            val = val * logit_scale
+        if HAS_SOFTCAP:
+            val = _stable_tanh(val * inv_softcap) * softcap
+        val = val * inv_t
+        masked_val = tl.where(mask, val, float("-inf"))
+        m_new = tl.maximum(m, tl.max(masked_val, axis=0))
+        rescale = tl.exp(m - m_new)
+        exps = tl.where(mask, tl.exp(val - m_new), 0.0)
+        s = s * rescale + tl.sum(exps, axis=0)
+        if COMPUTE_ENTROPY:
+            sz = sz * rescale + tl.sum(exps * tl.where(mask, val, 0.0), axis=0)
+        m = m_new
+
+    tl.store(max_old_ptr + row, m)
+    tl.store(sum_exp_ptr + row, s)
+    if COMPUTE_ENTROPY:
+        tl.store(sum_exp_z_ptr + row, sz)
+
+    tgt = tl.load(targets_ptr + row)
+    t_col = tgt - vocab_start
+    if (tgt >= 0) & (t_col >= 0) & (t_col < width):
+        tv = tl.load(row_base + t_col).to(tl.float32)
+        if HAS_SCALE:
+            tv = tv * logit_scale
+        if HAS_SOFTCAP:
+            tv = _stable_tanh(tv * inv_softcap) * softcap
+        tv = tv * inv_t
+        tl.store(target_logit_ptr + row, tl.load(target_logit_ptr + row) + tv)
+
+
+@triton.jit(do_not_specialize=["n_valid"])
+def _head_backward_tile_kernel(
+    raw_ptr,
+    out_ptr,
+    targets_ptr,
+    log_z_ptr,
+    grad_ptr,
+    stride_rm,
+    stride_om,
+    n_valid,
+    width,
+    vocab_start,
+    inv_t,
+    logit_scale,
+    softcap,
+    inv_softcap,
+    HAS_SCALE: tl.constexpr,
+    HAS_SOFTCAP: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Single-pass ``grad * (onehot - softmax)`` straight to ``out_ptr`` dtype (no fp32 buffer or scatter_add).
+    Rows ``>= n_valid`` (alignment padding) write exact zeros."""
+    row = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1)
+    cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = cols < width
+    out_base = out_ptr + row * stride_om + cols
+    if row >= n_valid:
+        tl.store(out_base, tl.zeros([BLOCK_N], dtype=out_ptr.dtype.element_ty), mask=mask)
+        return
+
+    raw_base = raw_ptr + row * stride_rm + cols
+    val = tl.load(raw_base, mask=mask, other=0.0).to(tl.float32)
+    if HAS_SCALE:
+        val = val * logit_scale
+    if HAS_SOFTCAP:
+        th = _stable_tanh(val * inv_softcap)
+        val = th * softcap
+    lz = tl.load(log_z_ptr + row).to(tl.float32)
+    g = tl.load(grad_ptr + row).to(tl.float32)
+    tgt = tl.load(targets_ptr + row)
+    t_col = tgt - vocab_start
+    in_tile = (tgt >= 0) & (t_col >= 0) & (t_col < width)
+    prob = tl.exp(val * inv_t - lz)
+    gl = tl.where(in_tile & (cols == t_col), g - g * prob, -g * prob) * inv_t
+    if HAS_SOFTCAP:
+        gl = gl * (1.0 - th * th)
+    if HAS_SCALE:
+        gl = gl * logit_scale
+    tl.store(out_base, gl.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def head_logprobs_triton_enabled() -> bool:
+    """``HALO_HEAD_LOGPROBS_TRITON`` (default on): on CUDA, single-target bias-free tiles run the fused Triton forward
+    and backward, padded to 256-row buckets, with a direct ``grad_weight`` in the GEMM dtype for one sequence tile.
+    ``0`` runs the compiled tile functions instead."""
+    return env_flag("HALO_HEAD_LOGPROBS_TRITON", default=True)
+
+
+def _use_triton_tiles(raw: torch.Tensor, targets: torch.Tensor, bias: torch.Tensor | None) -> bool:
+    return (
+        raw.is_cuda and targets.dim() == 1 and bias is None and raw.is_contiguous() and head_logprobs_triton_enabled()
+    )
+
+
+def _bucket_rows(n_chunk: int, *, can_bucket: bool) -> int:
+    if not can_bucket or n_chunk >= SEQ_TILE or n_chunk % _ROW_BUCKET == 0:
+        return n_chunk
+    return min(SEQ_TILE, ((n_chunk + _ROW_BUCKET - 1) // _ROW_BUCKET) * _ROW_BUCKET)
+
+
+def _pad_hidden_chunk(hidden_chunk: torch.Tensor, n_pad: int) -> torch.Tensor:
+    if n_pad == hidden_chunk.shape[0]:
+        return hidden_chunk
+    padded = hidden_chunk.new_zeros((n_pad, hidden_chunk.shape[1]))
+    padded[: hidden_chunk.shape[0]].copy_(hidden_chunk)
+    return padded
 
 
 def _tile_functions(raw: torch.Tensor):
@@ -163,7 +319,16 @@ def _autocast_off(device: torch.device):
 
 
 def _online_softmax_tile(
-    hidden_chunk, weight, targets_chunk, bias, inv_t, logit_scale, softcap, compute_entropy, low_rank, factors
+    hidden_chunk,
+    weight,
+    targets_chunk,
+    bias,
+    inv_t,
+    logit_scale,
+    softcap,
+    compute_entropy,
+    low_rank,
+    factors,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """One sequence tile swept over every vocab tile: ``(target logit, log Z, entropy or None)``."""
     device = hidden_chunk.device
@@ -173,13 +338,48 @@ def _online_softmax_tile(
     sum_exp_z = torch.zeros((n_chunk,), device=device, dtype=torch.float32) if compute_entropy else None
     target_logit = torch.zeros(targets_chunk.shape, device=device, dtype=torch.float32)
 
+    can_bucket = (
+        hidden_chunk.is_cuda
+        and not low_rank
+        and targets_chunk.dim() == 1
+        and bias is None
+        and head_logprobs_triton_enabled()
+    )
+    n_pad = _bucket_rows(n_chunk, can_bucket=can_bucket)
+    gemm_hidden = _pad_hidden_chunk(hidden_chunk, n_pad)
+    dummy = max_old  # placeholder pointer when optional outputs are disabled
+
     for vocab_start in range(0, weight.shape[0], VOCAB_TILE):
         vocab_end = min(vocab_start + VOCAB_TILE, weight.shape[0])
         weight_chunk = weight[vocab_start:vocab_end].to(hidden_chunk.dtype)
-        raw = _tile_raw(hidden_chunk, weight_chunk, low_rank, factors, vocab_start, vocab_end)
-        forward_tile, _ = _tile_functions(raw)
+        raw = _tile_raw(gemm_hidden, weight_chunk, low_rank, factors, vocab_start, vocab_end)
+        if _use_triton_tiles(raw, targets_chunk, bias):
+            width = vocab_end - vocab_start
+            _head_forward_tile_kernel[(n_chunk,)](
+                raw,
+                targets_chunk,
+                max_old,
+                sum_exp,
+                sum_exp_z if sum_exp_z is not None else dummy,
+                target_logit,
+                raw.stride(0),
+                width,
+                vocab_start,
+                inv_t,
+                1.0 if logit_scale is None else float(logit_scale),
+                1.0 if softcap is None else float(softcap),
+                1.0 if softcap is None else 1.0 / float(softcap),
+                HAS_SCALE=logit_scale is not None,
+                HAS_SOFTCAP=softcap is not None,
+                COMPUTE_ENTROPY=compute_entropy,
+                BLOCK_N=_FWD_BLOCK_N,
+                num_warps=8,
+            )
+            continue
+        raw_valid = raw[:n_chunk] if n_pad != n_chunk else raw
+        forward_tile, _ = _tile_functions(raw_valid)
         max_old, sum_exp, sum_exp_z, target_logit = forward_tile(
-            raw,
+            raw_valid,
             bias,
             targets_chunk,
             vocab_start,
@@ -243,8 +443,21 @@ def _logprobs_backward(
     grad_dtype = gemm_dtype(hidden)
     needs_hidden, needs_weight, needs_bias, needs_low_rank = needs_grad
 
+    single_seq_tile = n_rows <= SEQ_TILE
+    direct_weight_grad = (
+        needs_weight
+        and single_seq_tile
+        and weight.is_cuda
+        and weight.dtype == grad_dtype
+        and hidden.dtype == grad_dtype
+        and head_logprobs_triton_enabled()
+    )
     grad_hidden = torch.zeros(hidden.shape, device=hidden.device, dtype=torch.float32) if needs_hidden else None
-    grad_weight = torch.zeros(weight.shape, device=weight.device, dtype=torch.float32) if needs_weight else None
+    grad_weight = (
+        torch.empty(weight.shape, device=weight.device, dtype=weight.dtype)
+        if direct_weight_grad
+        else (torch.zeros(weight.shape, device=weight.device, dtype=torch.float32) if needs_weight else None)
+    )
     grad_bias = (
         torch.zeros((vocab_size,), device=weight.device, dtype=torch.float32)
         if bias is not None and needs_bias
@@ -261,6 +474,7 @@ def _logprobs_backward(
 
     for seq_start in range(0, n_rows, SEQ_TILE):
         seq_end = min(seq_start + SEQ_TILE, n_rows)
+        n_chunk = seq_end - seq_start
         hidden_chunk = hidden[seq_start:seq_end]
         targets_chunk, log_z_chunk, grad_chunk = (
             _rows(t, seq_start, seq_end) for t in (targets, log_z, grad_logprobs)
@@ -271,27 +485,79 @@ def _logprobs_backward(
             torch.zeros_like(factor) if grad_inputs is not None or grad_down is not None else None
             for factor, (grad_inputs, grad_down, _) in zip(factors, grad_low_rank, strict=True)
         ]
+        can_bucket = (
+            hidden_chunk.is_cuda
+            and not low_rank
+            and targets_chunk.dim() == 1
+            and bias is None
+            and head_logprobs_triton_enabled()
+        )
+        n_pad = _bucket_rows(n_chunk, can_bucket=can_bucket)
+        gemm_hidden = _pad_hidden_chunk(hidden_chunk, n_pad)
+        grad_hidden_pad = (
+            torch.zeros((n_pad, hidden.shape[1]), device=hidden.device, dtype=torch.float32)
+            if grad_hidden is not None and n_pad != n_chunk
+            else None
+        )
+        grad_logits_buf = None
         for vocab_start in range(0, vocab_size, VOCAB_TILE):
             vocab_end = min(vocab_start + VOCAB_TILE, vocab_size)
+            width = vocab_end - vocab_start
             weight_chunk = weight[vocab_start:vocab_end].to(hidden_chunk.dtype)
-            raw = _tile_raw(hidden_chunk, weight_chunk, low_rank, factors, vocab_start, vocab_end)
-            _, backward_tile = _tile_functions(raw)
-            grad_logits, grad_bias_tile = backward_tile(
-                raw,
-                bias,
-                targets_chunk,
-                vocab_start,
-                log_z_chunk,
-                grad_chunk,
-                inv_t,
-                logit_scale,
-                softcap,
-                grad_dtype,
-            )
+            raw = _tile_raw(gemm_hidden, weight_chunk, low_rank, factors, vocab_start, vocab_end)
+            if _use_triton_tiles(raw, targets_chunk, bias):
+                if grad_logits_buf is None or grad_logits_buf.shape[1] != width:
+                    grad_logits_buf = torch.empty((n_pad, width), device=raw.device, dtype=grad_dtype)
+                _head_backward_tile_kernel[(n_pad, triton.cdiv(width, _BWD_BLOCK_N))](
+                    raw,
+                    grad_logits_buf,
+                    targets_chunk,
+                    log_z_chunk,
+                    grad_chunk,
+                    raw.stride(0),
+                    grad_logits_buf.stride(0),
+                    n_chunk,
+                    width,
+                    vocab_start,
+                    inv_t,
+                    1.0 if logit_scale is None else float(logit_scale),
+                    1.0 if softcap is None else float(softcap),
+                    1.0 if softcap is None else 1.0 / float(softcap),
+                    HAS_SCALE=logit_scale is not None,
+                    HAS_SOFTCAP=softcap is not None,
+                    BLOCK_N=_BWD_BLOCK_N,
+                    num_warps=4,
+                )
+                grad_logits = grad_logits_buf
+                grad_bias_tile = None
+            else:
+                raw_valid = raw[:n_chunk] if n_pad != n_chunk else raw
+                _, backward_tile = _tile_functions(raw_valid)
+                grad_logits, grad_bias_tile = backward_tile(
+                    raw_valid,
+                    bias,
+                    targets_chunk,
+                    vocab_start,
+                    log_z_chunk,
+                    grad_chunk,
+                    inv_t,
+                    logit_scale,
+                    softcap,
+                    grad_dtype,
+                )
             if grad_hidden is not None:
-                mm_fp32(grad_logits, weight_chunk, out=grad_hidden[seq_start:seq_end])
+                target_gh = (
+                    grad_hidden_pad
+                    if grad_hidden_pad is not None and grad_logits.shape[0] == n_pad
+                    else grad_hidden[seq_start:seq_end]
+                )
+                mm_fp32(grad_logits, weight_chunk, out=target_gh)
             if grad_weight is not None:
-                mm_fp32(grad_logits.t(), hidden_chunk, out=grad_weight[vocab_start:vocab_end])
+                h_for_w = gemm_hidden if grad_logits.shape[0] == n_pad else hidden_chunk
+                if direct_weight_grad:
+                    torch.mm(grad_logits.t(), h_for_w, out=grad_weight[vocab_start:vocab_end])
+                else:
+                    mm_fp32(grad_logits.t(), h_for_w, out=grad_weight[vocab_start:vocab_end])
             if grad_bias is not None:
                 grad_bias[vocab_start:vocab_end].add_(grad_bias_tile)
             for delta, factor, grad_factor, (_, _, grad_up) in zip(
@@ -301,6 +567,8 @@ def _logprobs_backward(
                     mm_fp32(grad_logits, delta.up[vocab_start:vocab_end].to(grad_logits.dtype), out=grad_factor)
                 if grad_up is not None:
                     mm_fp32(grad_logits.t(), factor.to(grad_logits.dtype), out=grad_up[vocab_start:vocab_end])
+        if grad_hidden_pad is not None:
+            grad_hidden[seq_start:seq_end].copy_(grad_hidden_pad[:n_chunk])
         for delta, grad_factor, (grad_inputs, grad_down, _) in zip(low_rank, grad_factors, grad_low_rank, strict=True):
             if grad_factor is None:
                 continue
