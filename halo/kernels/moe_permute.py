@@ -7,11 +7,18 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.env import env_flag
 from halo.kernels.histogram import sync_free_bincount
 
 _BLOCK_H = 1024
+_UNPERMUTE_ROWS_PER_CTA = 4
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
 _SMALL_INDEX_ROWS = 16
+
+
+def fused_unpermute_bias_bwd_enabled() -> bool:
+    """Resolved ``HALO_FUSED_UNPERMUTE_BIAS_BWD`` flag (controls multi-row unpermute backward and fused bias bwd)."""
+    return env_flag("HALO_FUSED_UNPERMUTE_BIAS_BWD", default=True)
 
 
 # ``n_src`` (the dispatch's sorted-row count) changes every step; see ``fused_glu._glu_fwd_kernel``.
@@ -42,7 +49,7 @@ def _gather_reduce_kernel(
 
 
 # ``weight_grad`` is a runtime branch, so the one binary the EP warm-up compiles serves both cases.
-@triton.jit(do_not_specialize=["grad_out_stride", "weight_grad"])
+@triton.jit(do_not_specialize=["n_sorted", "grad_out_stride", "weight_grad"])
 def _weighted_unpermute_bwd_kernel(
     grad_out_ptr,
     expert_out_ptr,
@@ -50,26 +57,40 @@ def _weighted_unpermute_bwd_kernel(
     token_idx_ptr,
     grad_expert_ptr,
     grad_weight_ptr,
+    n_sorted,
     hidden,
     grad_out_stride,
     weight_grad,
+    EXACT_H: tl.constexpr,
+    ROWS_PER_CTA: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
-    # One program per sorted row j: grad_expert[j] = w[j] * grad_out[tok[j]], grad_w[j] = <grad_out[tok[j]], y[j]>.
-    row = tl.program_id(0).to(tl.int64)
-    token = tl.load(token_idx_ptr + row).to(tl.int64)
-    weight = tl.load(weight_ptr + row).to(tl.float32)
-    dot = tl.zeros((BLOCK_H,), dtype=tl.float32)
-    for start in range(0, hidden, BLOCK_H):
-        cols = start + tl.arange(0, BLOCK_H)
-        mask = cols < hidden
-        grad = tl.load(grad_out_ptr + token * grad_out_stride + cols, mask=mask, other=0.0).to(tl.float32)
-        tl.store(grad_expert_ptr + row * hidden + cols, grad * weight, mask=mask)
-        if weight_grad:
-            y = tl.load(expert_out_ptr + row * hidden + cols, mask=mask, other=0.0).to(tl.float32)
-            dot += grad * y
-    if weight_grad:
-        tl.store(grad_weight_ptr + row, tl.sum(dot, axis=0))
+    # Process ROWS_PER_CTA sorted rows per CTA: grad_expert[j] = w[j] * grad_out[tok[j]], grad_w[j] = <grad_out[tok[j]], y[j]>.
+    row0 = tl.program_id(0).to(tl.int64) * ROWS_PER_CTA
+    lane = tl.max_contiguous(tl.arange(0, BLOCK_H), BLOCK_H)
+    for r_off in tl.static_range(ROWS_PER_CTA):
+        row = row0 + r_off
+        if row < n_sorted:
+            token = tl.load(token_idx_ptr + row).to(tl.int64)
+            weight = tl.load(weight_ptr + row).to(tl.float32)
+            dot = tl.zeros((BLOCK_H,), dtype=tl.float32)
+            for start in range(0, hidden, BLOCK_H):
+                cols = start + lane
+                if EXACT_H:
+                    grad = tl.load(grad_out_ptr + token * grad_out_stride + cols).to(tl.float32)
+                    tl.store(grad_expert_ptr + row * hidden + cols, grad * weight)
+                    if weight_grad:
+                        y = tl.load(expert_out_ptr + row * hidden + cols).to(tl.float32)
+                        dot += grad * y
+                else:
+                    mask = cols < hidden
+                    grad = tl.load(grad_out_ptr + token * grad_out_stride + cols, mask=mask, other=0.0).to(tl.float32)
+                    tl.store(grad_expert_ptr + row * hidden + cols, grad * weight, mask=mask)
+                    if weight_grad:
+                        y = tl.load(expert_out_ptr + row * hidden + cols, mask=mask, other=0.0).to(tl.float32)
+                        dot += grad * y
+            if weight_grad:
+                tl.store(grad_weight_ptr + row, tl.sum(dot, axis=0))
 
 
 def build_inv_map(sorted_token_idx: torch.Tensor, recv_N: int, width: int) -> torch.Tensor:
@@ -173,7 +194,8 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         grad_expert = torch.empty((n_sorted, hidden), device=grad_out.device, dtype=grad_out.dtype)
         grad_weights = torch.empty(n_sorted if ctx.weight_grad else 0, device=grad_out.device, dtype=torch.float32)
         if n_sorted:
-            _weighted_unpermute_bwd_kernel[(n_sorted,)](
+            rows_per_cta = _UNPERMUTE_ROWS_PER_CTA if fused_unpermute_bias_bwd_enabled() else 1
+            _weighted_unpermute_bwd_kernel[(triton.cdiv(n_sorted, rows_per_cta),)](
                 grad_out,
                 # Unread without the weight gradient; grad_expert has expert_out's dtype, so the binary is the same.
                 expert_out if ctx.weight_grad else grad_expert,
@@ -181,9 +203,12 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                 sorted_token_idx,
                 grad_expert,
                 grad_weights,
+                n_sorted,
                 hidden,
                 grad_out.stride(0),
                 int(ctx.weight_grad),
+                EXACT_H=(hidden % _BLOCK_H == 0),
+                ROWS_PER_CTA=rows_per_cta,
                 BLOCK_H=_BLOCK_H,
             )
         return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None

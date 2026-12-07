@@ -6,7 +6,13 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from halo.kernels.fp32_matmul import bmm_fp32, mm_fp32, to_autocast_dtype
+from halo.kernels.fp32_matmul import (
+    bmm_fp32,
+    fp32_linear_tc_split_enabled,
+    linear_fp32,
+    mm_fp32,
+    to_autocast_dtype,
+)
 from halo.models.attention import tree_sparse
 from halo.models.attention.sdpa_flex_sliding import _Fp32ScoreMatmul
 from halo.models.attention.tree_sparse import _SparseLatentAttention
@@ -181,6 +187,57 @@ def test_mm_half_cuda_b_casts_a_to_its_dtype_with_an_fp32_result(mm, dtype):
     assert torch.equal(out.as_subclass(torch.Tensor), got.as_subclass(torch.Tensor))
 
 
+def _linear_operands(x_dtype, weight_dtype, seed=5):
+    generator = torch.Generator().manual_seed(seed)
+    x = torch.randn(2, 13, 48, generator=generator).to(x_dtype).requires_grad_(True)
+    weight = torch.randn(24, 48, generator=generator).to(weight_dtype).requires_grad_(True)
+    return x, weight
+
+
+@pytest.mark.parametrize(
+    ("x_dtype", "weight_dtype"),
+    [(torch.bfloat16, torch.bfloat16), (torch.float32, torch.bfloat16), (torch.float32,) * 2],
+)
+def test_linear_matches_the_upcast_linear_and_its_gradients_bit_for_bit(x_dtype, weight_dtype):
+    x, weight = _linear_operands(x_dtype, weight_dtype)
+    upstream = torch.randn(2, 13, 24, generator=torch.Generator().manual_seed(6))
+    eager = F.linear(x.float(), weight.float())
+    want = torch.autograd.grad(eager, (x, weight), upstream)
+    got = linear_fp32(x, weight)
+    assert got.dtype == torch.float32
+    assert torch.equal(got, eager)
+    grads = torch.autograd.grad(got, (x, weight), upstream)
+    for name, have, expected in zip(("x", "weight"), grads, want, strict=True):
+        assert have.dtype == expected.dtype, name
+        assert torch.equal(have, expected), f"{name}'s gradient differs from the upcast linear's"
+
+
+def test_linear_saves_its_operands_at_their_own_dtype():
+    x, weight = _linear_operands(torch.bfloat16, torch.bfloat16)
+    saved = []
+    with torch.autograd.graph.saved_tensors_hooks(lambda t: saved.append(t.dtype) or t, lambda t: t):
+        linear_fp32(x, weight)
+    assert saved == [torch.bfloat16, torch.bfloat16], "an fp32 copy held to the backward doubles the router's input"
+
+
+def test_linear_skips_a_frozen_weights_gradient():
+    x, weight = _linear_operands(torch.bfloat16, torch.bfloat16)
+    weight.requires_grad_(False)
+    linear_fp32(x, weight).sum().backward()
+    assert x.grad is not None and weight.grad is None
+
+
+def test_router_projection_stays_fp32_under_autocast():
+    x, weight = _linear_operands(torch.bfloat16, torch.bfloat16)
+    expected = F.linear(x.float(), weight.float())
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        got = linear_fp32(x, weight)
+        gradients = torch.autograd.grad(got.sum(), (x, weight))
+    assert got.dtype == torch.float32 and torch.equal(got, expected)
+    for actual, reference in zip(gradients, torch.autograd.grad(expected.sum(), (x, weight)), strict=True):
+        assert torch.equal(actual, reference)
+
+
 def test_to_autocast_dtype_casts_what_autocast_casts():
     single, double = torch.ones(2, 2), torch.ones(2, 2, dtype=torch.float64)
     with torch.autocast("cpu", dtype=torch.bfloat16):
@@ -190,6 +247,13 @@ def test_to_autocast_dtype_casts_what_autocast_casts():
     assert kept is double and autocast_out.dtype == torch.float64, "autocast leaves fp64 alone"
     off_single, off_double = to_autocast_dtype(single, double)
     assert off_single is single and off_double is double
+
+
+def test_fp32_linear_tc_split_flag_resolver(monkeypatch):
+    monkeypatch.delenv("HALO_FP32_LINEAR_TC_SPLIT", raising=False)
+    assert fp32_linear_tc_split_enabled() is True
+    monkeypatch.setenv("HALO_FP32_LINEAR_TC_SPLIT", "0")
+    assert fp32_linear_tc_split_enabled() is False
 
 
 if __name__ == "__main__":
