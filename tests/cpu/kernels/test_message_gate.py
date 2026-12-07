@@ -79,7 +79,7 @@ def test_flatten_rows_zero_copy_on_strided_unbind_view() -> None:
     stacked = torch.randn(3, 5, 4, 16, dtype=torch.float32)
     slice_view = stacked.unbind(dim=-2)[1]
     assert not slice_view.is_contiguous()
-    flat = _flatten_rows(slice_view)
+    flat = _flatten_rows(slice_view, 16)
     assert flat.shape == (15, 16)
     assert flat.stride(-1) == 1
     assert flat.data_ptr() == slice_view.data_ptr()
