@@ -361,14 +361,13 @@ def _splats_the_bundle(call: ast.Call) -> bool:
 
 
 def _trainer_call(script: Path) -> ast.Call | None:
-    """The script's trainer construction, or ``None``; identified by the distributed bundle splat or a hand-spelled
-    ``parallelism_config=``."""
-    for node in ast.walk(ast.parse(script.read_text())):
-        if not isinstance(node, ast.Call):
-            continue
-        if _splats_the_bundle(node) or any(kw.arg == "parallelism_config" for kw in node.keywords):
-            return node
-    return None
+    """The script's trainer construction, or ``None``; identified by the distributed bundle splat, else a hand-spelled
+    ``parallelism_config=``, since a model loader or attention resolver may take that keyword too."""
+    calls = [node for node in ast.walk(ast.parse(script.read_text())) if isinstance(node, ast.Call)]
+    return next(
+        (call for call in calls if _splats_the_bundle(call)),
+        next((call for call in calls if any(kw.arg == "parallelism_config" for kw in call.keywords)), None),
+    )
 
 
 def _forwards_moe_balancing(script: Path) -> bool:

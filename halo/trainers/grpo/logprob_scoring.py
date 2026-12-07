@@ -15,6 +15,7 @@ import torch.nn.functional as F
 from torch import nn
 from trl import GRPOTrainer
 from trl.extras.profiling import profiling_decorator
+from trl.trainer.utils import selective_log_softmax
 
 from halo.distributed.context_parallel.sequence_chunks import cp_shift_against_full_labels
 from halo.distributed.context_parallel.ulysses_model import find_ulysses_model
@@ -22,7 +23,7 @@ from halo.distributed.expert_parallel.deepep.capacity import bump_forward_genera
 from halo.distributed.tensor_parallel.hf_plan import plan_shards_param
 from halo.distributed.tensor_parallel.local_linears import runs_local_forward
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
-from halo.models.attention.selection import effective_attn_implementation
+from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
 from halo.models.forward_capture import capturing_forward_outputs
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import embedding_module, find_module_path, hidden_state_backbone
@@ -391,6 +392,55 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         entropies = torch.cat(all_entropies, dim=0) if compute_entropy else None
         return logps, entropies, torch.cat(term_values) if term is not None else None
 
+    def _packed_chunked_completion_logps(
+        self, model, input_ids, attention_mask, logits_to_keep, compute_entropy=False
+    ):
+        """Packed varlen chunked log-prob forward redirected through ``model``'s wrapper (FSDP2 unsharding)."""
+        unwrapped = self.accelerator.unwrap_model(model)
+        return self._chunked_forward_redirection(
+            model,
+            unwrapped,
+            self._packed_chunked_logps_impl,
+            unwrapped,
+            input_ids,
+            attention_mask,
+            logits_to_keep,
+            compute_entropy,
+        )
+
+    def _packed_chunked_logps_impl(self, unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy):
+        head = self._head_projector(unwrapped_model)
+        return self._packed_logps(unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy, head)
+
+    def _packed_full_logits_logps(self, model, input_ids, attention_mask, logits_to_keep):
+        """Packed varlen full-logits log-prob forward: projects only real completion hidden states through the output
+        embedding and applies ``selective_log_softmax``, redirected through ``model``'s wrapper for FSDP2."""
+        unwrapped = self.accelerator.unwrap_model(model)
+        return self._chunked_forward_redirection(
+            model,
+            unwrapped,
+            self._packed_full_logits_logps_impl,
+            unwrapped,
+            input_ids,
+            attention_mask,
+            logits_to_keep,
+        )
+
+    def _packed_full_logits_logps_impl(self, unwrapped_model, input_ids, attention_mask, logits_to_keep):
+        head = self._head_projector(unwrapped_model)
+        spans, n_comps = self._row_spans_for(attention_mask, logits_to_keep)
+        widths = [max(n_comp, 1) for n_comp in n_comps]
+        emit_varlen = is_flash_attn_implementation(effective_attn_implementation(unwrapped_model.config))
+        rows = build_packed_rows(
+            input_ids, spans, widths, segment_markers_for(unwrapped_model.config), emit_varlen=emit_varlen
+        )
+        hidden = self._packed_hidden_state(unwrapped_model, rows)
+        completion_ids = input_ids[:, -logits_to_keep:]
+        targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])
+        logits = head.project(*head.head_inputs(hidden, dropout=unwrapped_model.training))
+        logps = selective_log_softmax(logits.unsqueeze(0), targets.unsqueeze(0))[0]
+        return _completion_window(logps.split(widths), logits_to_keep)
+
     def _packed_logps(self, unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy, head):
         """All rows handed in as one flattened varlen backbone call (their ``batch_size`` chunking ignored: the caller
         picked the micro-batch). Each row's positions restart at 0, so it scores as it does alone."""
@@ -398,7 +448,10 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             raise RuntimeError("Packed micro-batches score no completion term for a loss that needs one.")
         spans, n_comps = self._row_spans_for(attention_mask, logits_to_keep)
         widths = [max(n_comp, 1) for n_comp in n_comps]
-        rows = build_packed_rows(input_ids, spans, widths, segment_markers_for(unwrapped_model.config))
+        emit_varlen = is_flash_attn_implementation(effective_attn_implementation(unwrapped_model.config))
+        rows = build_packed_rows(
+            input_ids, spans, widths, segment_markers_for(unwrapped_model.config), emit_varlen=emit_varlen
+        )
         hidden = self._packed_hidden_state(unwrapped_model, rows)
         completion_ids = self._scored_targets(input_ids[:, -logits_to_keep:], slice(None))
         targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])

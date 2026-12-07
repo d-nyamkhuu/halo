@@ -67,6 +67,7 @@ from halo.trainers.grpo.objective.offline_loss import (
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
 from halo.trainers.grpo.offline.offline_rules import (
+    can_pack_offline_model,
     forwards_rows_alone,
     reject_encoder_decoder,
     reject_offline_cp_options,
@@ -77,6 +78,7 @@ from halo.trainers.grpo.offline.offline_rules import (
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
+from halo.trainers.grpo.rl_settings import reject_divergent_rl_settings
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -102,6 +104,8 @@ class OfflineGRPOTrainer(
     POLICY_GRADIENT_LOSS = True
     # Each micro-batch divides by its share of the step's denominator, so the parent's grad-accum division stands.
     LOSS_IS_OWN_MEAN = True
+    # Set in _finish_offline_init when the policy's model/backend isolates packed multi-document rows.
+    _packs_offline_rows = False
 
     # Buffered per-sample key → logged sign prefixes (unclamped: negative side only, where it binds).
     _SIGN_METRIC_KEYS = {
@@ -290,6 +294,8 @@ class OfflineGRPOTrainer(
         self._configure_distributed_modes()
         self._reject_unreproducible_chunked_head()
         self._verify_full_logits_fit(self._loss_logits_width())
+        reject_divergent_rl_settings()
+        self._packs_offline_rows = self._resolve_offline_packing()
         if self._precompute_reference:
             self.train_dataset = self._precompute_reference_logps(self.train_dataset, "training")
             if self.eval_dataset is not None:
@@ -423,8 +429,31 @@ class OfflineGRPOTrainer(
         attention_mask = torch.cat([batch["prompt_attention_mask"], batch["completion_attention_mask"]], dim=1)
         return input_ids, attention_mask, completion_ids.size(1)
 
-    def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
+    def _resolve_offline_packing(self) -> bool:
+        """Whether multi-row offline GRPO micro-batches can run as one flattened ``[1, N]`` varlen forward."""
+        if self._pp_runner is not None or self.parallelism_config.is_cp_mode:
+            return False
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        if not can_pack_offline_model(unwrapped):
+            return False
         if self._scores_full_logits:
+            try:
+                self._resolve_output_embedding(unwrapped)
+            except (TypeError, ValueError):
+                return False
+        if is_global_main_process():
+            logger.info("Offline GRPO: packing multi-row micro-batches into varlen forwards.")
+        return True
+
+    def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
+        pack = (
+            self._packs_offline_rows
+            and input_ids.size(0) > 1
+            and (model is self.model or can_pack_offline_model(self.accelerator.unwrap_model(model)))
+        )
+        if self._scores_full_logits:
+            if pack:
+                return self._packed_full_logits_logps(model, input_ids, attention_mask, logits_to_keep)
             # +1 because the last logit (next-token pred) is excluded below.
             logits = model(
                 input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=logits_to_keep + 1
@@ -435,7 +464,12 @@ class OfflineGRPOTrainer(
             logits = logits[:, -logits_to_keep:]
             selected_logps = selective_log_softmax(logits, input_ids)
         else:
-            selected_logps, _ = self._chunked_completion_logps(model, input_ids, attention_mask, logits_to_keep)
+            if pack:
+                selected_logps, _ = self._packed_chunked_completion_logps(
+                    model, input_ids, attention_mask, logits_to_keep
+                )
+            else:
+                selected_logps, _ = self._chunked_completion_logps(model, input_ids, attention_mask, logits_to_keep)
         return selected_logps
 
     @property

@@ -41,7 +41,10 @@ from halo.entrypoints.script import (  # noqa: E402
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model  # noqa: E402
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model  # noqa: E402
 from halo.runtime.collectives import barrier  # noqa: E402
-from halo.trainers.grpo.offline.offline_rules import reject_unsupported_reference_input  # noqa: E402
+from halo.trainers.grpo.offline.offline_rules import (  # noqa: E402
+    offline_packed_attn_implementation,
+    reject_unsupported_reference_input,
+)
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer  # noqa: E402
 
 
@@ -126,6 +129,12 @@ def main():
     # Padded batches: the CP collator right-pads full rows, the non-CP layout left-pads prompts.
     requested_attn = default_padded_attn_implementation(
         model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
+    )
+    requested_attn = offline_packed_attn_implementation(
+        model_config,
+        offline_grpo_config,
+        parallelism_config=parallelism_config,
+        default_attn=requested_attn,
     )
     model, tokenizer = load_model_and_tokenizer(
         context, offline_grpo_config, model_config, args, attn_default=requested_attn

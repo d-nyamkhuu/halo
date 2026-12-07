@@ -2,15 +2,31 @@
 
 from collections.abc import Mapping
 
+import torch
 from datasets import Dataset
 
+from halo.data.collators.collator_rules import reject_multi_document_rows
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN
+from halo.hardware import supports_flash_attention
+from halo.model_loading.dtype import resolve_training_dtype
+from halo.model_loading.parallel.model_source import fetch_checkpoint_config
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
+from halo.models.attention.gpt_oss_sinks import has_live_attention_sinks
+from halo.models.attention.selection import (
+    declares_attention_backends,
+    declares_flash_attention,
+    effective_attn_implementation,
+    has_attention_logit_softcap,
+    has_head_dim_beyond_flash,
+    is_document_isolating_attn_implementation,
+    preferred_flash_impl,
+)
 from halo.models.introspection.context_window import is_bounded_length
 from halo.models.moe.family_specs import attention_reads_row_positions
 from halo.runtime.consensus import reject_across_ranks
 from halo.trainers.construction.training_args_overrides import uses_evaluation
 from halo.trainers.grpo.offline.reference import ReferenceMode
+from halo.trainers.grpo.rl_settings import offline_grpo_pack_enabled
 from halo.trainers.parallelism.pipeline_rules import reject_pp_compute_metrics, reject_pp_peft
 
 
@@ -142,3 +158,73 @@ def reject_unsupported_reference_input(
             "unsharded dataset and let the trainer prepare its checkpointed run-start reference."
         )
     reject_across_ranks(reason, "Validating offline GRPO reference inputs", exc_type=ValueError)
+
+
+_LIVE_SINK_PACKED_ATTN = ("flash_attention_4",)
+
+
+def _supports_packed_config(config, attn_impl: str | None) -> bool:
+    """Whether ``config`` under ``attn_impl`` isolates packed ``[1, N]`` multi-document rows without leaking state."""
+    if config is None or attention_reads_row_positions(config):
+        return False
+    if not is_document_isolating_attn_implementation(attn_impl):
+        return False
+    try:
+        reject_multi_document_rows(
+            config,
+            "packing",
+            attn_impl=attn_impl,
+            allow_cross_document_linear_attention=False,
+            keeps_packed_rows=False,
+            varlen_rows=True,
+        )
+    except ValueError:
+        return False
+    return True
+
+
+def can_pack_offline_model(model) -> bool:
+    """Whether ``model`` can score a multi-row offline GRPO micro-batch as one flattened ``[1, N]`` varlen forward."""
+    if not offline_grpo_pack_enabled():
+        return False
+    config = getattr(model, "config", None)
+    attn_impl = effective_attn_implementation(config)
+    if not _supports_packed_config(config, attn_impl):
+        return False
+    return not (has_live_attention_sinks(model) and attn_impl not in _LIVE_SINK_PACKED_ATTN)
+
+
+def offline_packed_attn_implementation(
+    model_config,
+    offline_grpo_config,
+    *,
+    parallelism_config,
+    default_attn: str | None,
+) -> str | None:
+    """Where the padded default fell back to ``sdpa`` on a flash-capable GPU (SM80+, including Hopper FA3,
+    Blackwell SM100/103 FA4, and SM120 FA2), request the loader's flash pick when a multi-row non-CP/non-PP offline
+    GRPO run can pack its micro-batches into varlen rows."""
+    if (
+        not offline_grpo_pack_enabled()
+        or default_attn != "sdpa"
+        or model_config.attn_implementation
+        or offline_grpo_config.use_cpu
+        or not torch.cuda.is_available()
+        or parallelism_config.is_cp_mode
+        or parallelism_config.is_pp_mode
+        or max(offline_grpo_config.per_device_train_batch_size, offline_grpo_config.per_device_eval_batch_size) <= 1
+        or resolve_training_dtype(offline_grpo_config) == torch.float32
+        or not supports_flash_attention()
+    ):
+        return default_attn
+    checkpoint_config = fetch_checkpoint_config(model_config, tag="offline_packed_attn")
+    target_flash = preferred_flash_impl()
+    if (
+        not declares_attention_backends(checkpoint_config)
+        or not declares_flash_attention(checkpoint_config)
+        or has_head_dim_beyond_flash(checkpoint_config)
+        or has_attention_logit_softcap(checkpoint_config)
+        or not _supports_packed_config(checkpoint_config, target_flash)
+    ):
+        return default_attn
+    return None
