@@ -460,7 +460,7 @@ def test_quack_064_ragged_tma_patch_gating_and_cache_salt(monkeypatch):
     assert qg._ensure_quack_064_ragged_tma_patch(0) == qg.PATCH_STATE_UNUSABLE
     assert jit_mod._compute_source_fingerprint() == "deadbeef"
 
-    # quack 0.6.5 with fixed upstream source returns FIXED_UPSTREAM without patching.
+    # A newer upstream release with fixed source returns FIXED_UPSTREAM without patching.
     for cap in ((9, 0), (10, 3), (12, 0)):
         mods, cu_mod, jit_mod, _ = _make_fake_quack("0.6.5", fixed_source=True)
         for k, v in mods.items():
