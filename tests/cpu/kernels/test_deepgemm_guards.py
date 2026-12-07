@@ -96,7 +96,7 @@ def native(monkeypatch):
         per_token_cast_to_fp4=_row_cast,
     )
 
-    def simulated(mat_a, mat_b, *, offs=None):
+    def simulated(mat_a, mat_b, *, offs=None, cu_seqlens=None, ep_size=1):
         simulated_calls.append(mat_b)
         return mat_a.new_zeros(mat_a.shape[0], mat_b.shape[2])
 
