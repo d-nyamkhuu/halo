@@ -4,15 +4,17 @@ packed broadcasts into a layerwise reload. The vllm package is never imported.""
 import logging
 import re
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from functools import partial
 from typing import NoReturn
 
 import requests
 import torch
+from torch.distributed.tensor import DTensor
 
 from halo.env import parse_flag
 from halo.models.moe.family_specs import INKLING2, INKLING2_ATTENTION_LINEARS, MUSE_SPARK
-from halo.weight_sync.chunking import describe_chunk
+from halo.weight_sync.chunking import describe_chunk, snapshot_to_sync_device
 from halo.weight_sync.clients.base import (
     CLEANUP_TIMEOUT_S,
     GENERATION_PROBE_TIMEOUT_S,
@@ -29,8 +31,20 @@ from halo.weight_sync.clients.base import (
 )
 from halo.weight_sync.clients.server_calls import AsyncCall, announced_wait
 from halo.weight_sync.staging import PackedChunkStager, StagedChunk
-from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S
-from halo.weight_sync.transport.packed_broadcast import PACKED_BUFFER_BYTES, PACKED_NUM_BUFFERS, broadcast_packed
+from halo.weight_sync.transport.bounded_waits import (
+    CHUNK_SYNC_TIMEOUT_S,
+    expected_packed_buffers,
+    stream_sync_timeout_s,
+)
+from halo.weight_sync.transport.packed_broadcast import (
+    PACKED_BUFFER_BYTES,
+    PACKED_NUM_BUFFERS,
+    PackedBroadcastStream,
+    broadcast_packed,
+    resolve_packed_buffer_bytes,
+    resolve_packed_num_buffers,
+    weight_sync_stream_enabled,
+)
 from halo.weight_sync.transport.pynccl import PyNcclCommunicator, UniqueIdStore
 from halo.weight_sync.transport.rendezvous import RendezvousListener
 
@@ -48,6 +62,32 @@ _STRICT_TOOL_CALLING_KEY = "VLLM_ENFORCE_STRICT_TOOL_CALLING"
 # Without it the server registers no runtime adapter route, and a load answers 404.
 _RUNTIME_LORA_KEY = "VLLM_ALLOW_RUNTIME_LORA_UPDATING"
 _TOKEN_ID_PREFIX = "token_id:"
+
+
+def _noop_flush() -> None:
+    return None
+
+
+@dataclass(frozen=True)
+class _SyncSchema:
+    """Ordered parameter metadata learned from a completed chunked sync, reused to declare the full model in one
+    ``/update_weights`` RPC on subsequent syncs so vLLM's ``packed_nccl_broadcast_consumer`` can double-buffer across
+    its two CUDA streams without per-chunk HTTP/ZMQ round-trips or stream drains."""
+
+    entries: tuple[tuple[str, str, list[int]], ...]
+    update_info: dict[str, list]
+    total_bytes: int
+
+    @classmethod
+    def from_entries(cls, entries: list[tuple[str, str, list[int]]], total_bytes: int) -> "_SyncSchema":
+        names = [name for name, _, _ in entries]
+        dtypes = [dtype for _, dtype, _ in entries]
+        shapes = [shape for _, _, shape in entries]
+        return cls(
+            entries=tuple(entries),
+            update_info={"names": names, "dtype_names": dtypes, "shapes": shapes},
+            total_bytes=total_bytes,
+        )
 
 
 class VLLMWeightSyncClient(WeightSyncClientBase):
@@ -306,8 +346,8 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
                     "world_size": world_size,
                     # Read once per connection; unset, the engine receives tensor by tensor.
                     "packed": True,
-                    "packed_buffer_size_bytes": PACKED_BUFFER_BYTES,
-                    "packed_num_buffers": PACKED_NUM_BUFFERS,
+                    "packed_buffer_size_bytes": resolve_packed_buffer_bytes(PACKED_BUFFER_BYTES),
+                    "packed_num_buffers": resolve_packed_num_buffers(PACKED_NUM_BUFFERS),
                 }
             },
         )
@@ -324,6 +364,8 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
             # With no __del__, a dropped communicator's ncclComm and pinned memory outlive every retired client.
             self._transport.abort()
         self._packed_streams = None
+        self._stream_schema = None
+        self._reset_stream_active_state()
         if self._unique_id_store is not None:
             # Frees group_port; a comm thread parked in ncclCommInitRank still holds the store.
             self._unique_id_store.close()
@@ -333,6 +375,232 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         self._unique_id_store: UniqueIdStore | None = None
         # Created once on the communicator's device; flushes are serialized.
         self._packed_streams: list[torch.cuda.Stream] | None = None
+        self._stream_schema: _SyncSchema | None = None
+        self._reset_stream_active_state()
+
+    def _reset_buffer_state(self) -> None:
+        super()._reset_buffer_state()
+        self._reset_stream_active_state()
+
+    def _reset_stream_active_state(self) -> None:
+        self._recording_schema: list[tuple[str, str, list[int]]] | None = None
+        self._recording_bytes: int = 0
+        self._async_open: AsyncCall | None = None
+        self._stream_cursor: int = 0
+        self._stream_declared: AsyncCall | None = None
+        self._packed_stream: PackedBroadcastStream | None = None
+
+    @property
+    def can_stream_update(self) -> bool:
+        """Whether this client learned a multi-buffer parameter schema and can push in one ``/update_weights`` RPC."""
+        return self._stream_schema is not None and self._unusable_reason is None
+
+    def begin_weight_update(self) -> None:
+        """Start server identity probe, pause, and session open on a background thread so they overlap with the
+        trainer's initial EP gather and snapshot prep on sync 2+."""
+        if not self.can_stream_update or self._update_open or self._async_open is not None:
+            return
+        self._async_open = AsyncCall(self._start_engine_update, name="open weight update")
+
+    def _open_update(self) -> None:
+        if self._update_open:
+            return
+        if self._async_open is not None:
+            call, self._async_open = self._async_open, None
+            call.wait(timeout=CHUNK_SYNC_TIMEOUT_S)
+            self._chunks_sent = 0
+            self._update_open = True
+            return
+        super()._open_update()
+
+    def update_named_param(self, name: str, weights: torch.Tensor, *, owned: bool = False):
+        """Buffer or stream one gathered param. After the first multi-buffer sync learns the model's ordered schema,
+        subsequent syncs declare all params in one ``/update_weights`` RPC and pipeline packed buffers directly across
+        alternating CUDA streams."""
+        schema = self._stream_schema
+        if schema is None:
+            super().update_named_param(name, weights, owned=owned)
+            return
+        if self._stream_declared is not None and self._stream_declared.error is not None:
+            self._fail_stream(self._stream_declared.error)
+        index = self._stream_cursor
+        expected = schema.entries[index] if index < len(schema.entries) else None
+        actual = (name, str(weights.dtype).split(".")[-1], list(weights.shape))
+        if actual != expected:
+            if self._stream_declared is None:
+                # Schema changed before any streamed declare went out: drop cached schema and fall back to chunked sync.
+                self._stream_schema = None
+                self._stream_cursor = 0
+                super().update_named_param(name, weights, owned=owned)
+                return
+            self._fail_stream(
+                RuntimeError(
+                    f"Weight-sync stream parameter {index} changed mid-stream: expected {expected!r}, got {actual!r}"
+                )
+            )
+        if self._stream_declared is None:
+            snapshot = snapshot_to_sync_device(
+                name,
+                weights,
+                device=self.sync_device,
+                buffered_bytes=0,
+                budget=0,
+                flush=_noop_flush,
+                owned=owned,
+            )
+            self._stream_cursor += 1
+            # Keep buffer 0 in _param_buffer until open + declare succeed so reconnect/replay keeps every snapshot.
+            self.buffer_param(name, snapshot)
+            if self._buffered_bytes > resolve_packed_buffer_bytes(PACKED_BUFFER_BYTES):
+                self._start_stream_and_flush_initial(schema)
+            return
+        # Mid-stream: PackedBroadcastStream concatenates into a fresh packed buffer (or snapshots a lone oversized
+        # tensor), avoiding a redundant intermediate snapshot copy for non-owned parameters.
+        if isinstance(weights, DTensor):
+            raise TypeError(
+                f"Parameter {name!r} is a DTensor: the weight-sync client broadcasts raw local storage but "
+                f"describes it with the global shape, so a sharded param would be read past its shard. "
+                f"Materialize it first (materialize_dtensor / full_tensor)."
+            )
+        if weights.ndim == 0:
+            raise ValueError(
+                f"Parameter {name!r} is 0-dimensional: the broadcast protocols re-view every tensor as bytes, "
+                f"which needs a last dimension, and the consumer rebuilds it from the declared shape. "
+                f"Give the parameter an explicit shape (e.g. (1,)) in the model."
+            )
+        device = self.sync_device
+        tensor = weights.detach()
+        if device is not None and tensor.device != device:
+            tensor = tensor.to(device=device, non_blocking=True)
+        self._stream_cursor += 1
+        try:
+            if self._packed_stream.add(tensor, owned=owned):
+                self._chunks_sent = self._packed_stream.buffers_sent
+        except BaseException as e:
+            self._fail_stream(e)
+
+    def declare_stream_update(self, update_info: dict[str, list], *, timeout: float | None = None) -> AsyncCall:
+        """Declare a full-model single-RPC ``/update_weights`` payload to this server."""
+        effective_timeout = (
+            stream_sync_timeout_s(
+                expected_packed_buffers(update_info, resolve_packed_buffer_bytes(PACKED_BUFFER_BYTES)),
+                base_timeout_s=CHUNK_SYNC_TIMEOUT_S,
+            )
+            if timeout is None
+            else timeout
+        )
+        return self._start_collective_rpc(
+            "/update_weights",
+            timeout=effective_timeout,
+            json={"update_info": update_info},
+        )
+
+    def build_packed_broadcast_stream(self) -> PackedBroadcastStream:
+        """Create a :class:`PackedBroadcastStream` bound to this client's communicator and alternating streams."""
+        return PackedBroadcastStream(
+            self._transport,
+            self._packed_streams or [],
+            buffer_size_bytes=resolve_packed_buffer_bytes(PACKED_BUFFER_BYTES),
+        )
+
+    def _start_stream_and_flush_initial(self, schema: _SyncSchema) -> None:
+        self.complete_snapshots()
+        self._open_update()
+        self.prepare_chunk_send(self._param_buffer)
+        declared = self.declare_stream_update(schema.update_info)
+        self._stream_declared = declared
+        self._packed_stream = self.build_packed_broadcast_stream()
+        initial = self.drain_param_buffer()
+        try:
+            for _, tensor in initial:
+                self._packed_stream.add(tensor)
+            self._chunks_sent = self._packed_stream.buffers_sent
+        except BaseException as e:
+            self._fail_stream(e)
+
+    def _fail_stream(self, error: BaseException) -> NoReturn:
+        declared = self._stream_declared
+        if self._packed_stream is not None:
+            self._packed_stream.discard()
+        self.abort_transport()
+        self._chunks_sent = max(self._chunks_sent, 1)
+        self._reset_stream_active_state()
+        self._update_open = False
+        self._mark_unusable()
+        if declared is not None and isinstance(error, Exception):
+            self._fail_chunk(error, declared)
+        raise error
+
+    def finish_weight_update(self) -> None:
+        if self._stream_declared is not None:
+            schema = self._stream_schema
+            if schema is None or self._stream_cursor != len(schema.entries):
+                expected = 0 if schema is None else len(schema.entries)
+                self._fail_stream(
+                    RuntimeError(
+                        f"Weight-sync stream ended early after {self._stream_cursor}/{expected} declared parameters"
+                    )
+                )
+            try:
+                self._packed_stream.finish()
+                self._chunks_sent = self._packed_stream.buffers_sent
+                stream_timeout = stream_sync_timeout_s(
+                    max(
+                        self._chunks_sent,
+                        expected_packed_buffers(schema.update_info, resolve_packed_buffer_bytes(PACKED_BUFFER_BYTES)),
+                    ),
+                    base_timeout_s=CHUNK_SYNC_TIMEOUT_S,
+                )
+                self._stream_declared.wait(timeout=stream_timeout)
+                self._packed_stream.drain()
+            except BaseException as e:
+                self._fail_stream(e)
+            try:
+                self.release_send_buffers()
+                self.end_engine_update(flushed=True)
+            except BaseException:
+                if self._chunks_sent:
+                    self._mark_unusable()
+                raise
+            finally:
+                self._reset_stream_active_state()
+                self._update_open = False
+                self.resume_engine()
+            self.require_resumed()
+            self._chunks_sent = 0
+            return
+        if self._async_open is not None and not self._param_buffer and not self._update_open:
+            # Empty sync after early async open: unwind the open session cleanly.
+            self._open_update()
+        super().finish_weight_update()
+
+    def abort_weight_update(self) -> None:
+        if self._async_open is not None:
+            call, self._async_open = self._async_open, None
+            call.join(CLEANUP_TIMEOUT_S)
+            if call.error is None and (self._paused or self._update_session_open):
+                self._update_open = True
+        if self._stream_declared is not None:
+            if self._packed_stream is not None:
+                self._packed_stream.discard()
+            self.abort_transport()
+            self._chunks_sent = max(self._chunks_sent, 1)
+        self._reset_stream_active_state()
+        super().abort_weight_update()
+
+    def _finish_engine_update(self, tail: list[tuple[str, torch.Tensor]]) -> None:
+        super()._finish_engine_update(tail)
+        if (
+            self._stream_schema is None
+            and weight_sync_stream_enabled()
+            and self._recording_schema
+            and self._recording_bytes > resolve_packed_buffer_bytes(PACKED_BUFFER_BYTES)
+            and not self._co_load_groups
+            and not any(dtype == "float8_e4m3fn" for _, dtype, _ in self._recording_schema)
+        ):
+            self._stream_schema = _SyncSchema.from_entries(self._recording_schema, self._recording_bytes)
+        self._recording_schema = None
+        self._recording_bytes = 0
 
     def verify_transport(self) -> None:
         self._require_communicator()
@@ -352,9 +620,12 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         """Everything that can refuse the chunk runs first, as the RPC holds the engine in its collective."""
         communicator = self._require_communicator()
         device = communicator.device
-        if self._packed_streams is None and torch.device(device).type == "cuda":
+        num_buffers = resolve_packed_num_buffers(PACKED_NUM_BUFFERS)
+        if (self._packed_streams is None or len(self._packed_streams) != num_buffers) and torch.device(
+            device
+        ).type == "cuda":
             with torch.cuda.device(device):
-                self._packed_streams = [torch.cuda.Stream() for _ in range(PACKED_NUM_BUFFERS)]
+                self._packed_streams = [torch.cuda.Stream() for _ in range(num_buffers)]
         # A copy made on a pack stream would stay in that stream's pool, so the producer copies nothing.
         misplaced = [name for name, param in chunk if param.device != device]
         if misplaced:
@@ -367,6 +638,12 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         """``final`` is unused, as this engine closes with its own ``/finish_weight_update``. vLLM replies once it has
         received the chunk, so the RPC is bounded by the chunk's own deadline."""
         names, dtype_names, shapes = describe_chunk(chunk)
+        if self._stream_schema is None and chunk:
+            if self._recording_schema is None:
+                self._recording_schema = []
+                self._recording_bytes = 0
+            self._recording_schema.extend(zip(names, dtype_names, shapes, strict=True))
+            self._recording_bytes += sum(param.nbytes for _, param in chunk)
         return self._start_collective_rpc(
             "/update_weights",
             timeout=CHUNK_SYNC_TIMEOUT_S,

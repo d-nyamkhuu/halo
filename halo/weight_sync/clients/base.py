@@ -144,8 +144,15 @@ def unservable_bailing_model_types(release: str) -> dict[str, str]:
     }
 
 
+_REQUESTS_REQUEST = requests.request
+
+
 class WeightSyncClientBase(UpdateStream, ABC):
     """One engine's weight-sync client."""
+
+    # The trainer may transfer ownership of a producer-proven fresh tensor instead of taking another snapshot. An
+    # older duck-typed sender can omit this capability and receives the legacy two-argument update call.
+    supports_owned = True
 
     # The ``rollout_backend`` value the registry keys this client by.
     BACKEND_KEY: str
@@ -246,6 +253,8 @@ class WeightSyncClientBase(UpdateStream, ABC):
         adapter = HTTPAdapter(max_retries=retry_policy)
         self._session.mount("http://", adapter)
         self._session.mount("https://", adapter)
+        # Non-retrying keep-alive pool for single-shot engine RPCs (avoids per-call TCP handshakes).
+        self._direct_session = requests.Session()
 
         parsed = urlparse(base_url)
         if not parsed.hostname:
@@ -383,6 +392,8 @@ class WeightSyncClientBase(UpdateStream, ABC):
         try:
             if retry:
                 resp = self._session.request(method, url, timeout=timeout, **kwargs)
+            elif requests.request is _REQUESTS_REQUEST and getattr(self, "_direct_session", None) is not None:
+                resp = self._direct_session.request(method, url, timeout=timeout, **kwargs)
             else:
                 resp = requests.request(method, url, timeout=timeout, **kwargs)
         except requests.exceptions.ConnectionError as e:
@@ -706,6 +717,9 @@ class WeightSyncClientBase(UpdateStream, ABC):
 
     def close_http_session(self) -> None:
         self._session.close()
+        direct = getattr(self, "_direct_session", None)
+        if direct is not None:
+            direct.close()
 
     def _served_model_cards(self) -> list[dict]:
         return list(self.request("GET", "/v1/models", retry=True, timeout=HTTP_PROBE_TIMEOUT_S).json().get("data", []))

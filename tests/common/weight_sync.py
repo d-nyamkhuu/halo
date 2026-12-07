@@ -153,6 +153,8 @@ class RecordingSender:
     """The engine end of ``gather_and_send_weights`` with no NCCL or server: records every forward. Leave
     ``keep_values`` off on a full-size checkpoint."""
 
+    supports_owned = True
+
     def __init__(self, keep_values: bool = False):
         self.keep_values = keep_values
         self.params: list[ForwardedParam] = []

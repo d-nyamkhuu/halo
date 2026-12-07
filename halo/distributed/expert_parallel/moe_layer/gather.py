@@ -17,7 +17,7 @@ from halo.models.moe.expert_layout import ExpertLayout, to_hub_expert_tensors
 from halo.models.moe.expert_lora_spec import expert_lora_delta
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.collectives import all_gather_cat, gather_cat_to_rank, group_holds_rank
-from halo.runtime.dtensor import full_cpu_tensor, materialize_dtensor
+from halo.runtime.dtensor import full_cpu_tensor, materialize_dtensor, to_local
 from halo.runtime.ranks import get_global_rank
 
 
@@ -32,11 +32,21 @@ class ExpertGather:
         *,
         device: torch.device | str,
         ready: torch.cuda.Event | None,
+        owned: bool = False,
+        borrowed_ptrs: frozenset[int] = frozenset(),
     ):
+        self.owned = owned
+        self._borrowed_ptrs = borrowed_ptrs
         self._layout = layout
         self._gathered = gathered
         self._device = device
         self._ready = ready
+
+    def owns(self, tensor: torch.Tensor) -> bool:
+        """Whether ``tensor`` carries fresh storage that aliases no live model parameter."""
+        return self.owned or (
+            bool(self._borrowed_ptrs) and tensor.untyped_storage().data_ptr() not in self._borrowed_ptrs
+        )
 
     def finish(self) -> dict:
         """The hub-layout tensors on ``device``; ``{}`` where nothing was retained."""
@@ -164,7 +174,23 @@ class EPGatherMixin:
             if stream is not None:
                 ready = torch.cuda.Event()
                 ready.record(stream)
-        return ExpertGather(layout, gathered, device=device, ready=ready)
+        gathered_owned = self.ep_config.ep_size > 1 or self.expert_tp_size > 1
+        borrowed_ptrs = (
+            frozenset()
+            if gathered_owned
+            # Under fsdp_shard_ep1_experts a bank is a DTensor, whose wrapper holds no storage of its own.
+            else frozenset(
+                to_local(param.data).untyped_storage().data_ptr() for _, param in self._base_expert_named_params()
+            )
+        )
+        return ExpertGather(
+            layout,
+            gathered,
+            device=device,
+            ready=ready,
+            owned=gathered_owned,
+            borrowed_ptrs=borrowed_ptrs,
+        )
 
     def gather_expert_state_dict(
         self,

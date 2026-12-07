@@ -3,10 +3,12 @@ wandb table under one flag; here ``save`` gates the record and ``console`` the t
 
 from __future__ import annotations
 
+import atexit
 import math
 import os
 from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from typing import Any, ClassVar
 
@@ -19,6 +21,7 @@ from halo.runtime.collectives import gather_on_rank0
 from halo.runtime.consensus import DeferredRankFailure
 from halo.runtime.filesystem import is_fs_save_rank
 from halo.runtime.ranks import get_global_world_size, is_global_main_process, rank_tag
+from halo.trainers.grpo.rl_settings import async_completion_log_enabled
 
 # Cap per-cell text in the wandb table (parquet keeps the full text); untruncated cells stall the log call.
 _TABLE_CELL_CHARS = 8000
@@ -32,6 +35,26 @@ class DecoupledCompletionsLogMixin:
     # Whether ``_logs`` holds this rank's own rows, each rank writing its own record part and sending a sample to
     # the tables, rather than the world's (TRL's all-gather), written whole by the filesystem save ranks.
     RANK_LOCAL_COMPLETION_LOGS: ClassVar[bool] = False
+    _async_log_executor: ThreadPoolExecutor | None = None
+    _async_log_future: Future | None = None
+    _in_async_train_loop: bool = False
+
+    def _flush_completion_artifacts(self, *, shutdown: bool = False) -> None:
+        future = self._async_log_future
+        self._async_log_future = None
+        if future is not None:
+            future.result()
+        if shutdown and self._async_log_executor is not None:
+            self._async_log_executor.shutdown(wait=True)
+            self._async_log_executor = None
+
+    def train(self, *args, **kwargs):
+        self._in_async_train_loop = True
+        try:
+            return super().train(*args, **kwargs)
+        finally:
+            self._in_async_train_loop = False
+            self._flush_completion_artifacts(shutdown=True)
 
     def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
         trl_log_completions = self.log_completions
@@ -40,7 +63,46 @@ class DecoupledCompletionsLogMixin:
             super().log(logs, start_time)
         finally:
             self.log_completions = trl_log_completions
-        emit_completion_artifacts(self, console=trl_log_completions, save=self._save_completions)
+        can_async = (
+            async_completion_log_enabled()
+            and self._in_async_train_loop
+            and not self.RANK_LOCAL_COMPLETION_LOGS
+            and self.model.training
+            and (trl_log_completions or self._save_completions)
+            and not _wants_wandb_table(self, self._save_completions)
+        )
+        if not can_async:
+            self._flush_completion_artifacts()
+            emit_completion_artifacts(self, console=trl_log_completions, save=self._save_completions)
+            return
+        # Snapshot and clear on the main thread, then run parquet I/O + console table off the critical path.
+        if self._async_log_future is not None:
+            self._async_log_future.result()
+            self._async_log_future = None
+        should_write = is_fs_save_rank()
+        rows = _logged_rows(self._logs) if should_write else None
+        _clear_completion_logs(self._logs)
+        if should_write and rows and rows["prompt"]:
+            step = self.state.global_step
+            output_dir = self.args.output_dir
+            num_to_print = self.num_completions_to_print
+            is_main = is_global_main_process()
+            save = self._save_completions
+            if self._async_log_executor is None:
+                executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="halo-completions-log")
+                self._async_log_executor = executor
+                atexit.register(executor.shutdown, wait=True)
+            self._async_log_future = self._async_log_executor.submit(
+                _emit_world_rows_snapshot,
+                rows,
+                step=step,
+                output_dir=output_dir,
+                num_to_print=num_to_print,
+                is_main=is_main,
+                console=trl_log_completions,
+                save=save,
+                mode="train",
+            )
 
 
 def unbounded_completion_logs() -> dict:
@@ -174,6 +236,34 @@ def _table_sample(trainer) -> dict[str, Any]:
     sample["prompt"] = [_cell(text) for text in sample["prompt"]]
     sample["completion"] = [_cell(text) for text in sample["completion"]]
     return sample
+
+
+def _emit_world_rows_snapshot(
+    rows: Mapping[str, Any],
+    *,
+    step: int,
+    output_dir: str,
+    num_to_print: int | None,
+    is_main: bool,
+    console: bool,
+    save: bool,
+    mode: str,
+) -> None:
+    if save:
+        name = f"completions_{step:05d}{'' if mode == 'train' else '_eval'}"
+        path = os.path.join(output_dir, "completions", f"{name}.parquet")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        _record_frame(rows, step).to_parquet(path)
+    if console and is_main and is_rich_available():
+        print_prompt_completions_sample(
+            rows["prompt"],
+            rows["completion"],
+            rows["rewards"],
+            rows["advantages"],
+            step,
+            num_to_print,
+            extra=rows["extra"],
+        )
 
 
 def _emit_world_rows(trainer, *, console: bool, save: bool, mode: str) -> None:

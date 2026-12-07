@@ -101,7 +101,9 @@ class UpdateStream(ABC):
         if not chunk:
             return
         # Completed before the quiesce, so a sticky CUDA error here leaves the engine serving.
-        self.complete_snapshots()
+        # Subsequent chunks stay GPU-ordered through stream events without host-blocking per chunk.
+        if not self._update_open:
+            self.complete_snapshots()
         self._open_update()
         self._transmit_chunk(chunk)
         # Dropped only once on the wire, as a replayable failed chunk is re-sent by the reconnect path.

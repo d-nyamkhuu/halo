@@ -56,7 +56,7 @@ def test_the_push_hands_the_client_the_tensors_it_made_without_a_copy_each(tmp_p
     class Sender(RecordingSender):
         def update_named_param(self, name, data, *, owned=False):
             flags[name] = (owned, data.dtype)
-            super().update_named_param(name, data)
+            super().update_named_param(name, data, owned=owned)
 
     gather_and_send_weights(model, Sender(), precision="fp8_block")
     made = {name for name, (_, dtype) in flags.items() if dtype == torch.float8_e4m3fn or name.endswith("_scale_inv")}

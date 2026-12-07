@@ -11,6 +11,7 @@ from typing import Protocol
 
 import torch
 from accelerate.utils import is_peft_model
+from torch.distributed.tensor import DTensor
 from transformers.core_model_loading import rename_source_key
 
 from halo.checkpoint.hub_layout import export_conversions, reversed_export_transforms, revert_conversions
@@ -41,7 +42,7 @@ from halo.models.moe.family_specs import find_moe_family_spec, moe_family_spelli
 from halo.models.peft_adapters import LoraFolds, adapted_tied_embeddings, lora_fold_targets
 from halo.runtime.collectives import collective_side_stream
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
-from halo.runtime.dtensor import materialize_dtensor
+from halo.runtime.dtensor import materialize_dtensor, to_local
 from halo.runtime.ranks import is_global_main_process
 from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES
 from halo.weight_sync.registry import resolve_weight_sync_client
@@ -53,7 +54,11 @@ FORWARDING_RANK = 0
 
 
 class WeightSyncSender(Protocol):
-    """What a push sends through: one engine client, or a pool of them."""
+    """What a push sends through: one engine client, or a pool of them.
+
+    ``supports_owned`` is an advertised optional capability. Older duck-typed senders can omit it and continue to
+    receive the legacy two-argument call; production clients set it true for the ownership keyword.
+    """
 
     def scope_co_load_groups(self, module_names: Iterable[str]) -> None: ...
 
@@ -421,18 +426,19 @@ class _HubForwarder:
         self._peft_prefix = peft_prefix
         self._held: dict[str, torch.Tensor] = {}
         self._held_bytes = 0
+        self._supports_owned = bool(getattr(client, "supports_owned", False))
         self._model = base_transformers_model(model)
         self._conversions = export_conversions(self._model)
         self._renamings, self._converters = reversed_export_transforms(self._conversions)
 
-    def send(self, name: str, tensor: torch.Tensor, *, bounded: bool = True) -> None:
+    def send(self, name: str, tensor: torch.Tensor, *, bounded: bool = True, owned: bool = False) -> None:
         """``bounded=False`` for a tensor the caller keeps alive and flushes itself, whose hold adds no bytes."""
-        self._guard.run(partial(self._forward, name, tensor, bounded))
+        self._guard.run(partial(self._forward, name, tensor, bounded, owned))
 
     def flush(self) -> None:
         self._guard.run(self._revert_held)
 
-    def _forward(self, name: str, tensor: torch.Tensor, bounded: bool) -> None:
+    def _forward(self, name: str, tensor: torch.Tensor, bounded: bool, owned: bool) -> None:
         for layer_name, layer in self._ep_layers.items():
             prefix = f"{layer_name}."
             if name.startswith(prefix):
@@ -443,11 +449,11 @@ class _HubForwarder:
             if name is None:
                 return
         if not self._conversions:
-            self._emit(name, tensor)
+            self._emit(name, tensor, owned)
             return
         renamed, claimed_by = rename_source_key(name, self._renamings, self._converters, reverse=True)
         if claimed_by is None:
-            self._emit(renamed, tensor)
+            self._emit(renamed, tensor, owned)
             return
         self._held[name] = tensor
         if not bounded:
@@ -470,14 +476,21 @@ class _HubForwarder:
         for hub_name, hub_tensor in revert_conversions(self._model, held, self._conversions).items():
             self._emit(hub_name, hub_tensor)
 
-    def _emit(self, hub_name: str, tensor: torch.Tensor) -> None:
+    def _emit(self, hub_name: str, tensor: torch.Tensor, owned: bool = False) -> None:
         """Under block-FP8 rollouts a selected weight goes out as the fp8 values and scales the server stores."""
         if self._fp8_plan is None:
-            self._client.update_named_param(hub_name, tensor)
+            sent = tensor.detach() if owned and tensor.requires_grad else tensor
+            self._send_to_client(hub_name, sent, owned)
             return
         for sent_name, sent in self._fp8_plan.expand(hub_name, tensor):
             # A tensor the plan made is nobody else's; one it passed through still aliases the live weight.
             self._client.update_named_param(sent_name, sent, owned=sent is not tensor)
+
+    def _send_to_client(self, name: str, tensor: torch.Tensor, owned: bool) -> None:
+        if self._supports_owned:
+            self._client.update_named_param(name, tensor, owned=owned)
+        else:
+            self._client.update_named_param(name, tensor)
 
 
 def _send_ep_expert_weights(
@@ -518,16 +531,26 @@ def _send_ep_expert_weights(
         if index + ahead < len(layers):
             issue(index + ahead)
         pending = issued.popleft()
-        gathered = guard.run(pending.finish) if forwarder is not None and pending is not None else None
-        del pending
+        owned = getattr(pending, "owned", False) if pending is not None else False
+        if forwarder is not None and pending is not None:
+            gathered = guard.run(pending.finish)
+        else:
+            # Non-forwarding ranks must still order current_stream after pending._ready on collective_side_stream
+            # before returning into dense push or the next training step (F-46(2)).
+            if pending is not None:
+                pending.finish()
+            gathered = None
         if gathered:
+            owns_fn = getattr(pending, "owns", None)
             for param_name, param_data in gathered.items():
                 # Alive in ``gathered`` until the flush below, so a hub split's hold costs nothing here; Step-3.7's
                 # fused bank alone is 5.6 GiB per layer at its release shape.
-                forwarder.send(f"{layer_name}.{param_name}", param_data, bounded=False)
+                param_owned = bool(owns_fn(param_data)) if callable(owns_fn) else owned
+                forwarder.send(f"{layer_name}.{param_name}", param_data, bounded=False, owned=param_owned)
             # Per layer, so a hub split of these experts never outlives the next gather.
             forwarder.flush()
             del param_data  # the loop's last binding would hold one tensor through the next gather
+        del pending
         # Released before the next layer's gather finishes, so only the issued-ahead assemblies are alive beside it.
         del gathered
 
@@ -555,17 +578,23 @@ def _send_dense_weights(
     for name, param in _dense_params(model, ep_layers):
         if id(param) in folds:
             folded.add(id(param))
-        data = materialize_dtensor(lora_folded_data(param, folds))
+        source = lora_folded_data(param, folds)
+        data = materialize_dtensor(source)
         if forwarder is not None:
-            # An unfolded param aliases the live weight; the client snapshots it, so no clone.
-            forwarder.send(name, data)
+            # A fold is out of place. A sharded ``full_tensor`` is also fresh; replicated DTensors can return their
+            # local storage, so only the producer-specific pointer comparison may transfer that result directly.
+            owned = id(param) in folds or (
+                isinstance(source, DTensor)
+                and data.untyped_storage().data_ptr() != to_local(source).untyped_storage().data_ptr()
+            )
+            forwarder.send(name, data, owned=owned)
         # Dropped before the next gather, so two full tensors are never alive at once.
         del data
     _reject_unpushed_folds(model, folds, folded)
 
     for name, full_tensor in iter_hand_sliced_full(model):
         if forwarder is not None:
-            forwarder.send(name, full_tensor)
+            forwarder.send(name, full_tensor, owned=True)
     if forwarder is not None:
         forwarder.flush()
 
@@ -636,6 +665,9 @@ def sync_weights_to_client(
         flush.run(_reject_missing_client)
     if sender is not None:
         sender.scope_co_load_groups(name for name, _ in model.named_modules())
+        begin = getattr(sender, "begin_weight_update", None)
+        if callable(begin):
+            begin()
     try:
         gather_and_send_weights(model, sender, fold_adapters=fold_adapters, precision=precision)
     except BaseException:

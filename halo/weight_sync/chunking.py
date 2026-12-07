@@ -74,7 +74,12 @@ def declared_co_load_groups(
 
 def resolve_sync_device(device: torch.device | str | int) -> torch.device:
     """The explicit ``cuda:N`` form of ``device``, as ``torch.device("cuda")`` compares unequal to ``cuda:0``."""
-    resolved = device if isinstance(device, torch.device) else torch.device(device)
+    if isinstance(device, torch.device):
+        resolved = device
+    elif isinstance(device, int):
+        resolved = torch.device("cuda", device)
+    else:
+        resolved = torch.device(device)
     if resolved.type == "cuda" and resolved.index is None:
         resolved = torch.device("cuda", torch.cuda.current_device())
     return resolved
@@ -108,7 +113,12 @@ def snapshot_to_sync_device(
         )
     if buffered_bytes > 0 and buffered_bytes + weights.nbytes > budget:
         flush()
-    if owned and weights.is_contiguous() and (device is None or weights.device == device):
+    if (
+        owned
+        and weights.is_contiguous()
+        and weights.untyped_storage().nbytes() == weights.nbytes
+        and (device is None or weights.device == device)
+    ):
         return weights
     snapshot = torch.empty_like(weights, memory_format=torch.contiguous_format, device=device)
     snapshot.copy_(weights.detach(), non_blocking=True)

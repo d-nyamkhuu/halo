@@ -42,8 +42,10 @@ from halo.trainers.grpo.objective.loss_inputs import (
 )
 from halo.trainers.grpo.objective.relative_rewards import rlrr_advantages_grouped
 from halo.trainers.grpo.on_policy import GenerationRoundMixin, OnPolicyGRPOInitMixin
-from halo.trainers.grpo.online_loss_forward import OnlineLossForwardMixin
+from halo.trainers.grpo.online_loss_forward import OnlineLossForwardMixin, online_loss_forward_blocker
+from halo.trainers.grpo.online_prefetch import OnlineRolloutPrefetchMixin
 from halo.trainers.grpo.phase_timing import PhaseTimedMixin
+from halo.trainers.grpo.rl_settings import auto_loss_forward_enabled, reject_divergent_rl_settings
 from halo.trainers.grpo.rollout.completions_logging import DecoupledCompletionsLogMixin
 from halo.trainers.grpo.rollout.push_parity import verify_first_push_parity
 from halo.trainers.grpo.rollout.trl_vllm_client import TrlVLLMClient
@@ -61,6 +63,7 @@ logger = logging.getLogger(__name__)
 
 class DistributedOnlineGRPOTrainer(
     OnPolicyGRPOInitMixin,
+    OnlineRolloutPrefetchMixin,
     PackedRoundMixin,
     RankBalancedRoundMixin,
     GenerationRoundMixin,
@@ -137,7 +140,18 @@ class DistributedOnlineGRPOTrainer(
         self._configure_row_span_stash()
         self._configure_packed_microbatches()
         self._configure_rank_balance()
+        reject_divergent_rl_settings()
+        if not self._requests_loss_forward_weights and early_stop is None and auto_loss_forward_enabled():
+            blocker = online_loss_forward_blocker(
+                runs_pass=self._is_correction,
+                num_iterations=self.num_iterations,
+                misaligned_accumulation=self._misaligned_accumulation,
+                balance_token_mass=self._balance_token_mass,
+            )
+            if blocker is None:
+                self._requests_loss_forward_weights = True
         self._configure_loss_forward_weights()
+        self._configure_online_prefetch()
 
     @staticmethod
     def sums_sequence_logratio(grpo_args) -> bool:
@@ -225,7 +239,29 @@ class DistributedOnlineGRPOTrainer(
 
     def _generate_single_turn(self, *args, **kwargs):
         """TRL slices the result by ``process_index``, so TP ranks land on different completions and deadlock at the
-        first all-reduce in ``model.forward``; broadcast from the TP leader."""
+        first all-reduce in ``model.forward``; broadcast from the TP leader. Under 1-step rollout prefetch, consume
+        step ``t``'s prefetched rollout, push weights while vLLM is idle, and launch step ``t + 1``'s rollout."""
+        if self._online_prefetch_active and self.model.training:
+            prompt_ids = args[0] if len(args) > 0 else kwargs.get("prompt_ids")
+            images = args[1] if len(args) > 1 else kwargs.get("images")
+            num_generations = args[3] if len(args) > 3 else kwargs.get("num_generations")
+            has_tool_images = args[4] if len(args) > 4 else kwargs.get("has_tool_images", False)
+            if images is None and not has_tool_images and prompt_ids is not None and num_generations is not None:
+                if self._prefetch_pending is not None:
+                    prefetched = self._consume_prefetched_rollout(prompt_ids, num_generations)
+                    if self.state.global_step != self._last_loaded_step:
+                        self.vllm_generation.sync_weights()
+                        self._last_loaded_step = self.state.global_step
+                    if prefetched is not None:
+                        self._submit_next_rollout_prefetch(num_generations)
+                        return prefetched
+                with self._phase_timers.span(Phase.ROLLOUT, "host"):
+                    result = super()._generate_single_turn(*args, **kwargs)
+                result = self._broadcast_object_from_tp_leader(result)
+                self._submit_next_rollout_prefetch(num_generations)
+                return result
+        if self._prefetch_pending is not None:
+            self._drain_online_prefetch()
         with self._phase_timers.span(Phase.ROLLOUT, "host"):
             result = super()._generate_single_turn(*args, **kwargs)
         return self._broadcast_object_from_tp_leader(result)

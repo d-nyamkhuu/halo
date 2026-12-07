@@ -11,7 +11,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from peft import LoraConfig, get_peft_model
-from torch.distributed.tensor import DTensor, Shard, distribute_tensor, init_device_mesh
+from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor, init_device_mesh
 
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer
@@ -32,16 +32,28 @@ class _FSDPStyleModel(nn.Module):
         return self.proj(x)
 
 
+class _ReplicatedStyleModel(_FSDPStyleModel):
+    """A replicated DTensor's ``full_tensor`` may return its local storage instead of allocating."""
+
+    def __init__(self, mesh):
+        super().__init__(mesh)
+        self.proj.weight = nn.Parameter(distribute_tensor(self.full_weight, mesh, [Replicate()]))
+
+
 class _RecordingClient:
     def __init__(self):
         self.sent: list[tuple[str, torch.Tensor]] = []
+        self.owned: dict[str, bool] = {}
         self.flushed = False
+
+    supports_owned = True
 
     def scope_co_load_groups(self, module_names) -> None:
         """Nothing in these models is co-loaded; the push scopes every client before it sends."""
 
-    def update_named_param(self, name: str, weights: torch.Tensor) -> None:
+    def update_named_param(self, name: str, weights: torch.Tensor, *, owned: bool = False) -> None:
         self.sent.append((name, weights))
+        self.owned[name] = owned
 
     def finish_weight_update(self) -> None:
         self.flushed = True
@@ -95,6 +107,15 @@ def test_dense_sync_forwards_the_full_tensor(mesh):
     assert weight.shape == (ROWS, COLS)
     assert torch.equal(weight, model.full_weight)
     assert client.flushed, "the buffered broadcast was never flushed (finish_weight_update)"
+
+
+def test_replicated_dtensor_full_tensor_is_not_transferred_as_owned(mesh):
+    model = _ReplicatedStyleModel(mesh)
+    client = _RecordingClient()
+
+    _stub_trainer(model, client)._sync_weights_to_engine(force=True)
+
+    assert client.owned["proj.weight"] is False, "replicated full_tensor can alias the live local storage"
 
 
 def test_a_peft_push_sends_merged_weights():

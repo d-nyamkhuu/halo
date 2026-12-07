@@ -71,6 +71,21 @@ def test_a_tensor_the_caller_made_is_its_own_snapshot_and_a_live_one_is_copied()
     assert elsewhere.device.type == "meta", "a tensor off the sync device still moves"
 
 
+def test_an_owned_view_over_oversized_storage_is_copied():
+    """Ownership of a view does not transfer its unused parent allocation into a bounded snapshot chunk."""
+    parent = torch.arange(64, dtype=torch.float32).reshape(8, 8)
+    view = parent[:4]
+    assert view.is_contiguous() and view.untyped_storage().nbytes() > view.nbytes
+
+    snapshot = snapshot_to_sync_device(
+        "w", view, device=None, buffered_bytes=0, budget=_BUDGET, flush=lambda: None, owned=True
+    )
+
+    assert snapshot is not view
+    assert snapshot.data_ptr() != view.data_ptr()
+    assert torch.equal(snapshot, view)
+
+
 def test_a_snapshot_is_contiguous_and_on_the_requested_device():
     """Both wire formats send flat bytes. The CPU stands in for the sync GPU."""
     strided = torch.arange(16, dtype=torch.float32).reshape(4, 4).t()

@@ -172,7 +172,7 @@ class RecordingForwarder:
     def __init__(self):
         self.sent: dict[str, torch.Tensor] = {}
 
-    def send(self, name: str, tensor: torch.Tensor, *, bounded: bool = True) -> None:
+    def send(self, name: str, tensor: torch.Tensor, *, bounded: bool = True, owned: bool = False) -> None:
         self.sent[name] = tensor.clone()
 
     def flush(self) -> None:
