@@ -16,6 +16,7 @@ _ARCH_BF16_FLOPS_PER_SM_CLOCK = {
     "ada": 1024,
     "hopper": 4096,
     "blackwell": 8192,
+    "blackwell_sm120": 1024,
 }
 
 # (SM count, max boost GHz, architecture) from the vendor die specs, independent of the registry the ceiling checks.
@@ -27,6 +28,7 @@ _DIE_SPECS = {
     "B200": (148, 1.965, "blackwell"),
     "GB200": (148, 2.100, "blackwell"),
     "B300": (148, 2.032, "blackwell"),
+    "RTX_PRO_6000": (188, 2.617, "blackwell_sm120"),
     "A100": (108, 1.410, "ampere_ga100"),
     "A6000": (84, 1.860, "ampere_ga102"),
     "A10": (72, 1.695, "ampere_ga102"),
@@ -77,6 +79,7 @@ def test_every_entry_is_reachable_through_its_own_aliases():
 
 def _fake_device(monkeypatch, torch_name: str, smi):
     monkeypatch.setattr(hardware.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(hardware.torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(hardware.torch.cuda, "get_device_name", lambda index: torch_name)
 
     def run(cmd, **kwargs):

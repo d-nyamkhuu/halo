@@ -1,6 +1,7 @@
 """Host and accelerator facts. Kernel predicates read compute capability; the FLOPS table is keyed by SKU name, because
 peaks differ within one architecture."""
 
+import functools
 import logging
 import math
 import os
@@ -31,19 +32,103 @@ def device_total_bytes(device: str) -> int | None:
     return torch.cuda.get_device_properties(torch.device(device)).total_memory
 
 
-def is_blackwell_gpu() -> bool:
-    """Data-center Blackwell (SM100+), the FA4 architecture; open-ended so a later SM keeps FA4."""
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
+# Exact compute-capability sets per architecture family so future major revisions (e.g. SM13x) are never
+# silently misrouted into SM100/103 FA4/tcgen05 or SM120 paths without explicit opt-in.
+_DATACENTER_BLACKWELL_CAPS = frozenset({(10, 0), (10, 3), (11, 0)})
+_SM120_CAPS = frozenset({(12, 0), (12, 1)})
 
 
-def is_hopper_gpu() -> bool:
+def _resolve_device_index(index: torch.device | int | None = None) -> int:
+    if index is None:
+        return torch.cuda.current_device()
+    if isinstance(index, int):
+        return index
+    if isinstance(index, torch.device) or (hasattr(index, "type") and hasattr(index, "index")):
+        return index.index if index.index is not None else torch.cuda.current_device()
+    return int(index)
+
+
+@functools.cache
+def _cached_device_capability(index: int) -> tuple[int, int]:
+    major, minor = torch.cuda.get_device_capability(index)
+    return (int(major), int(minor))
+
+
+@functools.cache
+def _cached_device_sm_count(index: int) -> int:
+    return int(torch.cuda.get_device_properties(index).multi_processor_count)
+
+
+@functools.cache
+def _cached_device_smem_optin_bytes(index: int) -> int:
+    props = torch.cuda.get_device_properties(index)
+    return int(getattr(props, "shared_memory_per_block_optin", 0) or getattr(props, "shared_memory_per_block", 0))
+
+
+@functools.cache
+def _cached_device_total_memory(index: int) -> int:
+    return int(torch.cuda.get_device_properties(index).total_memory)
+
+
+def device_capability(index: torch.device | int | None = None) -> tuple[int, int]:
+    """Cached ``(major, minor)`` compute capability for a CUDA device (default: current device)."""
+    return _cached_device_capability(_resolve_device_index(index))
+
+
+def device_sm_count(index: torch.device | int | None = None) -> int:
+    """Cached streaming-multiprocessor count for a CUDA device (default: current device)."""
+    return _cached_device_sm_count(_resolve_device_index(index))
+
+
+def device_smem_optin_bytes(index: torch.device | int | None = None) -> int:
+    """Cached opt-in per-block shared memory limit in bytes for a CUDA device (default: current device)."""
+    return _cached_device_smem_optin_bytes(_resolve_device_index(index))
+
+
+def device_total_memory(index: torch.device | int | None = None) -> int:
+    """Cached total memory in bytes for a CUDA device (default: current device)."""
+    return _cached_device_total_memory(_resolve_device_index(index))
+
+
+device_capability.cache_clear = _cached_device_capability.cache_clear  # type: ignore[attr-defined]
+device_capability.cache_info = _cached_device_capability.cache_info  # type: ignore[attr-defined]
+device_sm_count.cache_clear = _cached_device_sm_count.cache_clear  # type: ignore[attr-defined]
+device_sm_count.cache_info = _cached_device_sm_count.cache_info  # type: ignore[attr-defined]
+device_smem_optin_bytes.cache_clear = _cached_device_smem_optin_bytes.cache_clear  # type: ignore[attr-defined]
+device_smem_optin_bytes.cache_info = _cached_device_smem_optin_bytes.cache_info  # type: ignore[attr-defined]
+device_total_memory.cache_clear = _cached_device_total_memory.cache_clear  # type: ignore[attr-defined]
+device_total_memory.cache_info = _cached_device_total_memory.cache_info  # type: ignore[attr-defined]
+
+
+def is_blackwell_gpu(device: torch.device | int | None = None) -> bool:
+    """Blackwell (SM100+), open-ended base predicate; use :func:`is_datacenter_blackwell_gpu` for FA4/tcgen05."""
+    return torch.cuda.is_available() and torch.cuda.get_device_capability(device)[0] >= 10
+
+
+def is_datacenter_blackwell_gpu(device: torch.device | int | None = None) -> bool:
+    """Data-center Blackwell (SM100/103/110, excluding SM12x workstation/consumer GPUs without tcgen05/TMEM
+    and future unvalidated major versions), the FA4 architecture."""
+    if not torch.cuda.is_available():
+        return False
+    return torch.cuda.get_device_capability(device) in _DATACENTER_BLACKWELL_CAPS
+
+
+def is_sm120_gpu(device: torch.device | int | None = None) -> bool:
+    """Workstation/consumer Blackwell (SM120/121, e.g. RTX PRO 6000, GB10): ~99 KiB smem/block and no
+    tcgen05/TMEM."""
+    if not torch.cuda.is_available():
+        return False
+    return torch.cuda.get_device_capability(device) in _SM120_CAPS
+
+
+def is_hopper_gpu(device: torch.device | int | None = None) -> bool:
     """Hopper (SM90), the FA3 architecture."""
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
+    return torch.cuda.is_available() and torch.cuda.get_device_capability(device)[0] == 9
 
 
-def supports_flash_attention() -> bool:
+def supports_flash_attention(device: torch.device | int | None = None) -> bool:
     """Ampere (SM80) or newer, the floor of every FlashAttention build."""
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
+    return torch.cuda.is_available() and torch.cuda.get_device_capability(device)[0] >= 8
 
 
 def supports_grouped_mm() -> bool:
@@ -115,6 +200,17 @@ GPU_PEAK_FLOPS = {
             "fp32": 75.0e12,
         },
     ),
+    "RTX_PRO_6000": GpuPeak(  # SM120 workstation/server Blackwell: 188 SMs, 2.617 GHz boost, 1024 bf16 FLOP/SM/clk
+        aliases=("RTX PRO 6000",),
+        flops={
+            "bf16": 503.8e12,
+            "fp16": 503.8e12,
+            "fp8": 1007.6e12,
+            "fp4": 2015.2e12,
+            "tf32": 251.9e12,
+            "fp32": 126.0e12,
+        },
+    ),
     "A100": GpuPeak(  # same compute for SXM4 and PCIe
         aliases=("A100",),
         flops={"bf16": 312.0e12, "fp16": 312.0e12, "tf32": 156.0e12, "fp32": 19.5e12},
@@ -160,7 +256,11 @@ def detect_gpu_model() -> str | None:
         return None
 
     try:
-        result = _classify_gpu_name(torch.cuda.get_device_name(0).upper())
+        try:
+            dev_idx = torch.cuda.current_device()
+        except Exception:
+            dev_idx = 0
+        result = _classify_gpu_name(torch.cuda.get_device_name(dev_idx).upper())
         if result is not None:
             return result
         # nvidia-smi exposes vGPU / MIG names torch does not.
