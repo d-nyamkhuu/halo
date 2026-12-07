@@ -187,14 +187,16 @@ def test_core_all_flags_are_rank_uniform_and_catch_divergence(monkeypatch):
         "HALO_FUSED_GRAD_NORM": ("1", "0"),
         "HALO_ADAMW_UNMASKED_INTERIOR": ("1", "0"),
         "HALO_ADAMW_HYBRID_BATCH": ("1", "0"),
+        "HALO_ADAMW_CACHE_TABLES": ("1", "0"),
         "HALO_AUTO_GC_PLAN": ("1", "0"),
         "HALO_MANUAL_GC": ("1", "0"),
         "HALO_MANUAL_GC_INTERVAL": ("50", "10"),
     }
-    for name in (*core_all_overrides, "HALO_AUTO_GC_FRACTIONAL"):
+    for name in (*core_all_overrides, "HALO_AUTO_GC_FRACTIONAL", "HALO_ADAMW_MAX_REGISTERS"):
         monkeypatch.delenv(name, raising=False)
     baseline = rank_uniform_env.rank_uniform_settings()
     assert baseline["HALO_AUTO_GC_FRACTIONAL"] is None
+    assert baseline["HALO_ADAMW_MAX_REGISTERS"] is None
 
     for name, (default_str, flipped_str) in core_all_overrides.items():
         monkeypatch.setenv(name, default_str)
@@ -207,6 +209,10 @@ def test_core_all_flags_are_rank_uniform_and_catch_divergence(monkeypatch):
     assert rank_uniform_env.rank_uniform_settings()["HALO_AUTO_GC_FRACTIONAL"] is True
     monkeypatch.setenv("HALO_AUTO_GC_FRACTIONAL", "0")
     assert rank_uniform_env.rank_uniform_settings()["HALO_AUTO_GC_FRACTIONAL"] is False
+    monkeypatch.setenv("HALO_ADAMW_MAX_REGISTERS", "32")
+    assert rank_uniform_env.rank_uniform_settings()["HALO_ADAMW_MAX_REGISTERS"] == 32
+    monkeypatch.setenv("HALO_ADAMW_MAX_REGISTERS", "0")
+    assert rank_uniform_env.rank_uniform_settings()["HALO_ADAMW_MAX_REGISTERS"] == 0
 
 
 if __name__ == "__main__":
