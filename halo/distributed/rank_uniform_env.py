@@ -25,6 +25,7 @@ from halo.kernels.inkling2_relative_attention import inkling2_triton_attn_enable
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
+from halo.models.families.inkling2 import inkling2_fused_layer_enabled
 from halo.models.gradient_checkpointing_plan import auto_gc_fractional_setting, auto_gc_plan_enabled
 from halo.optimizers import adamw_bf16
 from halo.runtime.consensus import reject_divergent_settings
@@ -73,6 +74,7 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_MANUAL_GC": manual_gc_enabled(),
         "HALO_MANUAL_GC_INTERVAL": manual_gc_interval(),
         "HALO_INKLING2_TRITON_ATTN": inkling2_triton_attn_enabled(),
+        "HALO_INKLING2_FUSED_LAYER": inkling2_fused_layer_enabled(),
         "HALO_EP_CAPACITY_DEDUP": EP_CAPACITY_DEDUP,
         "HALO_DEEPEP_GPU_TIMEOUT_SECONDS": DEEPEP_GPU_TIMEOUT_S,
         "HALO_DEEPEP_NUM_SMS": DEEPEP_NUM_SMS,
