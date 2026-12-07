@@ -3,8 +3,11 @@ token metrics drain."""
 
 from __future__ import annotations
 
+import ast
 import gc
 import logging
+import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +28,7 @@ from halo.distributed.grad_reduce import (
     flush_async_grad_reduces,
     reduce_grad_async,
 )
+from halo.runtime import cuda_connections as cuda_connections_mod
 from halo.trainers import distributed_trainer as dist_trainer_mod
 from halo.trainers.metrics import token_metrics as token_metrics_mod
 from halo.trainers.metrics.token_metrics import TokenMetricsMixin
@@ -377,6 +381,89 @@ def test_drain_step_work_async_fuses_with_drain_token_counts(monkeypatch):
     # Immediately following _drain_token_counts on the same step must issue NO second collective.
     trainer._drain_token_counts()
     assert len(calls) == 1
+
+
+def test_raise_cuda_max_connections_raises_only_on_eligible_ep_fsdp2(monkeypatch, tmp_path):
+    cfg = tmp_path / "ep2.yaml"
+    cfg.write_text("expert_parallel_size: 2\n", encoding="utf-8")
+
+    monkeypatch.setattr(cuda_connections_mod, "_cuda_already_initialized", lambda: False)
+    monkeypatch.setattr(cuda_connections_mod, "_auto_cuda_max_connections_applied", False)
+    monkeypatch.delenv("HALO_AUTO_CUDA_MAX_CONNECTIONS", raising=False)
+    monkeypatch.delenv("SLURM_STEP_NUM_TASKS", raising=False)
+    monkeypatch.delenv("SLURM_NTASKS", raising=False)
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "1")
+
+    assert cuda_connections_mod.raise_cuda_max_connections([str(cfg)]) is True
+    assert os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] == "8"
+    assert cuda_connections_mod.auto_cuda_max_connections_applied() is True
+
+    # Explicit non-1 value is preserved.
+    monkeypatch.setattr(cuda_connections_mod, "_auto_cuda_max_connections_applied", False)
+    monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "4")
+    assert cuda_connections_mod.raise_cuda_max_connections([str(cfg)]) is False
+    assert os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] == "4"
+
+    # CLI override to TP > 1 disables the bump even when YAML has EP > 1.
+    monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "1")
+    assert cuda_connections_mod.raise_cuda_max_connections([str(cfg), "--tensor_parallel_size", "2"]) is False
+    assert os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] == "1"
+
+    # Kill switch HALO_AUTO_CUDA_MAX_CONNECTIONS=0 keeps 1.
+    monkeypatch.setenv("HALO_AUTO_CUDA_MAX_CONNECTIONS", "0")
+    assert cuda_connections_mod.raise_cuda_max_connections([str(cfg)]) is False
+    assert os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] == "1"
+
+
+def test_raise_cuda_max_connections_slurm_and_cli_override(monkeypatch, tmp_path):
+    cfg = tmp_path / "dense.yaml"
+    cfg.write_text("expert_parallel_size: 1\n", encoding="utf-8")
+
+    monkeypatch.setattr(cuda_connections_mod, "_cuda_already_initialized", lambda: False)
+    monkeypatch.setattr(cuda_connections_mod, "_auto_cuda_max_connections_applied", False)
+    monkeypatch.delenv("HALO_AUTO_CUDA_MAX_CONNECTIONS", raising=False)
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.delenv("SLURM_NTASKS", raising=False)
+    monkeypatch.setenv("SLURM_STEP_NUM_TASKS", "8")
+    monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "1")
+
+    assert cuda_connections_mod.raise_cuda_max_connections([str(cfg), "--expert-parallel-size=8"]) is True
+    assert os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] == "8"
+
+
+def test_raise_cuda_max_connections_warns_when_cuda_already_initialized(monkeypatch, tmp_path, caplog):
+    cfg = tmp_path / "ep2.yaml"
+    cfg.write_text("expert_parallel_size: 2\n", encoding="utf-8")
+
+    monkeypatch.setattr(cuda_connections_mod, "_cuda_already_initialized", lambda: True)
+    monkeypatch.setattr(cuda_connections_mod, "_auto_cuda_max_connections_applied", False)
+    monkeypatch.delenv("HALO_AUTO_CUDA_MAX_CONNECTIONS", raising=False)
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "1")
+
+    with caplog.at_level(logging.WARNING, logger="halo.runtime.cuda_connections"):
+        assert cuda_connections_mod.raise_cuda_max_connections([str(cfg)]) is False
+    assert os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] == "1"
+    assert "already initialized" in caplog.text
+
+
+def test_sft_script_raises_cuda_max_connections_before_trl_import():
+    sft_path = Path(__file__).resolve().parents[3] / "scripts" / "training" / "sft.py"
+    tree = ast.parse(sft_path.read_text(encoding="utf-8"))
+    call_line = None
+    trl_line = None
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "raise_cuda_max_connections"
+        ):
+            call_line = node.lineno
+        elif isinstance(node, ast.ImportFrom) and node.module == "trl":
+            trl_line = node.lineno
+    assert call_line is not None and trl_line is not None and call_line < trl_line
 
 
 if __name__ == "__main__":

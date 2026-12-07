@@ -63,13 +63,15 @@ The DeepEP knobs (`EP_DISABLE_GIN`, `EP_SUPPRESS_NCCL_CHECK`, `CUDA_DEVICE_MAX_C
 defaults are cataloged in
 [Environment variables](../reference/configuration-reference.md#environment-variables).
 
-`CUDA_DEVICE_MAX_CONNECTIONS=1` (an image `ENV`) serializes device work onto one hardware queue. It is
-the setting the EP suites are validated with, and the trainer warns at startup when it differs. No
-supported shape is known to need it. On 8 GPUs, `ep_size=2` (four 2-rank dispatch groups) and `ep4+etp2` (two 4-rank
-groups) each train 120 steps cleanly at `8` too, on gpt-oss-20b at sequence length 4096 (Halo 1.1.0). It
-costs no throughput: against `8`, `ep_size=8` reads +1.5% and `ep_size=2` +0.2% (8× B300, gpt-oss-20b, sequence
-length 4096, batch 1, GC on, Halo 1.1.0). The driver latches it at `cuInit`, so a launch outside the image exports it
-before the process starts. It does not make the racy single-domain multi-group shape safe
+`CUDA_DEVICE_MAX_CONNECTIONS=1` (an image `ENV`) serializes device work onto one hardware queue. On multi-GPU
+EP+FSDP2 runs (`expert_parallel_size > 1`, no TP or PP), `scripts/training/sft.py` calls
+`raise_cuda_max_connections` (`halo/runtime/cuda_connections.py`) at startup — before CUDA initializes (`cuInit`) —
+raising it from the image default `1` to `8` so FSDP2's `reduce_scatter_stream` and overlapped EP router/replicated
+gradient reductions run concurrently with backward compute (measured faster on 2× H200 across Gemma 4, Nemotron 3.5
+Lightning, and GPT-OSS at both 4k and 8k). Explicit values other than `1` are honored, and
+`HALO_AUTO_CUDA_MAX_CONNECTIONS=0` disables the automatic bump. On 8 GPUs, `ep_size=2` (four 2-rank dispatch groups)
+and `ep4+etp2` (two 4-rank groups) also train 120 steps cleanly at `8` on gpt-oss-20b at sequence length 4096. It does
+not make the racy single-domain multi-group shape safe
 ([EP grouping](#ep-grouping-what-is-reliable)).
 
 These must agree across every rank of the job, because a divergence is a hang or a silent drift rather than a slow

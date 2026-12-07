@@ -9,7 +9,9 @@ import torch.distributed as dist
 from torch.distributed import distributed_c10d as c10d
 
 from halo.env import nccl_timeout
+from halo.log import report_backend
 from halo.runtime.collectives import init_companion_groups
+from halo.runtime.cuda_connections import auto_cuda_max_connections_applied
 from halo.runtime.filesystem import resolve_shared_filesystem_consensus
 from halo.runtime.ranks import (
     get_local_rank,
@@ -74,6 +76,15 @@ def _require_rendezvous_env() -> None:
     )
 
 
+def _report_cuda_max_connections() -> None:
+    if torch.cuda.is_available():
+        report_backend(
+            "cuda_max_connections",
+            os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS") or "unset",
+            auto=auto_cuda_max_connections_applied(),
+        )
+
+
 def init_distributed(backend: str = "nccl") -> bool:
     """COLLECTIVE: init the default process group, bind this rank's CUDA device, agree the shared-filesystem flags;
     return whether it initialized. No-op for a lone process; an existing group (``accelerate launch``) still gets the
@@ -85,6 +96,7 @@ def init_distributed(backend: str = "nccl") -> bool:
         _apply_default_pg_timeout(timeout)
         init_companion_groups(timeout)
         resolve_shared_filesystem_consensus()
+        _report_cuda_max_connections()
         return False
     rank = launcher_global_rank()
     if rank >= world:
@@ -106,11 +118,16 @@ def init_distributed(backend: str = "nccl") -> bool:
         kwargs.update(rank=launcher_global_rank(), world_size=world)
     if backend == "nccl" and torch.cuda.is_available():
         # Pre-init, is_global_main_process() is true on every rank.
-        if os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS") != "1" and launcher_global_rank() == 0:
+        if auto_cuda_max_connections_applied() and launcher_global_rank() == 0:
+            logger.info(
+                "Set CUDA_DEVICE_MAX_CONNECTIONS=8 before CUDA init for EP+FSDP2 multi-stream gradient overlap "
+                "(set HALO_AUTO_CUDA_MAX_CONNECTIONS=0 to keep 1)."
+            )
+        elif os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS") not in ("1", "8") and launcher_global_rank() == 0:
             logger.warning(
-                "CUDA_DEVICE_MAX_CONNECTIONS is %r; Expert Parallelism is validated with 1, the image "
-                "default. Set it in the process environment: the driver latches it at initialization, "
-                "so a Python-level override here is too late.",
+                "CUDA_DEVICE_MAX_CONNECTIONS is %r; Expert Parallelism is validated with 1 (image default) or 8 "
+                "(auto-selected before CUDA init for EP+FSDP2 multi-stream gradient overlap). Set custom values in "
+                "the process environment before CUDA initializes.",
                 os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS"),
             )
         local_rank = get_local_rank()
@@ -121,6 +138,7 @@ def init_distributed(backend: str = "nccl") -> bool:
     _apply_default_pg_timeout(timeout)
     init_companion_groups(timeout)
     resolve_shared_filesystem_consensus()
+    _report_cuda_max_connections()
     if is_global_main_process():
         logger.info("Initialized distributed: backend=%s timeout=%s world_size=%d", backend, kwargs["timeout"], world)
     return True

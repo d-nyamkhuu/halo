@@ -2,38 +2,48 @@
 """Distributed SFT (text or VLM): the model class follows the checkpoint, the data path the run."""
 
 import logging
+import sys
 
-import pyarrow.compute as pc
-from trl import SFTConfig
+from halo.runtime.cuda_connections import raise_cuda_max_connections
 
-from halo.callbacks.generate_examples import GenerateExamplesCallback
-from halo.callbacks.mtp import MtpAcceptanceGate
-from halo.callbacks.token_mix_checkpoint import TokenMixCheckpointCallback
-from halo.config_validation import reject_non_default_args
-from halo.configs.parallelism_arguments import ParallelismArguments
-from halo.configs.script_arguments import ModelArguments
-from halo.configs.sft import TREE_PACKING_FIELDS, SFTScriptArguments
-from halo.data.collators.collator_rules import (
+# Before trl/accelerate or any submodule probes CUDA (cuInit).
+raise_cuda_max_connections(sys.argv[1:])
+
+import pyarrow.compute as pc  # noqa: E402
+from trl import SFTConfig  # noqa: E402
+
+from halo.callbacks.generate_examples import GenerateExamplesCallback  # noqa: E402
+from halo.callbacks.mtp import MtpAcceptanceGate  # noqa: E402
+from halo.callbacks.token_mix_checkpoint import TokenMixCheckpointCallback  # noqa: E402
+from halo.config_validation import reject_non_default_args  # noqa: E402
+from halo.configs.parallelism_arguments import ParallelismArguments  # noqa: E402
+from halo.configs.script_arguments import ModelArguments  # noqa: E402
+from halo.configs.sft import TREE_PACKING_FIELDS, SFTScriptArguments  # noqa: E402
+from halo.data.collators.collator_rules import (  # noqa: E402
     evaluation_batch_size,
     has_dense_kernel_row_refusal,
     reject_context_parallel_packing,
     reject_multi_document_rows,
     resolve_multi_document_mode,
 )
-from halo.data.collators.factory import select_data_collator
-from halo.data.collators.tree_packing import DataCollatorWithTreePacking
-from halo.data.collators.vlm import PreprocessedVLMDataCollator
-from halo.data.pipeline.coordinated_map import coordinated_map_and_filter, coordinated_pack, resolve_map_num_proc
-from halo.data.pipeline.text_rows import build_chat_row_processor, text_render_kwargs
-from halo.data.pipeline.tree_rows import prepare_tree_dataset
-from halo.data.preprocessed.metadata import (
+from halo.data.collators.factory import select_data_collator  # noqa: E402
+from halo.data.collators.tree_packing import DataCollatorWithTreePacking  # noqa: E402
+from halo.data.collators.vlm import PreprocessedVLMDataCollator  # noqa: E402
+from halo.data.pipeline.coordinated_map import (  # noqa: E402
+    coordinated_map_and_filter,
+    coordinated_pack,
+    resolve_map_num_proc,
+)
+from halo.data.pipeline.text_rows import build_chat_row_processor, text_render_kwargs  # noqa: E402
+from halo.data.pipeline.tree_rows import prepare_tree_dataset  # noqa: E402
+from halo.data.preprocessed.metadata import (  # noqa: E402
     PreprocessedDatasetMetadata,
     load_preprocessed_metadata,
     verify_preprocessed_dataset,
 )
-from halo.data.sources.loading import load_datasets_auto
-from halo.data.turn_markers import reject_unusable_response_marker, resolve_eos_token_ids
-from halo.entrypoints.data_setup import (
+from halo.data.sources.loading import load_datasets_auto  # noqa: E402
+from halo.data.turn_markers import reject_unusable_response_marker, resolve_eos_token_ids  # noqa: E402
+from halo.entrypoints.data_setup import (  # noqa: E402
     apply_vision_options,
     disable_trl_dataset_prep,
     load_script_datasets,
@@ -47,7 +57,7 @@ from halo.entrypoints.data_setup import (
     resolve_vlm_run,
     verify_token_sources_fit_model,
 )
-from halo.entrypoints.model_setup import (
+from halo.entrypoints.model_setup import (  # noqa: E402
     apply_max_length,
     apply_text_path_padding_side,
     install_resolved_tokenizer,
@@ -55,7 +65,7 @@ from halo.entrypoints.model_setup import (
     log_model_info,
     plan_row_attention,
 )
-from halo.entrypoints.script import (
+from halo.entrypoints.script import (  # noqa: E402
     configure_balancing_and_build_callbacks,
     distributed_trainer_kwargs,
     init_training_script,
@@ -63,24 +73,24 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
-from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
-from halo.model_loading.parallel.loader import resolve_policy_attn_implementation
-from halo.model_loading.parallel.model_source import probe_checkpoint
-from halo.model_loading.parallel.peft_setup import configure_adapter_training
-from halo.model_loading.parallel.whole_model import warm_tree_attention_kernels
-from halo.model_loading.tokenizer_setup import mark_processor_rendered_rows
-from halo.models.attention.gpt_oss_sinks import SinksPolicy
-from halo.models.attention.tree import (
+from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype  # noqa: E402
+from halo.model_loading.parallel.loader import resolve_policy_attn_implementation  # noqa: E402
+from halo.model_loading.parallel.model_source import probe_checkpoint  # noqa: E402
+from halo.model_loading.parallel.peft_setup import configure_adapter_training  # noqa: E402
+from halo.model_loading.parallel.whole_model import warm_tree_attention_kernels  # noqa: E402
+from halo.model_loading.tokenizer_setup import mark_processor_rendered_rows  # noqa: E402
+from halo.models.attention.gpt_oss_sinks import SinksPolicy  # noqa: E402
+from halo.models.attention.tree import (  # noqa: E402
     install_tree_attention,
     reject_unsupported_tree_attention,
     resolve_tree_full_form,
     resolve_tree_plan_options,
 )
-from halo.runtime.collectives import barrier
-from halo.runtime.consensus import agree_probe_across_ranks
-from halo.runtime.ranks import is_global_main_process
-from halo.trainers.sft import DistributedSFTTrainer
-from halo.trainers.sft_rules import (
+from halo.runtime.collectives import barrier  # noqa: E402
+from halo.runtime.consensus import agree_probe_across_ranks  # noqa: E402
+from halo.runtime.ranks import is_global_main_process  # noqa: E402
+from halo.trainers.sft import DistributedSFTTrainer  # noqa: E402
+from halo.trainers.sft_rules import (  # noqa: E402
     reject_unsupported_mtp_options,
     reject_unsupported_sft_data_options,
     reject_unsupported_tree_packing,

@@ -16,7 +16,9 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
-from halo.distributed.grad_reduce import GRAD_BUCKET_MB
+from halo.distributed.expert_parallel.moe_layer.layer import ep_wgrad_overlap_enabled
+from halo.distributed.fsdp import fsdp_early_head_reduce_enabled
+from halo.distributed.grad_reduce import GRAD_BUCKET_MB, async_grad_reduce_enabled
 from halo.env import env_flag, fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
 from halo.kernels import fp32_matmul, moe_permute, quack_grouped_mm
 from halo.kernels.fused_router import fused_router_enabled
@@ -27,6 +29,7 @@ from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, f
 from halo.models.gradient_checkpointing_plan import auto_gc_fractional_setting, auto_gc_plan_enabled
 from halo.optimizers import adamw_bf16
 from halo.runtime.consensus import reject_divergent_settings
+from halo.runtime.cuda_connections import auto_cuda_max_connections_enabled
 from halo.runtime.manual_gc import manual_gc_enabled, manual_gc_interval
 from halo.runtime.ranks import has_process_group
 from halo.weight_sync.parity_probe import resolve_parity_probe_mode
@@ -71,6 +74,10 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_AUTO_GC_FRACTIONAL": auto_gc_fractional_setting(),
         "HALO_MANUAL_GC": manual_gc_enabled(),
         "HALO_MANUAL_GC_INTERVAL": manual_gc_interval(),
+        "HALO_EP_WGRAD_OVERLAP": ep_wgrad_overlap_enabled(),
+        "HALO_ASYNC_GRAD_REDUCE": async_grad_reduce_enabled(),
+        "HALO_FSDP_EARLY_HEAD_REDUCE": fsdp_early_head_reduce_enabled(),
+        "HALO_AUTO_CUDA_MAX_CONNECTIONS": auto_cuda_max_connections_enabled(),
         "HALO_EP_CAPACITY_DEDUP": EP_CAPACITY_DEDUP,
         "HALO_DEEPEP_GPU_TIMEOUT_SECONDS": DEEPEP_GPU_TIMEOUT_S,
         "HALO_DEEPEP_NUM_SMS": DEEPEP_NUM_SMS,

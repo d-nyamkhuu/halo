@@ -209,5 +209,25 @@ def test_core_all_flags_are_rank_uniform_and_catch_divergence(monkeypatch):
     assert rank_uniform_env.rank_uniform_settings()["HALO_AUTO_GC_FRACTIONAL"] is False
 
 
+def test_core_ep_flags_are_rank_uniform_and_catch_divergence(monkeypatch):
+    """Every core-ep rank-symmetric flag is resolved via its owner and catches a single-rank flip."""
+    core_ep_flags = (
+        "HALO_EP_WGRAD_OVERLAP",
+        "HALO_ASYNC_GRAD_REDUCE",
+        "HALO_FSDP_EARLY_HEAD_REDUCE",
+        "HALO_AUTO_CUDA_MAX_CONNECTIONS",
+    )
+    for name in core_ep_flags:
+        monkeypatch.delenv(name, raising=False)
+    baseline = rank_uniform_env.rank_uniform_settings()
+    for name in core_ep_flags:
+        assert baseline[name] is True, name
+        monkeypatch.setenv(name, "1")
+        assert rank_uniform_env.rank_uniform_settings()[name] is True, name
+        monkeypatch.setenv(name, "0")
+        assert rank_uniform_env.rank_uniform_settings()[name] is False, name
+        monkeypatch.delenv(name, raising=False)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
