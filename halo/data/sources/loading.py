@@ -5,7 +5,10 @@ import os
 import pickle
 from collections.abc import Mapping
 
+import datasets
+import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
+from datasets.table import InMemoryTable
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
@@ -34,6 +37,7 @@ from halo.data.sources.paths import (
 from halo.data.sources.replica_identity import reject_divergent_replicas
 from halo.data.sources.s3_dataset_store import load_dataset_from_s3_uri, share_control_files
 from halo.data.sources.sharded_dataset import ShardedDatasetLoader
+from halo.env import env_flag
 from halo.log import info_logger
 from halo.runtime.collectives import combine_across_ranks
 from halo.runtime.consensus import (
@@ -58,7 +62,20 @@ _DEFAULT_DATA_SEED = 42
 _UNDECLARED = object()
 
 
-def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
+def _load_local_parquet(key: str) -> DatasetDict | None:
+    """Read one bounded local Parquet file into memory without writing an Arrow cache copy."""
+    if not env_flag("HALO_FAST_TEXT_PREP", True) or not os.path.isfile(key):
+        return None
+    st = os.stat(key)
+    pf = pq.ParquetFile(key, memory_map=True) if st.st_size <= (1 << 30) else None
+    if pf is None or (pf.schema_arrow.metadata and b"huggingface" in pf.schema_arrow.metadata):
+        return None
+    table = pf.read(use_threads=True)
+    fp = hashlib.md5(f"parquet|{os.path.abspath(key)}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:16]
+    return DatasetDict({"train": Dataset(InMemoryTable(table), split=datasets.Split.TRAIN, fingerprint=fp)})
+
+
+def load_dataset_from_source(path: str, *, in_memory_parquet: bool = False) -> Dataset | DatasetDict:
     """S3 URI, Hub (``id:config`` suffix) or local path, auto-detected."""
     source_type, _bucket, key = parse_dataset_source(path)
 
@@ -90,6 +107,8 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
         if is_global_main_process():
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
+            if builder == "parquet" and in_memory_parquet and (loaded := _load_local_parquet(key)) is not None:
+                return loaded
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)
