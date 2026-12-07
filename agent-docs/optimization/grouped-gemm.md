@@ -4,6 +4,11 @@ Grouped GEMM (`torch.nn.functional.grouped_mm`) batches a rank's per-expert matm
 
 The MoE expert step sorts tokens by expert into contiguous per-expert blocks, builds an int32 cumulative-offset tensor, runs one `F.grouped_mm` over all groups, then scatters outputs back and applies routing weights. The sort (`sort_routing_by_expert` in `halo/kernels/moe_route_sort.py`, called from `_sort_tokens_for_grouped_mm` in `halo/distributed/expert_parallel/moe_layer/compute.py`) drops the `-1` padding of a DeepEP dispatch, the expert IDs outside `[0, experts_per_rank)`. An unfiltered padding ID misaligns the groups and produces NaN. At `ep_size == 1` nothing is dispatched and nothing padded, so an ID outside that range is an error and raises a device-side assert of its own ([Troubleshooting](../reference/troubleshooting.md#symptom--cause--fix)).
 
+Each grouped projection retains the routed activations only when its expert weight needs a gradient.
+A frozen bank still supplies the input gradient to earlier layers. For eligible trainable banks under
+pure EP, the weight-gradient GEMM has a separate autograd edge on a CUDA stream so the input gradient
+can reach the backward collective independently.
+
 On CUDA the sort is a counting sort in three Triton launches: a per-block histogram, a scan over the blocks that also writes the group offsets, and a placement that also builds the permute's `inv_map`. Its outputs are sized by the sum of the dispatch's host-side receive counts at `ep_size > 1`, and by every slot at `ep_size == 1`, where every ID is local. So the sort never syncs the host and copies nothing to the device; a per-sort copy would take a pinned host block each time.
 
 The sort runs no chain of small aten ops between the dispatch and the first grouped GEMM ([DeepEP](../infrastructure/deepep.md#how-the-toolkit-drives-it)), and it compiles no kernel per size, where the torch construction's argsort picks its kernels by the slot count. Off CUDA the sort is the torch construction: a stable argsort and a `scatter_add_` histogram. The two give the same integers in the same order, gate-weight gradient included (`tests/cpu/kernels/test_moe_route_sort.py`).

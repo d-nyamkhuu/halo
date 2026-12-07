@@ -54,11 +54,34 @@ def _histogram_kernel(
     tl.store(hist_ptr + tl.program_id(0).to(tl.int64) * E_PAD + tl.arange(0, E_PAD), counts)
 
 
+def attach_cu_seqlens(offs: torch.Tensor, cu_seqlens: torch.Tensor) -> torch.Tensor:
+    """Associate a precomputed ``[0, *offs]`` int32 tensor with ``offs`` for zero-copy reuse across a layer."""
+    offs._halo_cu_seqlens = cu_seqlens
+    return offs
+
+
+def get_cu_seqlens(offs: torch.Tensor | None) -> torch.Tensor | None:
+    """Return the precomputed ``cu_seqlens`` attached to ``offs`` if valid, else ``None``."""
+    if offs is None:
+        return None
+    cu = getattr(offs, "_halo_cu_seqlens", None)
+    if (
+        cu is not None
+        and cu.dtype == torch.int32
+        and cu.device == offs.device
+        and cu.ndim == 1
+        and cu.shape[0] == offs.shape[0] + 1
+        and cu.is_contiguous()
+    ):
+        return cu
+    return None
+
+
 @triton.jit(do_not_specialize=["n_blocks", "n_valid"])
 def _scan_kernel(
-    hist_ptr, offs_ptr, shift_ptr, ok_ptr, n_blocks, n_local, n_valid, E_PAD: tl.constexpr, CHUNK: tl.constexpr
+    hist_ptr, cu_seqlens_ptr, shift_ptr, ok_ptr, n_blocks, n_local, n_valid, E_PAD: tl.constexpr, CHUNK: tl.constexpr
 ):
-    # offs[e] = the end of expert e's group, its slots and every lower expert's summed over the blocks.
+    # cu_seqlens[0] = 0, cu_seqlens[e + 1] = offs[e] = the end of expert e's group, summed over the blocks.
     # shift[b, e] = where block b's first expert-e slot lands, minus that slot's position in the block's sorted order.
     # ok = the local slots number n_valid, the host count that sized the outputs.
     e = tl.arange(0, E_PAD)
@@ -68,7 +91,8 @@ def _scan_kernel(
         h = tl.load(hist_ptr + b[:, None] * E_PAD + e[None, :], mask=(b < n_blocks)[:, None], other=0)
         totals += tl.sum(h, axis=0)
     end = tl.cumsum(totals, axis=0)
-    tl.store(offs_ptr + e, end, mask=e < n_local)
+    tl.store(cu_seqlens_ptr + e, tl.zeros((E_PAD,), dtype=tl.int32), mask=e == 0)
+    tl.store(cu_seqlens_ptr + 1 + e, end, mask=e < n_local)
     running = end - totals
     for b0 in range(0, n_blocks, CHUNK):
         b = b0 + tl.arange(0, CHUNK)
@@ -142,7 +166,7 @@ class _CountingSort(torch.autograd.Function):
         experts, weights = experts.contiguous(), weights.contiguous()
         hist = torch.empty((n_blocks, e_pad), dtype=torch.int32, device=device)
         shift = torch.empty_like(hist)
-        offs = torch.empty(num_local_experts, dtype=torch.int32, device=device)
+        cu_seqlens = torch.empty(num_local_experts + 1, dtype=torch.int32, device=device)
         ok = torch.empty(1, dtype=torch.int32, device=device)
         dest = torch.empty(n_rows * top_k, dtype=torch.int32, device=device)
         sorted_token_idx = torch.empty(n_valid, dtype=torch.long, device=device)
@@ -152,7 +176,15 @@ class _CountingSort(torch.autograd.Function):
         block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
         _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block)
         _scan_kernel[(1,)](
-            hist, offs, shift, ok, n_blocks, num_local_experts, n_valid, E_PAD=e_pad, CHUNK=max(1, _SCAN_TILE // e_pad)
+            hist,
+            cu_seqlens,
+            shift,
+            ok,
+            n_blocks,
+            num_local_experts,
+            n_valid,
+            E_PAD=e_pad,
+            CHUNK=max(1, _SCAN_TILE // e_pad),
         )
         # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.
         torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
@@ -171,15 +203,16 @@ class _CountingSort(torch.autograd.Function):
             LANE_BITS=_LANE_BITS,
             **block,
         )
+        offs = cu_seqlens[1:]
         ctx.save_for_backward(dest)
         ctx.weights_shape = weights.shape
-        ctx.mark_non_differentiable(sorted_token_idx, sorted_expert_ids, offs, inv_map)
+        ctx.mark_non_differentiable(sorted_token_idx, sorted_expert_ids, offs, inv_map, cu_seqlens)
         # The integer outputs take no gradient; materialized, each would cost a zero-fill in every backward.
         ctx.set_materialize_grads(False)
-        return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map
+        return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, cu_seqlens
 
     @staticmethod
-    def backward(ctx, _token_grad, sorted_weights_grad, _expert_grad, _offs_grad, _inv_map_grad):
+    def backward(ctx, _token_grad, sorted_weights_grad, _expert_grad, _offs_grad, _inv_map_grad, _cu_seqlens_grad):
         if sorted_weights_grad is None:
             return None, None, None, None
         (dest,) = ctx.saved_tensors
@@ -195,7 +228,11 @@ class _CountingSort(torch.autograd.Function):
 def _counting_sort(
     experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
 ):
-    return _CountingSort.apply(weights, experts, num_local_experts, counts)
+    sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, cu_seqlens = _CountingSort.apply(
+        weights, experts, num_local_experts, counts
+    )
+    attach_cu_seqlens(offs, cu_seqlens)
+    return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map
 
 
 def _argsort_routing(
@@ -222,7 +259,11 @@ def _argsort_routing(
     sorted_expert_ids = flat_experts[order]
     sorted_token_idx = flat_token_idx[order]
     # unique_consecutive(return_counts=True) would size its output from the run count.
-    offs = torch.cumsum(sync_free_bincount(sorted_expert_ids, num_local_experts, dtype=torch.long), 0).to(torch.int32)
+    cu_seqlens = torch.zeros(num_local_experts + 1, dtype=torch.int32, device=experts.device)
+    cu_seqlens[1:] = torch.cumsum(sync_free_bincount(sorted_expert_ids, num_local_experts, dtype=torch.long), 0).to(
+        torch.int32
+    )
+    offs = attach_cu_seqlens(cu_seqlens[1:], cu_seqlens)
     inv_map = build_inv_map(sorted_token_idx, n_rows, top_k)
     return sorted_token_idx, flat_weights[order], sorted_expert_ids, offs, inv_map
 

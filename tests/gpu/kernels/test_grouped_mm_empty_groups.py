@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.grouped_mm import grouped_mm
 from halo.kernels.lowp.spec import LowpSpec
+from halo.kernels.quack_grouped_mm import can_run_quack_grouped_mm
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
 from tests.common.rank_log import log
@@ -77,6 +78,18 @@ def test_an_empty_expert_gets_an_allocated_all_zero_weight_gradient():
     print("  backward: empty experts zero-grad, live experts nonzero PASS")
 
 
+def _bf16_max_ulp_diff(a: torch.Tensor, b: torch.Tensor) -> int:
+    """Maximum elementwise distance in bfloat16 ULPs between two finite bf16 tensors."""
+    assert a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16
+    assert torch.isfinite(a).all() and torch.isfinite(b).all()
+
+    def _ordered(t: torch.Tensor) -> torch.Tensor:
+        bits = t.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+        return torch.where(bits < 0x8000, bits, -(bits - 0x8000))
+
+    return int((_ordered(a) - _ordered(b)).abs().max().item())
+
+
 def test_empty_group_gradients_match_the_per_expert_loop():
     x, w = _operands(SKEWED_COUNTS, requires_grad=True)
     offs = _offsets(SKEWED_COUNTS)
@@ -90,8 +103,21 @@ def test_empty_group_gradients_match_the_per_expert_loop():
 
     dx = (x.grad.float() - ref_x.grad.float()).abs().max().item()
     dw = (w.grad.float() - ref_w.grad.float()).abs().max().item()
-    assert dx == 0.0 and dw == 0.0, f"empty-group grads diverged from the loop: dx {dx:.3e}, dw {dw:.3e}"
-    print(f"  backward vs loop: dx {dx:.1e} dw {dw:.1e} PASS")
+    # QuACK reduces along M in a different tile order than cuBLAS per-expert matmul and can differ by 1 bf16 ULP on
+    # live experts' dw; F.grouped_mm stays bitwise exact.
+    custom_dw_backend = can_run_quack_grouped_mm(x.t(), seed_grad, offs)
+    if custom_dw_backend:
+        dw_ulp = _bf16_max_ulp_diff(w.grad, ref_w.grad)
+        assert dx == 0.0 and dw_ulp <= 1, (
+            f"empty-group grads diverged from the loop: dx {dx:.3e}, dw {dw:.3e} ({dw_ulp} bf16 ULPs)"
+        )
+        for expert, count in enumerate(SKEWED_COUNTS):
+            if count == 0:
+                assert w.grad[expert].abs().max().item() == 0.0, f"empty expert {expert} got nonzero grad"
+        print(f"  backward vs loop (custom dw backend): dx {dx:.1e} dw {dw:.1e} ({dw_ulp} ulp) PASS")
+    else:
+        assert dx == 0.0 and dw == 0.0, f"empty-group grads diverged from the loop: dx {dx:.3e}, dw {dw:.3e}"
+        print(f"  backward vs loop: dx {dx:.1e} dw {dw:.1e} PASS")
 
 
 def test_a_single_expert_holding_every_token_is_still_correct():
