@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import re
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
+import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as loop_modeling
 from peft import LoraConfig, get_peft_model
 from transformers.core_model_loading import Inkling2LoopMergeMessageQueries
@@ -27,6 +29,7 @@ from halo.distributed.pipeline_parallel.model_rules import reject_unsupported_pp
 from halo.distributed.tensor_parallel.parallelize_attention import reject_unshardable_tp_model
 from halo.model_loading.lazy_safetensors.conversion import MergeMessageQueries
 from halo.models.attention.layout import attention_layout, attention_layout_from_config
+from halo.models.families import inkling2 as inkling2_family
 from halo.models.families.inkling2 import (
     UPSTREAM_LOOP_GET_RELATIVE_DISTANCE,
     UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD,
@@ -105,6 +108,97 @@ def test_the_message_residual_matches_upstreams_attention():
         patched = _message_attention_residual_forward(module, block_states, partial, loop_layer)
         assert patched.shape == (2, 5, 4, hidden)
         torch.testing.assert_close(patched, upstream, rtol=1e-6, atol=1e-6)
+
+
+def _rebuilt_per_layer(module, block_states, partial_block_states):
+    """The message states built afresh for every looped layer, as upstream does."""
+    return module.norm(torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float())
+
+
+def _saved_bytes(run) -> int:
+    """The bytes of the distinct storages autograd saves while ``run`` runs."""
+    storages = {}
+
+    def pack(tensor):
+        storage = tensor.untyped_storage()
+        storages[storage.data_ptr()] = storage.nbytes()
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        out = run()
+    return out, sum(storages.values())
+
+
+@pytest.mark.parametrize("reentrant", [None, True, False])
+def test_each_later_pass_builds_the_message_states_once_and_trains_as_a_build_per_layer(reentrant, monkeypatch):
+    """Every looped layer of a pass reads the previous pass's block states with its own queries, so their fp32 stack
+    and norm are built and saved for the backward once per pass: the logits are bit for bit those of a build per
+    layer, the gradients agree to fp32 summation order, and the forward saves at least the stacks it no longer
+    builds less."""
+    input_ids = _input_ids()
+    runs = {}
+    for name in ("per_pass", "per_layer"):
+        model = _tiny()
+        if reentrant is not None:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
+        builds = []
+        model.model.message_input.norm.register_forward_hook(lambda *_: builds.append(1))
+        with monkeypatch.context() as patch:
+            if name == "per_layer":
+                patch.setattr(inkling2_family, "_message_states", _rebuilt_per_layer)
+            logits, saved = _saved_bytes(lambda: model(input_ids=input_ids).logits)
+            logits.square().mean().backward()
+        grads = {key: param.grad for key, param in model.named_parameters() if param.grad is not None}
+        runs[name] = (logits.detach(), grads, saved, len(builds))
+    (logits, grads, saved, builds), (reference_logits, reference_grads, reference_saved, reference_builds) = (
+        runs["per_pass"],
+        runs["per_layer"],
+    )
+    assert (builds, reference_builds) == (PASSES - 1, (PASSES - 1) * (END - START))
+    assert torch.equal(logits, reference_logits)
+    assert grads.keys() == reference_grads.keys()
+    assert grads["model.message_input.query"].abs().max() > 0
+    for key, grad in grads.items():
+        torch.testing.assert_close(grad, reference_grads[key], rtol=1e-4, atol=1e-6, msg=key)
+    hidden = TINY_INKLING2_LOOP_TEXT["hidden_size"]
+    # Each build saves at least its fp32 stack: one finished block of the previous pass and its partial one.
+    stack_bytes = BATCH * SEQ * 2 * hidden * 4
+    assert reference_saved - saved >= (reference_builds - builds) * stack_bytes
+
+
+def test_the_message_states_are_rebuilt_for_other_block_states_or_a_grad_mode_turned_on():
+    """Kept on the partial block states, keyed on the module, the finished blocks and the grad mode: a cached build
+    under no_grad would leave a later read without a gradient, and one over other blocks would read stale states."""
+    config = loop_modeling.Inkling2LoopTextConfig(**TINY_INKLING2_LOOP_TEXT)
+    module = loop_modeling.Inkling2LoopMessageAttentionResidual(config)
+    generator = torch.Generator().manual_seed(3)
+    with torch.no_grad():
+        module.query.copy_(torch.randn(module.query.shape, generator=generator))
+    hidden = config.hidden_size
+    partial = torch.randn(1, 5, hidden, generator=generator)
+    blocks, other_blocks = (torch.randn(1, 5, 1, hidden, generator=generator) for _ in range(2))
+    with torch.no_grad():
+        _message_attention_residual_forward(module, blocks, partial, 0)
+    assert torch.equal(
+        _message_attention_residual_forward(module, other_blocks, partial, 0),
+        _message_attention_residual_forward(module, other_blocks, partial.clone(), 0),
+    )
+    blocks, partial = blocks.requires_grad_(), partial.clone().requires_grad_()
+    with torch.no_grad():
+        _message_attention_residual_forward(module, blocks, partial, 1)
+    _message_attention_residual_forward(module, blocks, partial, 1).square().sum().backward()
+    assert all(t.grad is not None and t.grad.abs().max() > 0 for t in (blocks, partial))
+
+
+def test_a_new_forward_builds_its_own_message_states():
+    """The states are keyed on the pass's tensors, so a second forward on other tokens reads none of the first's."""
+    model = _tiny()
+    other_ids = (_input_ids() + 1) % TINY_INKLING2_LOOP_TEXT["vocab_size"]
+    with torch.no_grad():
+        model(input_ids=_input_ids())
+        second = model(input_ids=other_ids).logits
+        fresh = _tiny()(input_ids=other_ids).logits
+    assert torch.equal(second, fresh)
 
 
 def _count_block_calls(model) -> dict[int, int]:
@@ -343,6 +437,74 @@ def test_the_message_query_fan_in_matches_transformers():
     merged = MergeMessageQueries(siblings=(sources[1],)).combine(queries, [key_value])
     assert merged.shape == (loop_layers, 4, hidden)
     assert torch.equal(merged, expected)
+
+
+def test_packed_frozen_gates_follow_weight_updates_and_keep_checkpoint_keys():
+    gate = loop_modeling.Inkling2LoopMessageGate(loop_modeling.Inkling2LoopTextConfig(**TINY_INKLING2_LOOP_TEXT))
+    gate.requires_grad_(False)
+    hidden, message = (torch.randn(1, 5, 128, requires_grad=True) for _ in range(2))
+    keys = tuple(gate.state_dict())
+    with torch.inference_mode():
+        gate(hidden, message)
+    cached = gate._packed_gate_weight
+    actual = gate(hidden, message)
+    assert gate._packed_gate_weight is cached
+    with gate.message_gate_proj.register_forward_hook(lambda *_: None):
+        expected = gate(hidden, message)
+    torch.testing.assert_close(actual, expected)
+    for got, want in zip(
+        torch.autograd.grad(actual.sum(), (hidden, message)),
+        torch.autograd.grad(expected.sum(), (hidden, message)),
+        strict=True,
+    ):
+        torch.testing.assert_close(got, want)
+    with torch.no_grad():
+        gate.message_gate_proj.weight.add_(0.25)
+    updated = gate(hidden, message)
+    with gate.message_gate_proj.register_forward_hook(lambda *_: None):
+        torch.testing.assert_close(updated, gate(hidden, message))
+    assert not torch.allclose(actual, updated)
+    assert tuple(gate.state_dict()) == keys
+
+
+def test_message_gate_respects_distinct_lora_masks_and_hooks():
+    """Adapting only one of the twin projections (or attaching a forward hook) bypasses weight packing so distinct
+    LoRA masks and hooks always run."""
+    model = get_peft_model(_tiny(), LoraConfig(r=4, lora_alpha=8, target_modules=r".*_message_gate\.forget_gate_proj"))
+    model(input_ids=_input_ids(), labels=_input_ids()).loss.backward()
+    grads = [p.grad for n, p in model.named_parameters() if "lora_B" in n]
+    assert grads and all(g is not None and g.abs().sum() > 0 for g in grads)
+
+    gate = loop_modeling.Inkling2LoopMessageGate(_tiny().config)
+    hits: list[str] = []
+    gate.down_proj.register_forward_hook(lambda *_args: hits.append("down"))
+    gate.forget_gate_proj.register_forward_hook(lambda *_args: hits.append("forget"))
+    h = torch.randn(1, 4, gate.down_proj.in_features // 2)
+    gate(h, h)
+    assert hits == ["down", "forget"]
+
+
+def test_static_packed_convolution_passes_sequence_ids_and_preserves_gradients():
+    module = loop_modeling.Inkling2LoopShortConvolution(16, 4, layer_idx=0, conv_idx=2)
+    lengths = (2, 1, 6, 3)
+    module.document_positions = torch.cat([torch.arange(n) for n in lengths])[None]
+    hidden = torch.randn(1, sum(lengths), 16, generator=torch.Generator().manual_seed(3)).requires_grad_()
+    with patch.object(inkling2_modeling, "causal_conv1d_fn", wraps=inkling2_modeling.causal_conv1d_fn) as conv:
+        actual = module(hidden)
+    seq_idx = conv.call_args.kwargs["seq_idx"]
+    torch.testing.assert_close(
+        seq_idx, torch.arange(4, dtype=torch.int32).repeat_interleave(torch.tensor(lengths))[None]
+    )
+    module.document_positions = None
+    expected = torch.cat([module(x) for x in hidden.split(lengths, dim=1)], dim=1)
+    torch.testing.assert_close(actual, expected)
+    inputs = (hidden, *module.parameters())
+    for got, want in zip(
+        torch.autograd.grad(actual.square().sum(), inputs),
+        torch.autograd.grad(expected.square().sum(), inputs),
+        strict=True,
+    ):
+        torch.testing.assert_close(got, want)
 
 
 if __name__ == "__main__":

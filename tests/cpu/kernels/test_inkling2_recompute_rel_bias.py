@@ -1,0 +1,71 @@
+"""CPU unit tests for Inkling 2 relative-bias Triton attention options, tiles, and memory budgets."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+
+from halo.kernels import inkling2_relative_attention as rel_attn
+from halo.kernels.inkling2_relative_attention import inkling2_triton_attn_enabled, supports_inkling2_relative_triton
+
+
+def test_inkling2_triton_attn_env_flag(monkeypatch):
+    fake_cuda_q = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, shape=(1, 48, 16, 128))
+    monkeypatch.delenv("HALO_INKLING2_TRITON_ATTN", raising=False)
+    assert inkling2_triton_attn_enabled() is True
+    assert supports_inkling2_relative_triton(fake_cuda_q) is True
+    monkeypatch.setenv("HALO_INKLING2_TRITON_ATTN", "0")
+    assert inkling2_triton_attn_enabled() is False
+    assert supports_inkling2_relative_triton(fake_cuda_q) is False
+    monkeypatch.setenv("HALO_INKLING2_TRITON_ATTN", "1")
+    assert inkling2_triton_attn_enabled() is True
+    assert supports_inkling2_relative_triton(fake_cuda_q) is True
+
+
+def test_rel_attn_tiles_sm121_and_smem_clamping():
+    try:
+        for cap, smem, expected_bwd in (
+            ((12, 0), 99 * 1024, (64, 64, 8, 2)),
+            ((12, 1), 99 * 1024, (64, 64, 8, 2)),
+            ((9, 0), 228 * 1024, (64, 32, 4, 3)),
+            ((10, 0), 228 * 1024, (64, 32, 4, 3)),
+            ((13, 0), 99 * 1024, (64, 32, 4, 2)),
+        ):
+            rel_attn.device_capability.cache_clear()
+            rel_attn.device_smem_optin_bytes.cache_clear()
+            props = SimpleNamespace(shared_memory_per_block_optin=smem, shared_memory_per_block=48 * 1024)
+            with (
+                patch.object(torch.cuda, "get_device_capability", return_value=cap),
+                patch.object(torch.cuda, "get_device_properties", return_value=props),
+            ):
+                assert rel_attn._fwd_tiles(128, torch.bfloat16, 0) == (64, 32, 4, 2)
+                assert rel_attn._bwd_tiles(128, torch.bfloat16, 0) == expected_bwd
+    finally:
+        rel_attn.device_capability.cache_clear()
+        rel_attn.device_smem_optin_bytes.cache_clear()
+
+
+def test_split_dkv_budget_scales_with_vram():
+    fake_cuda = SimpleNamespace(type="cuda", index=0)
+    try:
+        # H100 80 GB reports 81559 MiB (~79.6 GiB) and must keep the exact full budget.
+        for mem_mib, exp_split_mib in (
+            (16 * 1024, 204),
+            (32 * 1024, 409),
+            (81559, 1024),
+            (80 * 1024, 1024),
+            (288 * 1024, 1024),
+        ):
+            rel_attn.device_total_memory.cache_clear()
+            props = SimpleNamespace(total_memory=mem_mib * 1024**2)
+            with patch.object(torch.cuda, "get_device_properties", return_value=props):
+                assert rel_attn._split_dkv_budget_bytes(fake_cuda) // (1024 * 1024) == exp_split_mib
+    finally:
+        rel_attn.device_total_memory.cache_clear()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

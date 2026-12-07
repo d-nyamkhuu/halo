@@ -10,15 +10,19 @@ from unittest import mock
 import pytest
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
+from peft import LoraConfig, get_peft_model
 from torch.nn.attention import flex_attention as flex_attention_module
 from torch.nn.attention.flex_attention import create_block_mask, create_mask, flex_attention
 
+from halo.kernels.inkling2_relative_attention import _choose_split_dkv, supports_inkling2_relative_triton
 from halo.model_loading.parallel import whole_model
 from halo.models.attention import inkling2_relative_flex as kernel
 from halo.models.attention import selection
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
+    FactoredRelativeLogits,
+    RelativeLogits,
     register_inkling2_relative_flex,
     warm_inkling2_relative_flex_kernels,
 )
@@ -113,43 +117,54 @@ def _dense_reference(position_ids, padding_mask, window, batch, length) -> torch
     return keep
 
 
-def _left_padded(batch: int, length: int) -> torch.Tensor:
+def _padded(batch: int, length: int, *runs: tuple[int, slice]) -> torch.Tensor:
     mask = torch.ones(batch, length, dtype=torch.long)
-    mask[-1, :37] = 0
-    return mask
-
-
-def _right_padded(batch: int, length: int) -> torch.Tensor:
-    mask = torch.ones(batch, length, dtype=torch.long)
-    mask[0, -150:] = 0
+    for row, span in runs:
+        mask[row, span] = 0
     return mask
 
 
 # Past FlexAttention's 128-token tile, so the block layout has full, partial and empty blocks.
 _MASK_LENGTH = 520
+_ROW = torch.arange(_MASK_LENGTH).unsqueeze(0)
 _MASK_CASES = {
-    "one document": (torch.arange(_MASK_LENGTH).unsqueeze(0), None, None, 1),
-    "window": (torch.arange(_MASK_LENGTH).unsqueeze(0), None, 300, 1),
+    "one document": (_ROW, None, None, 1),
+    "window": (_ROW, None, 300, 1),
     "packed row": (_packed_positions((260, 219, 41)), None, None, 1),
     "packed row, window": (_packed_positions((260, 219, 41)), None, 300, 1),
-    "left padding": (torch.arange(_MASK_LENGTH).unsqueeze(0), _left_padded(2, _MASK_LENGTH), None, 2),
-    "right padding, window": (torch.arange(_MASK_LENGTH).unsqueeze(0), _right_padded(2, _MASK_LENGTH), 300, 2),
+    "tiny documents": (_packed_positions((3, 1, 2, 1, 5, 1, 400, 1, 106)), None, None, 1),
+    "tiny documents, window": (_packed_positions((3, 1, 2, 1, 5, 1, 400, 1, 106)), None, 270, 1),
+    "left padding": (_ROW, _padded(2, _MASK_LENGTH, (1, slice(None, 37))), None, 2),
+    "right padding, window": (_ROW, _padded(2, _MASK_LENGTH, (0, slice(-150, None))), 300, 2),
+    "pads past a tile, window": (
+        _ROW,
+        _padded(3, _MASK_LENGTH, (0, slice(-300, None)), (1, slice(None, 129))),
+        260,
+        3,
+    ),
+    "tile-aligned, window": (
+        torch.arange(512).unsqueeze(0),
+        _padded(2, 512, (0, slice(-128, None)), (1, slice(None, 37))),
+        256,
+        2,
+    ),
 }
 
 
 @pytest.mark.parametrize("case", list(_MASK_CASES))
 def test_the_block_mask_is_the_dense_mask_of_the_documents_window_and_padding(case):
     position_ids, padding_mask, window, batch = _MASK_CASES[case]
-    reference = _dense_reference(position_ids, padding_mask, window, batch, _MASK_LENGTH)
+    length = position_ids.shape[-1]
+    reference = _dense_reference(position_ids, padding_mask, window, batch, length)
 
     def reference_mod(b, h, q_idx, kv_idx):
         return reference[b, q_idx, kv_idx]
 
-    expected = create_block_mask(reference_mod, B=batch, H=None, Q_LEN=_MASK_LENGTH, KV_LEN=_MASK_LENGTH, device="cpu")
-    block_masks = kernel._row_block_masks(position_ids, padding_mask, window, batch, _MASK_LENGTH)
+    expected = create_block_mask(reference_mod, B=batch, H=None, Q_LEN=length, KV_LEN=length, device="cpu")
+    block_masks = kernel._row_block_masks(position_ids, padding_mask, window, batch, length)
     assert len(block_masks) == batch
     for row, block_mask in enumerate(block_masks):
-        per_score = create_mask(block_mask.mask_mod, 1, 1, _MASK_LENGTH, _MASK_LENGTH, device="cpu")
+        per_score = create_mask(block_mask.mask_mod, 1, 1, length, length, device="cpu")
         assert torch.equal(per_score[0, 0], reference[row])
         assert torch.equal(block_mask.to_dense()[0], expected.to_dense()[row])
         assert torch.equal(block_mask.kv_num_blocks[0], expected.kv_num_blocks[row])
@@ -183,7 +198,7 @@ def test_a_padded_batch_matches_eager():
     calls: list = []
     with kernel_on_cpu(calls):
         flex = _logits(model, INKLING2_RELATIVE_FLEX, input_ids, attention_mask=attention_mask)
-    assert len(calls) == 2 * model.config.num_hidden_layers, "one call per row and layer"
+    assert len(calls) == 2 * model.config.num_hidden_layers, "one call per row per layer"
     real = attention_mask.bool()
     assert _gap(flex[real], eager[real]) < TOLERANCE
 
@@ -317,7 +332,7 @@ def test_generation_decodes_on_the_eager_attention():
     assert flex.shape == (2, 30 + new_tokens)
     assert torch.equal(flex, eager)
     prefill = [(kernel._MIN_ROW_LENGTH,) * 2] * (2 * model.config.num_hidden_layers)
-    assert calls == prefill, "the prefill alone runs the compiled kernel, each row padded past one tile"
+    assert calls == prefill, "the prefill alone runs the compiled kernel, its rows padded past one tile"
 
 
 def _train_only_output_projections(model) -> None:
@@ -370,6 +385,22 @@ def test_the_warmup_skips_a_model_on_another_attention():
             warm_inkling2_relative_flex_kernels(model, dtype=torch.float32, device=torch.device("cpu"))
 
 
+def test_single_gpu_warms_both_inkling_kernels_before_training(monkeypatch):
+    warmed = []
+    monkeypatch.setattr(whole_model, "get_global_world_size", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    for name in ("warm_inkling2_relative_flex_kernels", "warm_inkling2_short_convolution_kernels"):
+        monkeypatch.setattr(
+            whole_model, name, lambda model, *, dtype, name=name: warmed.append((name, dtype, torch.is_grad_enabled()))
+        )
+    with torch.inference_mode():
+        whole_model.warm_attention_kernels(object(), dtype=torch.bfloat16)
+    assert warmed == [
+        ("warm_inkling2_relative_flex_kernels", torch.bfloat16, True),
+        ("warm_inkling2_short_convolution_kernels", torch.bfloat16, True),
+    ]
+
+
 def test_every_load_warms_the_kernel_behind_the_fence(monkeypatch):
     warmed = []
     monkeypatch.setattr(whole_model, "get_global_world_size", lambda: 2)
@@ -378,6 +409,7 @@ def test_every_load_warms_the_kernel_behind_the_fence(monkeypatch):
         "warm_fa4_kernels",
         "warm_flex_sliding_kernels",
         "warm_masked_matmul_kernels",
+        "warm_inkling2_short_convolution_kernels",
         "_warm_frozen_bank_kernels",
     ):
         monkeypatch.setattr(whole_model, other, lambda *args, **kwargs: None)
@@ -427,6 +459,125 @@ def test_a_pin_the_kernel_replaces_is_named_in_a_warning(monkeypatch, caplog):
         _resolve(monkeypatch, None, cuda=True)
         _resolve(monkeypatch, "eager", cuda=True)
         assert "ignoring attn_implementation" not in caplog.text
+
+
+@pytest.mark.parametrize("bias_form", ["dense", "relative_logits", "factored"])
+def test_sink_and_relative_bias_gradients_match_dense_attention(bias_form):
+    torch.manual_seed(43)
+    batch, heads, length, width, extent = 2, 2, 141, 16, 19
+    query, key, value = [torch.randn(batch, heads, length, width, requires_grad=True) for _ in range(3)]
+    sinks = torch.randn(batch, heads, length, 1, requires_grad=True)
+    if bias_form == "factored":
+        states = torch.randn(batch, length, heads, 4, requires_grad=True)
+        basis = torch.randn(4, extent, requires_grad=True)
+        position_bias = FactoredRelativeLogits(states, basis)
+        reference_bias = (states @ basis).transpose(1, 2)
+        inputs = (query, key, value, states, basis, sinks)
+    elif bias_form == "relative_logits":
+        raw = torch.randn(batch, length, heads, extent, requires_grad=True)
+        position_bias = RelativeLogits(raw)
+        reference_bias = raw.transpose(1, 2)
+        inputs = (query, key, value, raw, sinks)
+    else:
+        bias = torch.randn(batch, heads, length, extent, requires_grad=True)
+        position_bias = bias
+        reference_bias = bias
+        inputs = (query, key, value, bias, sinks)
+    valid = torch.ones(batch, length, dtype=torch.long)
+    valid[0, :8] = 0
+    positions = _packed_positions((127, 14))
+    with kernel_on_cpu():
+        actual, _ = kernel.inkling2_relative_flex_attention(
+            None,
+            query,
+            key,
+            value,
+            valid,
+            width**-0.5,
+            sliding_window=23,
+            position_bias=position_bias,
+            sinks=sinks,
+            position_ids=positions,
+        )
+    index = torch.arange(length)
+    distance = index[:, None] - index
+    offsets = distance.clamp(0, extent - 1).expand(batch, heads, -1, -1)
+    scores = (query @ key.transpose(-1, -2)) * width**-0.5 + reference_bias.gather(-1, offsets) * (distance < extent)
+    mask = _dense_reference(positions, valid, 23, batch, length)
+    probs = torch.cat((scores.masked_fill(~mask[:, None], -torch.inf), sinks), -1).softmax(-1)
+    expected = (probs[..., :-1] @ value).transpose(1, 2)
+    upstream = torch.randn_like(actual)
+    torch.testing.assert_close(actual, expected, atol=3e-5, rtol=1e-4)
+    for got, want in zip(
+        torch.autograd.grad(actual, inputs, upstream), torch.autograd.grad(expected, inputs, upstream), strict=True
+    ):
+        torch.testing.assert_close(got, want, atol=5e-5, rtol=2e-4)
+
+
+@pytest.mark.usefixtures("fresh_dynamo")
+@pytest.mark.parametrize(("length", "checkpoint"), [(48, False), (141, True)])
+def test_mini_relative_projection_adapter_gradients_match_eager(length, checkpoint):
+    torch.manual_seed(35)
+    model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"], overrides={"d_rel": 16})
+    excite_messages(model)
+    model = get_peft_model(model, LoraConfig(r=16, target_modules=r".*relative_position_bias\.linear"))
+    if checkpoint:
+        model.enable_input_require_grads()
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    trainable = {name: p for name, p in model.named_parameters() if p.requires_grad}
+    with torch.no_grad():
+        for name, param in trainable.items():
+            if ".lora_B." in name:
+                param.normal_(std=0.1)
+    tokens = _ids(model, 1, length)
+
+    def evaluate(backend):
+        model.config._attn_implementation = backend
+        logits = model(input_ids=tokens, use_cache=False).logits
+        model.zero_grad(set_to_none=True)
+        logits.square().mean().backward()
+        return logits.detach(), [parameter.grad.clone() for parameter in trainable.values()]
+
+    reference, expected = evaluate("eager")
+    with kernel_on_cpu():
+        logits, gradients = evaluate(INKLING2_RELATIVE_FLEX)
+    torch.testing.assert_close(logits, reference, atol=2e-5, rtol=TOLERANCE)
+    for name, got, want in zip(trainable, gradients, expected, strict=True):
+        assert want.abs().max() > 0, name
+        torch.testing.assert_close(got, want, atol=1e-8, rtol=TOLERANCE)
+
+
+def test_triton_bounds_cache_and_match_dense_document_window():
+    positions = _packed_positions((20, 33, 11))
+    length = positions.shape[-1]
+    first, valid = kernel._triton_bounds(positions, None, 16, 1, length)
+    assert valid is None
+    assert kernel._triton_bounds(positions, None, 16, 1, length) is (first, valid) or (
+        kernel._triton_bounds(positions, None, 16, 1, length)[0] is first
+    )
+    first_full, _ = kernel._triton_bounds(positions, None, None, 1, length)
+    assert first_full is not first
+    index = torch.arange(length, dtype=torch.int32)
+    dense_win = _dense_reference(positions, None, 16, 1, length)[0]
+    rebuilt_win = (index[None, :] <= index[:, None]) & (index[None, :] >= first[0, :, None])
+    assert torch.equal(rebuilt_win, dense_win)
+    mask = _padded(2, length, (1, slice(None, 7)))
+    first_pad, valid_pad = kernel._triton_bounds(positions, mask, 16, 2, length)
+    assert valid_pad is not None and valid_pad.dtype == torch.int32
+    assert torch.equal(valid_pad, mask.bool().to(torch.int32))
+    assert first_pad.shape == (2, length)
+
+
+def test_triton_dispatch_support_and_split_dkv_budget(monkeypatch):
+    assert not supports_inkling2_relative_triton(torch.zeros(1, 4, 16, 128))
+    monkeypatch.setenv("HALO_INKLING2_TRITON_ATTN", "0")
+    assert not supports_inkling2_relative_triton(mock.Mock(is_cuda=True, dtype=torch.bfloat16, shape=(1, 4, 16, 128)))
+    monkeypatch.setenv("HALO_INKLING2_TRITON_ATTN", "1")
+    assert supports_inkling2_relative_triton(mock.Mock(is_cuda=True, dtype=torch.bfloat16, shape=(1, 4, 16, 128)))
+    assert _choose_split_dkv(1, 48, 8, 8192, 128, None) is True
+    assert _choose_split_dkv(1, 48, 8, 32768, 128, None) is False
+    assert _choose_split_dkv(1, 8, 8, 4096, 128, None) is False
+    assert _choose_split_dkv(1, 48, 8, 32768, 128, True) is True
 
 
 if __name__ == "__main__":
