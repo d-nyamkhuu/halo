@@ -149,14 +149,9 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             self.model_accepts_loss_kwargs = False
         self._configure_distributed_modes()
 
-        base_forward = base_transformers_model(self.model).forward
-        accepts_unpadded_mask = bool(getattr(base_forward, "_halo_accepts_unpadded_mask", False))
-        accepts_supervised_rows = (
-            bool(getattr(base_forward, "_halo_accepts_supervised_rows", False)) or accepts_unpadded_mask
-        )
         if (
             type(self) is DistributedSFTTrainer
-            and accepts_supervised_rows
+            and isinstance(self.model, torch.nn.Module)
             and fused_loss_applied(getattr(self.model, "config", None))
             and self.args.use_liger_kernel
             and getattr(self.args, "loss_type", "nll") == "nll"
@@ -164,9 +159,15 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             and not self.args.accelerator_config.dispatch_batches
             and not isinstance(self.train_dataset, torch.utils.data.IterableDataset)
         ):
-            self.data_collator = SupervisedRowsCollator(
-                self.data_collator, include_unpadded_mask=accepts_unpadded_mask
+            base_forward = base_transformers_model(self.model).forward
+            accepts_unpadded_mask = bool(getattr(base_forward, "_halo_accepts_unpadded_mask", False))
+            accepts_supervised_rows = (
+                bool(getattr(base_forward, "_halo_accepts_supervised_rows", False)) or accepts_unpadded_mask
             )
+            if accepts_supervised_rows:
+                self.data_collator = SupervisedRowsCollator(
+                    self.data_collator, include_unpadded_mask=accepts_unpadded_mask
+                )
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
 
