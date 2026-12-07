@@ -1,15 +1,20 @@
-"""Process logging: root handler, third-party suppression, CLI verbosity, warn-once and the run-log names."""
+"""Process logging: root handler, third-party suppression, CLI verbosity, warn-once, backend report and run-log names."""
 
 import logging
+import os
 import sys
 from collections.abc import Hashable
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 # How many offending keys a message lists before truncating.
 KEY_PREVIEW_COUNT = 5
 
 RUN_LOG_DIR_NAME = "log"
 RUN_LOG_FILE = "run.log"
+
+_reported_backends: set[tuple[str, str]] = set()
 
 _SILENCED_LOGGERS = (
     "faiss",
@@ -77,3 +82,20 @@ def warn_once(
     seen.add(key)
     logger.warning(message, *args)
     return True
+
+
+def reset_backend_reports() -> None:
+    """Clear the process-wide backend-report dedup set (intended for tests)."""
+    _reported_backends.clear()
+
+
+def report_backend(component: str, choice: str, **detail: Any) -> None:
+    """Log ``[halo-backend] rank=<r> component=<c> choice=<x> k=v...`` at INFO once per ``(component, choice)``."""
+    key = (component, choice)
+    if key in _reported_backends:
+        return
+    _reported_backends.add(key)
+    rank = os.environ.get("RANK") or "0"
+    extras = " ".join(f"{k}={v}" for k, v in detail.items() if v is not None)
+    suffix = f" {extras}" if extras else ""
+    logger.info("[halo-backend] rank=%s component=%s choice=%s%s", rank, component, choice, suffix)

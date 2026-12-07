@@ -70,6 +70,30 @@ class _TimedIterator:
             self._report(time.perf_counter() - start)
 
 
+class _DeferredAttentionWork:
+    """Asynchronous D2H copy of a CUDA ``[flops, documents]`` accumulator, resolved one step later without stalling."""
+
+    __slots__ = ("_host", "_ready")
+
+    def __init__(self, accum: torch.Tensor) -> None:
+        self._host = torch.empty(accum.shape, dtype=accum.dtype, pin_memory=True)
+        self._host.copy_(accum, non_blocking=True)
+        self._ready = torch.cuda.Event()
+        self._ready.record()
+
+    def read(self) -> tuple[float, int]:
+        self._ready.synchronize()
+        flops, documents = self._host.tolist()
+        return flops, int(documents)
+
+
+def _apply_drained_output_tokens(owner, output_tokens: float) -> None:
+    deduped = int(output_tokens) // owner.parallelism_config.non_dp_replication_factor
+    previous = getattr(owner, "_cumulative_unmasked_output_tokens", None)
+    if previous is not None or deduped > 0:
+        owner._cumulative_unmasked_output_tokens = (previous or 0) + deduped
+
+
 class TokenMetricsMixin:
     # Set by the first ``training_step``: the efficiency callback binds here and hands over the layout.
     _attention_work_bound: bool = False
@@ -91,6 +115,7 @@ class TokenMetricsMixin:
         # Environmental GRPO's epoch hands rollout rows, not a tensor batch: they hold no token group to count yet.
         if isinstance(inputs, Mapping):
             self._unsummed_input_tokens = self._unsummed_input_tokens + count_attended_tokens(inputs)
+            self._counts_drained_at_step = None
 
     def time_batch_fetches(self, epoch_iterator: Iterator) -> Iterator:
         """``epoch_iterator`` with each ``next`` timed into the step's data wait. Host clock only: a device sync would
@@ -185,6 +210,52 @@ class TokenMetricsMixin:
         prev = getattr(self, "_local_attention_work_accum", None)
         self._local_attention_work_accum = step if prev is None else prev + step
 
+    def drain_step_work_async(
+        self, *, discard_attention: bool = False
+    ) -> tuple[Callable[[], tuple[float, int]] | None, float]:
+        """COLLECTIVE in HF's ``"all"`` mode, once per optimizer step: ``(read_attention, data_wait_seconds)``.
+        Copies a CUDA attention-work accumulator asynchronously to pinned host memory so the caller can read it one
+        step later alongside its deferred step-end CUDA event without draining the GPU pipeline. On trainers carrying
+        ``parallelism_config`` and ``current_flos``, folds the step's loss-token and FLOPs counts into the same
+        ``world_sums`` collective so an immediately following :meth:`_drain_token_counts` needs no second sync."""
+        if (
+            self.args.include_num_input_tokens_seen == "all"
+            and hasattr(self, "parallelism_config")
+            and hasattr(self, "current_flos")
+        ):
+            accum = getattr(self, "_local_unmasked_token_accum", None)
+            input_tokens, wait_sum, output_tokens, flos = world_sums(
+                [
+                    self._unsummed_input_tokens,
+                    self._data_wait_seconds,
+                    0 if accum is None else accum,
+                    self.current_flos,
+                ]
+            )
+            self.state.num_input_tokens_seen += int(input_tokens)
+            self.state.total_flos += flos
+            self._unsummed_input_tokens = 0
+            self.current_flos = 0
+            self._local_unmasked_token_accum = None
+            _apply_drained_output_tokens(self, output_tokens)
+            self._counts_drained_at_step = getattr(self.state, "global_step", None)
+        else:
+            wait_sum = self._sum_input_tokens(self._data_wait_seconds)
+        self._data_wait_seconds = 0.0
+        data_wait = (
+            wait_sum / get_global_world_size() if self.args.include_num_input_tokens_seen == "all" else wait_sum
+        )
+        accum = getattr(self, "_local_attention_work_accum", None)
+        if accum is None:
+            return None, data_wait
+        self._local_attention_work_accum = None
+        if discard_attention:
+            return None, data_wait
+        if accum.is_cuda:
+            return _DeferredAttentionWork(accum).read, data_wait
+        flops, documents = accum.tolist()
+        return (lambda f=flops, d=int(documents): (f, d)), data_wait
+
     def drain_step_work(self) -> tuple[float, int, float]:
         """COLLECTIVE in HF's ``"all"`` mode, once per optimizer step: ``(attention FLOPs, documents, data-wait
         seconds)``. The first two are rank-local, as each pipeline stage costs documents through its own layer slice;
@@ -221,10 +292,20 @@ class TokenMetricsMixin:
         local = local_count.detach().long()
         prev = getattr(self, "_local_unmasked_token_accum", None)
         self._local_unmasked_token_accum = local if prev is None else prev + local
+        self._counts_drained_at_step = None
 
     def _drain_token_counts(self):
         """COLLECTIVE. One all-reduce read back once, and all three reset. The loss-token total stays unset until some
         rank contributes, so sequence-level trainers log nothing."""
+        step = getattr(getattr(self, "state", None), "global_step", None)
+        if (
+            step is not None
+            and getattr(self, "_counts_drained_at_step", None) == step
+            and self._unsummed_input_tokens == 0
+            and self.current_flos == 0
+            and getattr(self, "_local_unmasked_token_accum", None) is None
+        ):
+            return
         accum = getattr(self, "_local_unmasked_token_accum", None)
         input_tokens, output_tokens, flos = world_sums(
             [self._unsummed_input_tokens, 0 if accum is None else accum, self.current_flos]
@@ -234,10 +315,7 @@ class TokenMetricsMixin:
         self._unsummed_input_tokens = 0
         self.current_flos = 0
         self._local_unmasked_token_accum = None
-        output_tokens = int(output_tokens) // self.parallelism_config.non_dp_replication_factor
-        previous = getattr(self, "_cumulative_unmasked_output_tokens", None)
-        if previous is not None or output_tokens > 0:
-            self._cumulative_unmasked_output_tokens = (previous or 0) + output_tokens
+        _apply_drained_output_tokens(self, output_tokens)
 
     def _warn_once_on_empty_labels(self, inputs: dict) -> None:
         """Warn once if a batch has no training signal (every label -100, pad or eos). First optimizer step only: the

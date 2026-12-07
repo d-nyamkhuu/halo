@@ -1,7 +1,9 @@
 """Hand-built collectives over the default group."""
 
+import datetime
 import functools
 import itertools
+import logging
 import pickle
 from collections.abc import Callable, Iterator
 from typing import Any, TypeVar
@@ -13,12 +15,78 @@ from halo.env import nccl_timeout
 from halo.hardware import current_device
 from halo.runtime.ranks import has_process_group, is_multi_rank_run
 
+logger = logging.getLogger(__name__)
+
 # NCCL has no 16-bit-integer type; such tensors ride the wire as a lossless uint8 bit view.
 _NCCL_UNSUPPORTED_DTYPES = (torch.int16, torch.uint16)
 # Per-round bytes :func:`gather_on_rank0` holds on each rank's collective device; a larger gather takes more rounds.
 _GATHER_WINDOW_BYTES = 64 * 1024 * 1024
 
 _Combined = TypeVar("_Combined")
+
+# World-scoped CPU Gloo companion group created once by ``init_distributed`` on multi-rank NCCL runs
+# for tiny CPU-originating metadata collectives (zero CUDA stream sync).
+_world_gloo_group: dist.ProcessGroup | None = None
+
+
+def init_companion_groups(timeout: datetime.timedelta) -> None:
+    """COLLECTIVE over the world: create the CPU Gloo companion group on multi-rank NCCL runs.
+
+    Agrees across all ranks via ``all_reduce(MIN)`` on the default group so a single-rank Gloo
+    failure disables the companion on every rank rather than deadlocking Gloo vs NCCL callers."""
+    global _world_gloo_group
+    if not has_process_group() or dist.get_world_size() <= 1:
+        return
+    if dist.get_backend() != dist.Backend.NCCL:
+        return
+    if _world_gloo_group is None:
+        candidate: dist.ProcessGroup | None = None
+        try:
+            candidate = dist.new_group(backend="gloo", timeout=timeout)
+        except Exception as exc:
+            logger.warning("Could not create CPU Gloo companion group (falling back to NCCL metadata sync): %s", exc)
+            candidate = None
+        ok = torch.tensor([1 if candidate is not None else 0], device=collective_device(), dtype=torch.int64)
+        dist.all_reduce(ok, op=dist.ReduceOp.MIN)
+        if int(ok.item()) == 1:
+            _world_gloo_group = candidate
+        else:
+            if candidate is not None:
+                logger.warning("Another rank failed to create CPU Gloo companion group; disabling Gloo on all ranks.")
+            _world_gloo_group = None
+
+
+def clear_companion_groups() -> None:
+    """Drop Python references to companion groups before ``dist.destroy_process_group()``."""
+    global _world_gloo_group
+    _world_gloo_group = None
+
+
+def gloo_group_for(group: dist.ProcessGroup | None) -> dist.ProcessGroup | None:
+    """Return the world CPU Gloo companion group when ``group`` spans the world (or is already Gloo), else ``None``."""
+    if _world_gloo_group is None or not has_process_group():
+        return None
+    if dist.get_backend(group) == dist.Backend.GLOO:
+        return group
+    if group is None or dist.get_world_size(group) == dist.get_world_size():
+        return _world_gloo_group
+    return None
+
+
+def same_group_ranks(first: dist.ProcessGroup | None, second: dist.ProcessGroup | None) -> bool:
+    """Whether ``first`` and ``second`` (``None`` meaning the world) hold the exact same global ranks."""
+    if first is second:
+        return True
+    if not has_process_group():
+        return False
+    world = dist.get_world_size()
+    first_world = first is None or dist.get_world_size(first) == world
+    second_world = second is None or dist.get_world_size(second) == world
+    if first_world and second_world:
+        return True
+    if first_world or second_world:
+        return False
+    return dist.get_process_group_ranks(first) == dist.get_process_group_ranks(second)
 
 
 def collective_device(group: dist.ProcessGroup | None = None) -> torch.device:

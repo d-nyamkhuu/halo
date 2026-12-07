@@ -2,6 +2,7 @@
 module."""
 
 import logging
+from contextlib import contextmanager
 from typing import Any, ClassVar, Literal
 
 import torch
@@ -56,6 +57,7 @@ from halo.optimizers.registry import (
 )
 from halo.runtime.collectives import barrier
 from halo.runtime.filesystem import verify_output_filesystem_sharing
+from halo.runtime.manual_gc import TrainingGCController
 from halo.runtime.ranks import (
     get_global_rank,
     is_global_main_process,
@@ -616,6 +618,16 @@ class DistributedTrainerMixin(
                 logs["num_unmasked_output_tokens_seen"] = total_output_tokens
         super().log(logs, start_time)
 
+    @contextmanager
+    def _training_run_context(self):
+        gc_controller = TrainingGCController()
+        self._manual_gc = gc_controller
+        try:
+            with gc_controller:
+                yield
+        finally:
+            self._manual_gc = None
+
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
         step's last backward is done, which frees the DeepEP buffers its grows retired."""
@@ -643,6 +655,8 @@ class DistributedTrainerMixin(
         self._finish_fsdp2_backward(model)
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
+            if (gc_ctrl := getattr(self, "_manual_gc", None)) is not None:
+                gc_ctrl.step_end()
         return loss
 
     def _warn_once_on_thin_memory_margin(self):

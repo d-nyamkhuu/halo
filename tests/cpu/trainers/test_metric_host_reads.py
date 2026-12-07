@@ -210,10 +210,13 @@ def test_a_plain_step_reads_its_metrics_back_only_for_the_efficiency_callback(ru
 
 
 def test_a_logged_step_reads_the_world_metrics_and_the_token_counts_once_each(runs):
-    """The loss metrics' flush and the token counters' sum, beside a measured step's own."""
+    """The loss metrics' flush and the token counters' sum, beside a measured step's own; a measured step's world sum
+    already carries the token counters, so the log adds no second sum."""
     efficiency, results = runs
     logged = {("tolist", "halo/trainers/metrics/world_metrics.py"): 2}
-    expected = Counter(logged) + Counter(_MEASURED_STEP_READS) if efficiency else logged
+    expected = (
+        Counter(logged) + Counter({("tolist", "halo/trainers/metrics/token_metrics.py"): 1}) if efficiency else logged
+    )
     for rank, result in enumerate(results):
         reads = result["reads"][LOGGED_STEP]
         assert _metric_reads(reads) == dict(expected), f"rank {rank}: {reads}"

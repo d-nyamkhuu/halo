@@ -2,6 +2,7 @@
 
 import logging
 import weakref
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import NamedTuple
 
@@ -115,6 +116,7 @@ class _PendingStep(NamedTuple):
     cluster_tokens: int
     measured_attention_flops: float | None
     data_wait: float
+    pending_attention_flops: Callable[[], float | None] | None = None
 
 
 class _StepWork(NamedTuple):
@@ -275,9 +277,10 @@ class EfficiencyCallback(transformers.TrainerCallback):
 
     def on_step_end(self, args, state, control, **kwargs):
         step_end = mark_boundary()
+        warmup = self._is_warmup_step(state)
         # Before the warmup gate, so a warmup step's work never leaks into the first measured one.
-        work = self._drain_step_work()
-        if not self._is_warmup_step(state):
+        measured_attention, data_wait, pending_attention = self._drain_step_work_deferred(discard_attention=warmup)
+        if not warmup:
             rank_tokens, cluster_tokens = self._step_tokens(state)
             # One step later the earlier end marks have passed, so reading them waits on nothing.
             self._record_pending_steps()
@@ -287,8 +290,9 @@ class EfficiencyCallback(transformers.TrainerCallback):
                     step_end,
                     rank_tokens,
                     cluster_tokens,
-                    work.attention_flops,
-                    work.data_wait,
+                    measured_attention,
+                    data_wait,
+                    pending_attention,
                 )
             )
             self._record_memory()
@@ -414,6 +418,29 @@ class EfficiencyCallback(transformers.TrainerCallback):
         share = self.flops_model.attention_share / parallelism.tp_size / parallelism.cp_size
         return _StepWork(flops * share, data_wait)
 
+    def _drain_step_work_deferred(
+        self, *, discard_attention: bool
+    ) -> tuple[float | None, float, Callable[[], float | None] | None]:
+        """Same contract as :meth:`_drain_step_work`, deferring CUDA attention-work reads to :meth:`_record_step`."""
+        source = self._attention_source() if self._attention_source is not None else None
+        if source is None:
+            return None, 0.0, None
+        drain_async = getattr(source, "drain_step_work_async", None)
+        if drain_async is None:
+            work = self._drain_step_work()
+            return work.attention_flops, work.data_wait, None
+        reader, data_wait = drain_async(discard_attention=discard_attention)
+        if reader is None or self.flops_model is None:
+            return None, data_wait, None
+        parallelism = self._parallelism_config
+        share = self.flops_model.attention_share / parallelism.tp_size / parallelism.cp_size
+
+        def resolve(read=reader, rank_share=share) -> float | None:
+            flops, documents = read()
+            return flops * rank_share if documents > 0 else None
+
+        return None, data_wait, resolve
+
     def _is_warmup_step(self, state) -> bool:
         """HF increments ``global_step`` before ``on_step_end``: the first completed step is
         ``global_start_step+1``."""
@@ -426,6 +453,11 @@ class EfficiencyCallback(transformers.TrainerCallback):
 
     def _record_step(self, step: _PendingStep) -> None:
         step_time = self._record_step_time(seconds_between(step.start, step.end))
+        measured_attention_flops = (
+            step.pending_attention_flops()
+            if step.pending_attention_flops is not None
+            else step.measured_attention_flops
+        )
         self._record_token_throughput(step.cluster_tokens, step_time)
         self._record_data_wait(step.data_wait)
         flops = self.flops_model
@@ -436,7 +468,7 @@ class EfficiencyCallback(transformers.TrainerCallback):
                 mfu_ratio = flops.params_ratio
             if flops.full_active_params > flops.local_active_params > 0:
                 smfu_ratio = flops.full_active_params / flops.local_active_params
-        work = (step.rank_tokens, step_time, step.measured_attention_flops)
+        work = (step.rank_tokens, step_time, measured_attention_flops)
         report, self._run.total_flops = self._record_utilization(
             dense_per_token, self._run.total_flops, mfu_ratio, *work
         )

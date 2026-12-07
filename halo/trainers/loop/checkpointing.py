@@ -56,6 +56,11 @@ class CheckpointingMixin:
     # True while :meth:`_save_checkpoint` runs ``save_model``: tensors keep their live dtype, unlike an export.
     _writing_training_checkpoint: bool = False
 
+    @contextmanager
+    def _training_run_context(self):
+        """Hook for the composed trainer mixin to bracket ``train`` without shadowing ``CheckpointingMixin.train``."""
+        yield
+
     def train(self, resume_from_checkpoint=None, *args, **kwargs):
         """COLLECTIVE. Resolve ``resume_from_checkpoint=True`` to the newest checkpoint complete on every rank; the
         base would take the highest-numbered one whether or not its save completed."""
@@ -63,7 +68,8 @@ class CheckpointingMixin:
             resume_from_checkpoint = resolve_resume_checkpoint(self.args.output_dir)
             if resume_from_checkpoint is None:
                 raise ValueError(f"No valid checkpoint found in output directory ({self.args.output_dir})")
-        return super().train(resume_from_checkpoint, *args, **kwargs)
+        with self._training_run_context():
+            return super().train(resume_from_checkpoint, *args, **kwargs)
 
     def save_model(self, output_dir: str = None, _internal_call: bool = False):
         """Save under ``pristine_model_max_length``, or the run's sequence budget pinned on the tokenizer would persist
