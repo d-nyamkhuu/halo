@@ -28,22 +28,32 @@ def mamba_fast_host_enabled() -> bool:
     return env_flag("HALO_MAMBA_FAST_HOST", default=True)
 
 
+def _hook_active(hook) -> bool:
+    if hook is None:
+        return False
+    calls = getattr(hook, "calls", None)
+    return bool(calls) if calls is not None else True
+
+
 def _triton_hooks_active(kernel) -> bool:
     if not isinstance(kernel, triton.runtime.JITFunction) or kernel.pre_run_hooks:
         return True
     rt = getattr(getattr(triton, "knobs", None), "runtime", None)
     return rt is not None and (
         bool(getattr(rt, "debug", False))
-        or getattr(rt, "launch_enter_hook", None) is not None
-        or getattr(rt, "launch_exit_hook", None) is not None
+        or bool(getattr(rt, "interpret", False))
+        or _hook_active(getattr(rt, "launch_enter_hook", None))
+        or _hook_active(getattr(rt, "launch_exit_hook", None))
         or getattr(rt, "add_stages_inspection_hook", None) is not None
+        or getattr(rt, "jit_cache_hook", None) is not None
+        or getattr(rt, "jit_post_compile_hook", None) is not None
     )
 
 
 def _direct_ready(
     fast_host: bool, tensor: torch.Tensor, ptrs: tuple[int, ...], strides: tuple[int, ...]
 ) -> tuple[int, int]:
-    """Return ``(dev_idx, raw_stream)`` when direct ``CompiledKernel.run`` dispatch is safe, else ``(-1, 0)``."""
+    """Return ``(dev_idx, raw_stream)`` when direct cached Triton dispatch is safe, else ``(-1, 0)``."""
     if not (fast_host and tensor.is_cuda):
         return -1, 0
     for s in strides:
@@ -54,25 +64,60 @@ def _direct_ready(
         acc |= p
     if acc & 15:
         return -1, 0
-    dev = torch.cuda.current_device() if tensor.device.index is None else tensor.device.index
+    dev = torch.cuda.current_device()
+    if tensor.device.index is not None and tensor.device.index != dev:
+        return -1, 0
     return dev, torch._C._cuda_getCurrentRawStream(dev)
 
 
+def _build_launch_entry(compiled, ce: tuple) -> tuple | None:
+    """Extract a direct C-launcher tuple when the Triton backend exposes one with no scratch/GSan, else ``compiled.run``."""
+    if compiled is None or not (hasattr(compiled, "run") and hasattr(compiled, "packed_metadata")):
+        return None
+    run_fn = compiled.run
+    c_launch = getattr(run_fn, "launch", None)
+    if (
+        callable(c_launch)
+        and getattr(run_fn, "global_scratch_size", 1) == 0
+        and getattr(run_fn, "profile_scratch_size", 1) == 0
+        and not getattr(run_fn, "gsan_enabled", False)
+        and not getattr(run_fn, "gsan_profile_enabled", False)
+        and hasattr(run_fn, "launch_cooperative_grid")
+        and hasattr(run_fn, "launch_pdl")
+        and hasattr(run_fn, "shared")
+        and hasattr(run_fn, "arg_annotations")
+        and hasattr(run_fn, "kernel_signature")
+    ):
+        num_warps, num_ctas, _ = compiled.packed_metadata
+        return (
+            True, c_launch, compiled.function, run_fn.launch_cooperative_grid, run_fn.launch_pdl,
+            (num_warps, num_ctas, run_fn.shared), run_fn.arg_annotations, run_fn.kernel_signature, ce, compiled,
+        )  # fmt: skip
+    return (False, run_fn, compiled.function, compiled.packed_metadata, ce, compiled)
+
+
 def _launch_triton(kernel, grid: tuple[int, int, int], stream: int, key: tuple | None, ce: tuple, *args) -> None:
-    """Dispatch a Triton kernel via its cached ``CompiledKernel.run`` handle when safe, skipping ``JITFunction.run``."""
+    """Dispatch a Triton kernel via its cached C launcher when safe, skipping ``JITFunction.run``."""
     if key is not None:
         entry = _compiled_launch_cache.get(key)
         if entry is not None:
-            run_fn, cu_fn, packed_meta, cached_ce = entry
-            run_fn(grid[0], grid[1], grid[2], stream, cu_fn, packed_meta, None, None, None, *args, *cached_ce)
+            if entry[0]:
+                _, c_launch, cu_fn, coop, pdl, c_meta, arg_ann, sig, cached_ce, _ = entry
+                c_launch(
+                    grid[0], grid[1], grid[2], stream, cu_fn, coop, pdl, c_meta,
+                    None, None, None, None, None, arg_ann, sig, (*args, *cached_ce),
+                )  # fmt: skip
+            else:
+                _, run_fn, cu_fn, packed_meta, cached_ce, _ = entry
+                run_fn(grid[0], grid[1], grid[2], stream, cu_fn, packed_meta, None, None, None, *args, *cached_ce)
             return
         if not _triton_hooks_active(kernel):
             compiled = kernel[grid](*args, *ce)
-            if compiled is not None and hasattr(compiled, "run") and hasattr(compiled, "packed_metadata"):
-                run_fn = compiled.run
+            entry = _build_launch_entry(compiled, ce)
+            if entry is not None:
                 if len(_compiled_launch_cache) >= 512:
                     _compiled_launch_cache.clear()
-                _compiled_launch_cache[key] = (run_fn, compiled.function, compiled.packed_metadata, ce)
+                _compiled_launch_cache[key] = entry
             return
     kernel[grid](*args, *ce)
 
@@ -485,16 +530,15 @@ def _chunk_scan_bwd_epilogue_kernel(
     do_not_specialize=["seqlen", "n_chunks", "stride_dtb", "stride_dtt", "stride_dth"],
     do_not_specialize_on_alignment=["dt_ptr", "a_ptr"],
 )
-def _scan_prep_fwd_kernel(
-    dt_ptr, a_ptr, first_ptr, dt_out_ptr, acs_ptr, acs_diag_ptr, local_scale_ptr, start_scale_ptr, log_decay_ptr,
+def _scan_prep_a_dt_kernel(
+    dt_ptr, a_ptr, dt_out_ptr, a_dt_ptr, acs_diag_ptr,
     seqlen, n_chunks, stride_dtb, stride_dtt, stride_dth,
     HEADS: tl.constexpr, CHUNK: tl.constexpr, BLOCK_C: tl.constexpr,
 ):  # fmt: skip
-    # Merge dt pad+permute, A*dt, fp32/fp64 cumsums, and forward state scales into one per-chunk launch.
+    # Merge dt pad+permute, A*dt, and fp64 acs_diag cumsum; fp32 acs stays on torch.cumsum for exact upstream parity.
     pid = tl.program_id(0).to(tl.int64)
     chunk, bh = pid % n_chunks, pid // n_chunks
     head, batch = bh % HEADS, bh // HEADS
-    bc = batch * n_chunks + chunk
     i = tl.arange(0, BLOCK_C)
     in_chunk = i < CHUNK
     t_i = chunk * CHUNK + i
@@ -504,24 +548,16 @@ def _scan_prep_fwd_kernel(
     head_row = pid * CHUNK + i
     tl.store(dt_out_ptr + head_row, dt_i, mask=in_chunk)
     a_dt = tl.load(a_ptr + head).to(tl.float32) * dt_i
-    acs = tl.cumsum(a_dt, axis=0)
-    tl.store(acs_ptr + head_row, acs, mask=in_chunk)
+    tl.store(a_dt_ptr + head_row, a_dt, mask=in_chunk)
     tl.store(acs_diag_ptr + head_row, tl.cumsum(a_dt.to(tl.float64), axis=0), mask=in_chunk)
-    first_i = tl.load(first_ptr + bc * CHUNK + i, mask=in_chunk, other=-1)
-    first_last = tl.load(first_ptr + bc * CHUNK + (CHUNK - 1))
-    acs_last = tl.sum(tl.where(i == CHUNK - 1, acs, 0.0), axis=0)
-    local_exp = tl.exp(tl.where(i >= first_last, acs_last - acs, float("-inf")))
-    tl.store(local_scale_ptr + head_row, dt_i * local_exp, mask=in_chunk)
-    tl.store(start_scale_ptr + head_row, tl.exp(tl.where(first_i < 0, acs, float("-inf"))), mask=in_chunk)
-    tl.store(log_decay_ptr + pid, tl.where(first_last < 0, acs_last, float("-inf")))
 
 
 @triton.jit(do_not_specialize=["n_chunks"])
 def _state_scales_kernel(
     dt_ptr, acs_ptr, first_ptr, local_exp_ptr, local_scale_ptr, start_scale_ptr, log_decay_ptr, n_chunks,
-    HEADS: tl.constexpr, CHUNK: tl.constexpr, BLOCK_C: tl.constexpr,
+    HEADS: tl.constexpr, CHUNK: tl.constexpr, BLOCK_C: tl.constexpr, WRITE_LOCAL_EXP: tl.constexpr,
 ):  # fmt: skip
-    # Merge the 12 eager ops of _state_scales into one per-chunk launch for backward.
+    # Merge the 12 eager ops of _state_scales into one per-chunk launch for forward and backward.
     pid = tl.program_id(0).to(tl.int64)
     chunk, batch = pid % n_chunks, (pid // n_chunks) // HEADS
     bc = batch * n_chunks + chunk
@@ -532,9 +568,10 @@ def _state_scales_kernel(
     acs = tl.load(acs_ptr + head_row, mask=in_chunk, other=0.0)
     first_i = tl.load(first_ptr + bc * CHUNK + i, mask=in_chunk, other=-1)
     first_last = tl.load(first_ptr + bc * CHUNK + (CHUNK - 1))
-    acs_last = tl.sum(tl.where(i == CHUNK - 1, acs, 0.0), axis=0)
+    acs_last = tl.load(acs_ptr + pid * CHUNK + (CHUNK - 1))
     local_exp = tl.exp(tl.where(i >= first_last, acs_last - acs, float("-inf")))
-    tl.store(local_exp_ptr + head_row, local_exp, mask=in_chunk)
+    if WRITE_LOCAL_EXP:
+        tl.store(local_exp_ptr + head_row, local_exp, mask=in_chunk)
     tl.store(local_scale_ptr + head_row, dt_i * local_exp, mask=in_chunk)
     tl.store(start_scale_ptr + head_row, tl.exp(tl.where(first_i < 0, acs, float("-inf"))), mask=in_chunk)
     tl.store(log_decay_ptr + pid, tl.where(first_last < 0, acs_last, float("-inf")))
@@ -690,6 +727,7 @@ class _Layout:
         self.fwd_ce = (self.heads, self.head_dim, chunk_size, self.group_heads, self.row_block, self.block_p, exact_p)
         self.group_ce = (self.groups, self.state, chunk_size, self.row_block, self.block_n, exact_n)
         self.prep_ce = (self.heads, chunk_size, self.block_c)
+        self.scales_ce = ((*self.prep_ce, False), (*self.prep_ce, True))
         self.bwd_dt_a_ce = (self.heads, chunk_size, self.block_c, self.row_blocks, self.state_blocks)
         self.grid_group = (self.n_group_chunks, self.row_blocks, 1)
         self.grid_head_rows = (self.total_head_chunks, self.row_blocks, 1)
@@ -798,18 +836,25 @@ class _ChunkScan(torch.autograd.Function):
             a32 = a if (a.dtype == torch.float32 and a.is_contiguous()) else a.float().contiguous()
             dt_shape = (layout.batch, layout.heads, layout.n_chunks, layout.chunk)
             dt_c = torch.empty(dt_shape, dtype=torch.float32, device=x.device)
-            acs = torch.empty(dt_shape, dtype=torch.float32, device=x.device)
+            a_dt = torch.empty(dt_shape, dtype=torch.float32, device=x.device)
             acs_diag = torch.empty(dt_shape, dtype=torch.float64, device=x.device)
+            _launch_triton(
+                _scan_prep_a_dt_kernel, layout.grid_prep, stream,
+                ("prep", dev, dt.dtype, layout.prep_ce) if ok else None, layout.prep_ce,
+                dt, a32, dt_c, a_dt, acs_diag, layout.seqlen, layout.n_chunks, dt.stride(0), dt.stride(1), dt.stride(2),
+            )  # fmt: skip
+            acs = torch.cumsum(a_dt, dim=-1)
+            del a_dt
             local_scale = torch.empty(dt_shape, dtype=torch.float32, device=x.device)
             start_scale = torch.empty(dt_shape, dtype=torch.float32, device=x.device)
             log_decay = torch.empty(
                 (layout.batch, layout.heads, layout.n_chunks), dtype=torch.float32, device=x.device
             )
+            scales_ce = layout.scales_ce[0]
             _launch_triton(
-                _scan_prep_fwd_kernel, layout.grid_prep, stream,
-                ("prep", dev, dt.dtype, layout.prep_ce) if ok else None, layout.prep_ce,
-                dt, a32, first, dt_c, acs, acs_diag, local_scale, start_scale, log_decay,
-                layout.seqlen, layout.n_chunks, dt.stride(0), dt.stride(1), dt.stride(2),
+                _state_scales_kernel, layout.grid_prep, stream,
+                ("ss", dev, scales_ce) if ok else None, scales_ce,
+                dt_c, acs, first, local_scale, local_scale, start_scale, log_decay, layout.n_chunks,
             )  # fmt: skip
             dt_dtype, a_dtype = dt.dtype, a.dtype
         else:
@@ -906,9 +951,10 @@ class _ChunkScan(torch.autograd.Function):
             log_decay = torch.empty(
                 (layout.batch, layout.heads, layout.n_chunks), dtype=torch.float32, device=x.device
             )
+            scales_ce = layout.scales_ce[1]
             _launch_triton(
                 _state_scales_kernel, layout.grid_prep, stream,
-                ("ss", dev, layout.prep_ce) if ok else None, layout.prep_ce,
+                ("ss", dev, scales_ce) if ok else None, scales_ce,
                 dt, acs, first, local_exp, local_scale, start_scale, log_decay, layout.n_chunks,
             )  # fmt: skip
         else:

@@ -197,5 +197,43 @@ def test_chunk_document_starts_memoizes_repeated_calls():
     assert c3 is not c1 and c3[0, 0, 5].item() == 4
 
 
+def test_direct_launch_cache_and_hook_detection():
+    assert not scan_mod._hook_active(None)
+    assert not scan_mod._hook_active(SimpleNamespace(calls=[]))
+    assert scan_mod._hook_active(SimpleNamespace(calls=[object()]))
+    assert scan_mod._hook_active(object())
+
+    c_calls, py_calls = [], []
+    c_launcher = SimpleNamespace(
+        launch=lambda *a: c_calls.append(a),
+        global_scratch_size=0,
+        profile_scratch_size=0,
+        gsan_enabled=False,
+        gsan_profile_enabled=False,
+        launch_cooperative_grid=False,
+        launch_pdl=False,
+        shared=4096,
+        arg_annotations=("a",),
+        kernel_signature=b"s",
+    )
+    compiled_c = SimpleNamespace(run=c_launcher, function=77, packed_metadata=(4, 1, 0))
+    compiled_py = SimpleNamespace(run=lambda *a: py_calls.append(a), function=88, packed_metadata=(4, 1, 0))
+    entry_c = scan_mod._build_launch_entry(compiled_c, (16,))
+    entry_py = scan_mod._build_launch_entry(compiled_py, (32,))
+    assert entry_c is not None and entry_c[0] is True
+    assert entry_py is not None and entry_py[0] is False
+    try:
+        scan_mod._compiled_launch_cache[("_test_c",)] = entry_c
+        scan_mod._compiled_launch_cache[("_test_py",)] = entry_py
+        scan_mod._launch_triton(None, (2, 3, 1), 99, ("_test_c",), (16,), "arg0")
+        scan_mod._launch_triton(None, (4, 1, 1), 55, ("_test_py",), (32,), "arg1")
+    finally:
+        scan_mod._compiled_launch_cache.pop(("_test_c",), None)
+        scan_mod._compiled_launch_cache.pop(("_test_py",), None)
+    assert len(c_calls) == 1 and c_calls[0][:5] == (2, 3, 1, 99, 77) and c_calls[0][7] == (4, 1, 4096)
+    assert c_calls[0][-1] == ("arg0", 16)
+    assert len(py_calls) == 1 and py_calls[0][:5] == (4, 1, 1, 55, 88) and py_calls[0][-2:] == ("arg1", 32)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
