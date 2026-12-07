@@ -1,4 +1,4 @@
-"""Fused Triton MoE router post-processing kernels (sigmoid group-limited/plain top-k).
+"""Fused Triton MoE router post-processing kernels (sigmoid group-limited/plain top-k and selected-logit softmax).
 
 Replaces eager PyTorch router post-processing launches per MoE layer with one forward and one backward Triton kernel
 across SM90, SM100/103, and SM120. Controlled by ``HALO_FUSED_ROUTER`` (default-on; ``0`` reverts to eager)."""
@@ -177,6 +177,80 @@ def _fused_sigmoid_topk_bwd_kernel(
     tl.store(grad_logits_ptr + row * NUM_EXPERTS + e, grad_row, mask=valid_e)
 
 
+@triton.jit(do_not_specialize=["n_rows"])
+def _fused_softmax_topk_fwd_kernel(
+    logits_ptr,
+    indices_ptr,
+    weights_ptr,
+    n_rows,
+    stride_l,
+    NUM_EXPERTS: tl.constexpr,
+    E_PAD: tl.constexpr,
+    TOP_K: tl.constexpr,
+    K_PAD: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if row >= n_rows:
+        return
+    e = tl.arange(0, E_PAD)
+    valid_e = e < NUM_EXPERTS
+    x = tl.load(logits_ptr + row * stride_l + e, mask=valid_e, other=-float("inf")).to(tl.float32)
+    work = tl.where(valid_e, x, -float("inf"))
+
+    k_range = tl.arange(0, K_PAD)
+    sel_ids = tl.zeros((K_PAD,), dtype=tl.int64)
+    sel_logits = tl.full((K_PAD,), -float("inf"), dtype=tl.float32)
+    for k in tl.static_range(TOP_K):
+        best_e = tl.argmax(work, axis=0, tie_break_left=True)
+        is_best = e == best_e
+        val_k = tl.sum(tl.where(is_best, x, 0.0), axis=0)
+        sel_ids = tl.where(k_range == k, best_e.to(tl.int64), sel_ids)
+        sel_logits = tl.where(k_range == k, val_k, sel_logits)
+        work = tl.where(is_best, -float("inf"), work)
+
+    k_mask = k_range < TOP_K
+    max_v = tl.max(sel_logits, axis=0)
+    exps = tl.where(k_mask, tl.exp(sel_logits - max_v), 0.0)
+    probs = tl.div_rn(exps, tl.sum(exps, axis=0))
+    tl.store(indices_ptr + row * TOP_K + k_range, sel_ids, mask=k_mask)
+    tl.store(weights_ptr + row * TOP_K + k_range, probs, mask=k_mask)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _fused_softmax_topk_bwd_kernel(
+    grad_weights_ptr,
+    weights_ptr,
+    indices_ptr,
+    grad_logits_ptr,
+    n_rows,
+    stride_gw,
+    NUM_EXPERTS: tl.constexpr,
+    E_PAD: tl.constexpr,
+    TOP_K: tl.constexpr,
+    K_PAD: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if row >= n_rows:
+        return
+    k_range = tl.arange(0, K_PAD)
+    k_mask = k_range < TOP_K
+    dy = tl.load(grad_weights_ptr + row * stride_gw + k_range, mask=k_mask, other=0.0).to(tl.float32)
+    p = tl.load(weights_ptr + row * TOP_K + k_range, mask=k_mask, other=0.0).to(tl.float32)
+    dot = tl.sum(tl.where(k_mask, dy * p, 0.0), axis=0)
+    dlogit_sel = tl.where(k_mask, p * (dy - dot), 0.0)
+    idx_vec = tl.load(indices_ptr + row * TOP_K + k_range, mask=k_mask, other=-1).to(tl.int32)
+
+    e = tl.arange(0, E_PAD)
+    valid_e = e < NUM_EXPERTS
+    grad_row = tl.zeros((E_PAD,), dtype=tl.float32)
+    for k in tl.static_range(TOP_K):
+        is_k = k_range == k
+        idx_k = tl.sum(tl.where(is_k, idx_vec, 0), axis=0)
+        val_k = tl.sum(tl.where(is_k, dlogit_sel, 0.0), axis=0)
+        grad_row += tl.where(e == idx_k, val_k, 0.0)
+    tl.store(grad_logits_ptr + row * NUM_EXPERTS + e, grad_row, mask=valid_e)
+
+
 class _FusedSigmoidTopKRouter(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -263,6 +337,66 @@ class _FusedSigmoidTopKRouter(torch.autograd.Function):
         return grad_logits, None, None, None, None, None, None, None
 
 
+class _FusedSoftmaxTopKRouter(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, logits: torch.Tensor, top_k: int):
+        logits_c = logits if logits.stride(-1) == 1 else logits.contiguous()
+        n_rows, num_experts = logits_c.shape
+        e_pad = triton.next_power_of_2(num_experts)
+        k_pad = triton.next_power_of_2(top_k)
+        indices = torch.empty((n_rows, top_k), dtype=torch.long, device=logits.device)
+        weights = torch.empty((n_rows, top_k), dtype=torch.float32, device=logits.device)
+        num_warps = 2 if e_pad <= 128 else 4
+        if n_rows > 0:
+            _fused_softmax_topk_fwd_kernel[(n_rows,)](
+                logits_c,
+                indices,
+                weights,
+                n_rows,
+                logits_c.stride(0),
+                NUM_EXPERTS=num_experts,
+                E_PAD=e_pad,
+                TOP_K=top_k,
+                K_PAD=k_pad,
+                num_warps=num_warps,
+            )
+        ctx.save_for_backward(weights, indices)
+        ctx.num_experts = num_experts
+        ctx.logits_dtype = logits.dtype
+        ctx.top_k = top_k
+        ctx.mark_non_differentiable(indices)
+        ctx.set_materialize_grads(False)
+        return indices, weights
+
+    @staticmethod
+    def backward(ctx, _grad_indices, grad_weights):
+        if grad_weights is None or not ctx.needs_input_grad[0]:
+            return None, None
+        weights, indices = ctx.saved_tensors
+        gw_c = grad_weights if grad_weights.stride(-1) == 1 else grad_weights.contiguous()
+        n_rows = weights.shape[0]
+        num_experts = ctx.num_experts
+        e_pad = triton.next_power_of_2(num_experts)
+        k_pad = triton.next_power_of_2(ctx.top_k)
+        grad_logits = torch.empty((n_rows, num_experts), dtype=ctx.logits_dtype, device=weights.device)
+        num_warps = 2 if e_pad <= 128 else 4
+        if n_rows > 0:
+            _fused_softmax_topk_bwd_kernel[(n_rows,)](
+                gw_c,
+                weights,
+                indices,
+                grad_logits,
+                n_rows,
+                gw_c.stride(0),
+                NUM_EXPERTS=num_experts,
+                E_PAD=e_pad,
+                TOP_K=ctx.top_k,
+                K_PAD=k_pad,
+                num_warps=num_warps,
+            )
+        return grad_logits, None
+
+
 def fused_sigmoid_topk_router(
     logits: torch.Tensor,
     *,
@@ -279,6 +413,12 @@ def fused_sigmoid_topk_router(
     return _FusedSigmoidTopKRouter.apply(
         logits, bias, top_k, n_group, topk_group, norm_topk_prob, norm_eps, routed_scaling_factor
     )
+
+
+def fused_softmax_topk_router(logits: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused top-k on raw logits + softmax over selected logits."""
+    _report_router_backend("fused_softmax")
+    return _FusedSoftmaxTopKRouter.apply(logits, top_k)
 
 
 _warmed_router_keys: set[tuple[int, str, torch.dtype, int, int, int, int, bool, bool]] = set()
@@ -311,14 +451,17 @@ def warm_fused_router_kernels(
         logits = torch.zeros((1, num_experts), dtype=dtype, device=device, requires_grad=True)
         if not can_fuse_router(logits, top_k, n_group):
             return
-        bias = torch.zeros((num_experts,), dtype=torch.float32, device=device) if has_bias else None
-        _, weights = fused_sigmoid_topk_router(
-            logits,
-            bias=bias,
-            top_k=top_k,
-            n_group=n_group,
-            topk_group=topk_group,
-            norm_topk_prob=norm_topk_prob,
-        )
+        if kind == "softmax":
+            _, weights = fused_softmax_topk_router(logits, top_k)
+        else:
+            bias = torch.zeros((num_experts,), dtype=torch.float32, device=device) if has_bias else None
+            _, weights = fused_sigmoid_topk_router(
+                logits,
+                bias=bias,
+                top_k=top_k,
+                n_group=n_group,
+                topk_group=topk_group,
+                norm_topk_prob=norm_topk_prob,
+            )
         torch.autograd.grad(weights.sum(), logits)
     _warmed_router_keys.add(key)

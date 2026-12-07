@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 
 from halo.kernels import quack_grouped_mm as qg
-from halo.kernels.fused_router import fused_sigmoid_topk_router
+from halo.kernels.fused_router import fused_sigmoid_topk_router, fused_softmax_topk_router
 from halo.kernels.grouped_mm import grouped_mm
 from halo.kernels.grouped_mm_split import grouped_mm_split_backward
 from halo.kernels.moe_route_sort import get_cu_seqlens, sort_routing_by_expert
@@ -212,6 +212,28 @@ def test_quack_varlen_k_sparse_and_odd_counts_parity():
 
 def test_fused_router_gpu_parity():
     torch.manual_seed(2)
+    # Softmax top-k router (E=32, k=4) in fp32 and bf16.
+    for dtype in (torch.float32, torch.bfloat16):
+        logits = (torch.randn(512, 32, device=DEV, dtype=dtype) * 0.5).requires_grad_(True)
+        logits_ref = logits.detach().clone().requires_grad_(True)
+        idx_f, w_f = fused_softmax_topk_router(logits, 4)
+        top_v, idx_r = torch.topk(logits_ref, 4, dim=-1)
+        w_r = F.softmax(top_v.float(), dim=-1)
+        torch.testing.assert_close(logits.detach().gather(-1, idx_f).float(), top_v.detach().float(), rtol=0, atol=0)
+        if dtype == torch.float32:
+            assert torch.equal(idx_f, idx_r)
+        torch.testing.assert_close(w_f, w_r, rtol=1e-5, atol=1e-5)
+        grad_w = torch.randn_like(w_f)
+        w_f.backward(grad_w)
+        w_r.backward(grad_w)
+        if dtype == torch.float32:
+            torch.testing.assert_close(logits.grad.float(), logits_ref.grad.float(), rtol=2e-3, atol=2e-3)
+        else:
+            no_tie = (idx_f == idx_r).all(dim=-1)
+            torch.testing.assert_close(
+                logits.grad[no_tie].float(), logits_ref.grad[no_tie].float(), rtol=2e-3, atol=2e-3
+            )
+
     # Nemotron / Inkling sigmoid top-k router (E=128, k=6, n_group=1 and E=64, k=8, n_group=8).
     for E, top_k, n_group, topk_group in ((128, 6, 1, 1), (64, 8, 8, 4)):
         logits = (torch.randn(256, E, device=DEV, dtype=torch.float32) * 0.5).requires_grad_(True)
