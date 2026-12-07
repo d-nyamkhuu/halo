@@ -175,5 +175,39 @@ def test_every_resolved_knob_is_a_plain_value(monkeypatch):
     assert "EP_DISABLE_GIN" in settings, "the DeepEP-owned Gin switch must still be compared"
 
 
+def test_core_all_flags_are_rank_uniform_and_catch_divergence(monkeypatch):
+    """Every core-all rank-symmetric flag is resolved in rank_uniform_settings and catches a single-rank flip."""
+    core_all_overrides = {
+        "HALO_QUACK_GROUPED_MM": ("1", "0"),
+        "HALO_QUACK_SM90_DYNAMIC": ("auto", "0"),
+        "HALO_QUACK_CLC_SCHEDULER": ("1", "0"),
+        "HALO_FUSED_ROUTER": ("1", "0"),
+        "HALO_FUSED_UNPERMUTE_BIAS_BWD": ("1", "0"),
+        "HALO_FP32_LINEAR_TC_SPLIT": ("1", "0"),
+        "HALO_FUSED_GRAD_NORM": ("1", "0"),
+        "HALO_ADAMW_UNMASKED_INTERIOR": ("1", "0"),
+        "HALO_ADAMW_HYBRID_BATCH": ("1", "0"),
+        "HALO_AUTO_GC_PLAN": ("1", "0"),
+        "HALO_MANUAL_GC": ("1", "0"),
+        "HALO_MANUAL_GC_INTERVAL": ("50", "10"),
+    }
+    for name in (*core_all_overrides, "HALO_AUTO_GC_FRACTIONAL"):
+        monkeypatch.delenv(name, raising=False)
+    baseline = rank_uniform_env.rank_uniform_settings()
+    assert baseline["HALO_AUTO_GC_FRACTIONAL"] is None
+
+    for name, (default_str, flipped_str) in core_all_overrides.items():
+        monkeypatch.setenv(name, default_str)
+        assert rank_uniform_env.rank_uniform_settings()[name] == baseline[name], name
+        monkeypatch.setenv(name, flipped_str)
+        assert rank_uniform_env.rank_uniform_settings()[name] != baseline[name], name
+        monkeypatch.delenv(name, raising=False)
+
+    monkeypatch.setenv("HALO_AUTO_GC_FRACTIONAL", "1")
+    assert rank_uniform_env.rank_uniform_settings()["HALO_AUTO_GC_FRACTIONAL"] is True
+    monkeypatch.setenv("HALO_AUTO_GC_FRACTIONAL", "0")
+    assert rank_uniform_env.rank_uniform_settings()["HALO_AUTO_GC_FRACTIONAL"] is False
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

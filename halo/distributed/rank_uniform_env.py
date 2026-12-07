@@ -17,13 +17,25 @@ from halo.distributed.expert_parallel.deepep.settings import (
     EP_CAPACITY_DEDUP,
 )
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
-from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
+from halo.env import env_flag, fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
+from halo.kernels import fp32_matmul, moe_permute, quack_grouped_mm
+from halo.kernels.fused_router import fused_router_enabled
+from halo.kernels.gradient_norm import fused_grad_norm_enabled
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
+from halo.models.gradient_checkpointing_plan import auto_gc_fractional_setting, auto_gc_plan_enabled
+from halo.optimizers import adamw_bf16
 from halo.runtime.consensus import reject_divergent_settings
+from halo.runtime.manual_gc import manual_gc_enabled, manual_gc_interval
 from halo.runtime.ranks import has_process_group
 from halo.weight_sync.parity_probe import resolve_parity_probe_mode
+
+
+def _resolve_owner_flag(module: object, resolver_name: str, env_name: str, default: bool) -> bool:
+    resolver = getattr(module, resolver_name, None)
+    return bool(resolver()) if callable(resolver) else env_flag(env_name, default=default)
+
 
 # Fixed by the launch or written identically on every rank (``full_determinism``), so one join per process is enough.
 _env_uniformity_verified = False
@@ -34,6 +46,31 @@ def rank_uniform_settings() -> dict[str, object]:
     the head node only still passes. ``EP_DISABLE_GIN`` is DeepEP's raw string; unset or blank, the elastic backend
     derives it from topology identically on every rank of a group."""
     return {
+        "HALO_QUACK_GROUPED_MM": _resolve_owner_flag(
+            quack_grouped_mm, "quack_grouped_mm_enabled", "HALO_QUACK_GROUPED_MM", True
+        ),
+        "HALO_QUACK_SM90_DYNAMIC": quack_grouped_mm.quack_sm90_dynamic_mode(),
+        "HALO_QUACK_CLC_SCHEDULER": _resolve_owner_flag(
+            quack_grouped_mm, "quack_clc_scheduler_enabled", "HALO_QUACK_CLC_SCHEDULER", True
+        ),
+        "HALO_FUSED_ROUTER": fused_router_enabled(),
+        "HALO_FUSED_UNPERMUTE_BIAS_BWD": _resolve_owner_flag(
+            moe_permute, "fused_unpermute_bias_bwd_enabled", "HALO_FUSED_UNPERMUTE_BIAS_BWD", True
+        ),
+        "HALO_FP32_LINEAR_TC_SPLIT": _resolve_owner_flag(
+            fp32_matmul, "fp32_linear_tc_split_enabled", "HALO_FP32_LINEAR_TC_SPLIT", True
+        ),
+        "HALO_FUSED_GRAD_NORM": fused_grad_norm_enabled(),
+        "HALO_ADAMW_UNMASKED_INTERIOR": _resolve_owner_flag(
+            adamw_bf16, "adamw_unmasked_interior_enabled", "HALO_ADAMW_UNMASKED_INTERIOR", True
+        ),
+        "HALO_ADAMW_HYBRID_BATCH": _resolve_owner_flag(
+            adamw_bf16, "adamw_hybrid_batch_enabled", "HALO_ADAMW_HYBRID_BATCH", True
+        ),
+        "HALO_AUTO_GC_PLAN": auto_gc_plan_enabled(),
+        "HALO_AUTO_GC_FRACTIONAL": auto_gc_fractional_setting(),
+        "HALO_MANUAL_GC": manual_gc_enabled(),
+        "HALO_MANUAL_GC_INTERVAL": manual_gc_interval(),
         "HALO_EP_CAPACITY_DEDUP": EP_CAPACITY_DEDUP,
         "HALO_DEEPEP_GPU_TIMEOUT_SECONDS": DEEPEP_GPU_TIMEOUT_S,
         "HALO_DEEPEP_NUM_SMS": DEEPEP_NUM_SMS,
