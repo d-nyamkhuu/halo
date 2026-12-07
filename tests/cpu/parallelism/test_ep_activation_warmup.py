@@ -566,5 +566,57 @@ def test_gptoss_warms_the_activation_its_compute_path_calls(grouped_mm, expert_t
     assert called == [contiguous_halves]
 
 
+def test_cpu_warmup_does_not_latch_cuda_expert_warmup(monkeypatch):
+    """A CPU warm-up (e.g. before moving a model to GPU) must leave ``_expert_kernels_warmed`` False so the first
+    CUDA forward still compiles CUDA expert kernels and latches only after completing on CUDA."""
+
+    class _FakeCudaDevice:
+        type = "cuda"
+        index = 0
+
+    real_zeros = torch.zeros
+    gemm_devices: list[str] = []
+    sort_devices: list[str] = []
+    permute_devices: list[str] = []
+
+    layer = _RecordingLayer()
+    monkeypatch.setattr(layer, "_warm_expert_gemm", lambda dev, _dtype, _hidden: gemm_devices.append(dev.type))
+    monkeypatch.setattr(compute, "warm_route_sort_kernels", lambda _k, _e, dev: sort_devices.append(dev.type))
+    monkeypatch.setattr(
+        compute, "warm_permute_kernels", lambda _t, _h, _k, dev, *_rest: permute_devices.append(dev.type)
+    )
+    monkeypatch.setattr(
+        compute.torch,
+        "zeros",
+        lambda shape, dtype=None, device=None, requires_grad=False: real_zeros(
+            shape, dtype=dtype, requires_grad=requires_grad
+        ),
+    )
+
+    # First CPU call warms on CPU but must NOT set the CUDA latch.
+    layer._warm_expert_kernels(torch.device("cpu"), torch.float32, HIDDEN, top_k=2)
+    assert layer._expert_kernels_warmed is False
+    assert layer._expert_kernels_warmed_cpu is True
+    assert gemm_devices == ["cpu"]
+    assert sort_devices == ["cpu"]
+    assert permute_devices == ["cpu"]
+
+    # Repeated CPU call does not re-warm on CPU and still leaves the CUDA latch unset.
+    layer._warm_expert_kernels(torch.device("cpu"), torch.float32, HIDDEN, top_k=2)
+    assert layer._expert_kernels_warmed is False
+    assert gemm_devices == ["cpu"]
+
+    # First CUDA call warms on CUDA and sets the CUDA latch; subsequent CUDA calls are skipped.
+    cuda_dev = _FakeCudaDevice()
+    layer._warm_expert_kernels(cuda_dev, torch.float32, HIDDEN, top_k=2)
+    assert layer._expert_kernels_warmed is True
+    assert gemm_devices == ["cpu", "cuda"]
+    assert sort_devices == ["cpu", "cuda"]
+    assert permute_devices == ["cpu", "cuda"]
+
+    layer._warm_expert_kernels(cuda_dev, torch.float32, HIDDEN, top_k=2)
+    assert gemm_devices == ["cpu", "cuda"]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

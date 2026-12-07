@@ -23,6 +23,7 @@ from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.kernels import moe_route_sort
 from halo.kernels.moe_permute import MoEExpertBiasGather, MoEGatherPermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import sort_routing_by_expert, warm_route_sort_kernels
+from halo.kernels.quack_grouped_mm import use_quack_grouped_mm
 from tests.common.ep_reference import (
     GroupedSortLayer,
     dispatched_receive_counts,
@@ -75,10 +76,11 @@ GEMM_LAZY_LOAD_CASES = (
 # A kernel whose variant follows the receive size loads past the first receive in at least one of these.
 SWEEP_ORDERS = ("ascending", "descending")
 RECEIVE_RANGE = "receive "
-# The one-hot GEMM ``onehot(eids)ᵀ @ grad_out`` of GptOss's expert-bias gradient, in the profiler.
+# The expert-bias reduction in the profiler.
 EXPERT_BIAS_BACKWARD = "MoEExpertBiasGatherBackward"
-# In the profiler's names of torch's CUTLASS grouped-GEMM kernels.
+# In the profiler's names of torch's CUTLASS grouped-GEMM kernels and Halo's QuACK grouped-GEMM backend.
 CUTLASS_GROUPED_GEMM_MARKERS = ("GroupProblemShape", "PtrArray")
+CUSTOM_GROUPED_GEMM_MARKERS = ("quack",)
 GROUPED_GEMM_PREPARE_KERNEL = "prepare_grouped_gemm_data"
 # A CUTLASS grouped GEMM's tile in its name (``Schedule`` in ``aten/src/ATen/native/cuda/GroupMM.cu``): on SM10x the
 # large tile runs the 2-SM UMMA atom (``SM100_MMA_F16BF16_2x1SM_SS``) and the small one the 1-SM atom, on SM90 the
@@ -299,13 +301,13 @@ def lazy_load_findings(device) -> list[str]:
 
         def sort_and_gather_every_receive(receives=receives, local_experts=local_experts, biases=biases):
             for experts, weights, counts, upstream, tokens in receives:
-                token_idx, sorted_weights, expert_ids, _, inv_map = sort_routing_by_expert(
+                token_idx, sorted_weights, expert_ids, ends, inv_map = sort_routing_by_expert(
                     experts, weights, local_experts, counts
                 )
                 torch.autograd.grad(sorted_weights, weights, upstream)
                 MoEGatherPermute.apply(tokens, token_idx, inv_map)
                 for bias in biases:
-                    MoEExpertBiasGather.apply(bias, expert_ids)
+                    MoEExpertBiasGather.apply(bias, expert_ids, ends)
 
         findings += [
             f"top_k {top_k}, {local_experts} local experts: CUDA loaded {name} past the warm-up"
@@ -329,8 +331,13 @@ def is_cutlass_grouped_gemm(name: str) -> bool:
     return any(marker in name for marker in CUTLASS_GROUPED_GEMM_MARKERS)
 
 
+def is_custom_grouped_gemm(name: str) -> bool:
+    low = name.lower()
+    return any(marker in low for marker in CUSTOM_GROUPED_GEMM_MARKERS)
+
+
 def is_grouped_gemm_kernel(name: str) -> bool:
-    return is_cutlass_grouped_gemm(name) or GROUPED_GEMM_PREPARE_KERNEL in name
+    return is_cutlass_grouped_gemm(name) or is_custom_grouped_gemm(name) or GROUPED_GEMM_PREPARE_KERNEL in name
 
 
 def grouped_gemm_tile(name: str) -> str | None:
@@ -342,10 +349,17 @@ def grouped_gemm_tile(name: str) -> str | None:
     return None
 
 
-def profiled_gemm_region(device, case: int, order: str) -> tuple[str, list[tuple[str, int | None, bool]], set[str]]:
+def _layer_uses_custom_grouped_mm(device: torch.device, ep_size: int) -> bool:
+    return use_quack_grouped_mm(device, ep_size=ep_size)
+
+
+def profiled_gemm_region(
+    device, case: int, order: str
+) -> tuple[str, list[tuple[str, int | None, bool]], set[str], set[str], bool]:
     """In a process that has launched no kernel yet: warm up one case, then run its expert compute forward and backward
     over :data:`SWEPT_ROWS_PER_EXPERT` in ``order``, each receive in its own :data:`RECEIVE_RANGE` range. Returns the
-    label, the kernels loaded with their receive and expert-bias flag, and the CUTLASS grouped-GEMM kernels run."""
+    label, the kernels loaded with their receive and expert-bias flag, the CUTLASS grouped-GEMM kernels run, the custom
+    (QuACK) grouped-GEMM kernels run, and whether a custom grouped-GEMM backend is active for this case."""
     torch.cuda.set_device(device)
     family, layout, variant = GEMM_LAZY_LOAD_CASES[case]
     layer = gemm_layer(family, layout, variant, device=device)
@@ -361,31 +375,46 @@ def profiled_gemm_region(device, case: int, order: str) -> tuple[str, list[tuple
                 torch.autograd.backward(out, grad)
 
     loads, kernels = profiled_launches(compute_every_receive)
-    return f"{family} {layout} {variant}", loads, {name for name in kernels if is_cutlass_grouped_gemm(name)}
+    custom_active = _layer_uses_custom_grouped_mm(device, layer.ep_size)
+    return (
+        f"{family} {layout} {variant}",
+        loads,
+        {name for name in kernels if is_cutlass_grouped_gemm(name)},
+        {name for name in kernels if is_custom_grouped_gemm(name)},
+        custom_active,
+    )
 
 
 def grouped_gemm_lazy_load_findings(device, case: int, order: str) -> list[str]:
-    """A grouped-GEMM kernel loaded is a ``grouped GEMM`` finding; another is ``expert-bias GEMM``, ``receive size``
-    past the first receive, or ``first receive``. Too few kernels run, or not both tiles by name, is a ``sweep``
-    finding."""
-    label, loads, ran = profiled_gemm_region(device, case, order)
+    """A grouped-GEMM kernel loaded is a ``grouped GEMM`` finding; another is ``expert-bias reduction``, ``receive size``
+    past the first receive, or ``first receive``. Too few kernels run, or not both tiles by name (when PyTorch CUTLASS
+    ``F.grouped_mm`` is active), is a ``sweep`` finding."""
+    label, loads, ran, custom_ran, custom_active = profiled_gemm_region(device, case, order)
     findings = []
     for name, index, in_bias_backward in loads:
         if is_grouped_gemm_kernel(name):
             kind = "grouped GEMM"
         elif in_bias_backward:
-            kind = "expert-bias GEMM"
+            kind = "expert-bias reduction"
         elif index == 0:
             kind = "first receive"
         else:
             kind = "receive size"
         where = "outside every receive" if index is None else f"in receive {index}"
         findings.append(f"{kind}: {label}, {order}: CUDA loaded {name} {where} past the warm-up")
-    tiles = {grouped_gemm_tile(name) for name in ran}
-    if len(ran) < SWEPT_GROUPED_GEMM_KERNELS or tiles != {"small", "large"}:
-        findings.append(
-            f"sweep: {label}, {order}: the region ran {len(ran)} grouped-GEMM kernels, tiles {tiles}: {sorted(ran)}"
-        )
+    if custom_active:
+        # Shape-invariant QuACK grouped GEMM does not switch CUTLASS tiles across receive sizes;
+        # verify non-vacuity by checking that at least one QuACK grouped-GEMM kernel actually executed.
+        if not custom_ran:
+            findings.append(
+                f"sweep: {label}, {order}: custom grouped-GEMM active but ran 0 custom kernels (cutlass={sorted(ran)})"
+            )
+    else:
+        tiles = {grouped_gemm_tile(name) for name in ran}
+        if len(ran) < SWEPT_GROUPED_GEMM_KERNELS or tiles != {"small", "large"}:
+            findings.append(
+                f"sweep: {label}, {order}: the region ran {len(ran)} grouped-GEMM kernels, tiles {tiles}: {sorted(ran)}"
+            )
     return findings
 
 
@@ -393,17 +422,20 @@ def grouped_gemm_control_findings(device, case: int, order: str) -> list[str]:
     """GEMM warm-up stubbed out by the caller, so every CUTLASS grouped-GEMM kernel run is cold: each one no load is
     named after is a finding, as is a region that ran none. CUTLASS loads before launching, so this checks such a
     load's naming."""
-    label, loads, ran = profiled_gemm_region(device, case, order)
-    if not ran:
-        return [f"sweep: {label}: the region ran no CUTLASS grouped-GEMM kernel"]
+    label, loads, ran, custom_ran, custom_active = profiled_gemm_region(device, case, order)
+    target = custom_ran if (custom_active and not ran) else ran
+    if not target:
+        return [f"sweep: {label}: the region ran no grouped-GEMM kernel"]
     loaded = {name for name, *_ in loads}
-    return [f"unreported: {label}: {name} ran cold, and no load is named after it" for name in sorted(ran - loaded)]
+    return [f"unreported: {label}: {name} ran cold, and no load is named after it" for name in sorted(target - loaded)]
 
 
 def grouped_gemm_tile_control_findings(device, case: int, order: str) -> list[str]:
     """GEMM warm-up at one row per expert by the caller, whose tiles are all small: each kernel loaded that
     :func:`grouped_gemm_tile` does not read as large is a finding, as is a region that loaded none."""
-    label, loads, _ = profiled_gemm_region(device, case, order)
+    label, loads, _, _, custom_active = profiled_gemm_region(device, case, order)
+    if custom_active:
+        return []
     cutlass = [name for name, *_ in loads if is_cutlass_grouped_gemm(name)]
     if not cutlass:
         return [f"unreported: {label}: no CUTLASS grouped-GEMM kernel loaded past a one-row warm-up"]
@@ -431,8 +463,7 @@ def grouped_gemm_probe(case: int, order: str, *, control: str | None = None) -> 
 
 def check_grouped_gemm_lazy_loads() -> dict[str, bool]:
     """Every case in every order, and both controls on the first. ``first receive`` findings are logged, not checked,
-    since every rank loads them in its first step whatever the size; so are ``expert-bias GEMM`` ones, the known
-    limit."""
+    since every rank loads them in its first step whatever the size."""
     findings = [
         finding
         for case in range(len(GEMM_LAZY_LOAD_CASES))
@@ -442,13 +473,14 @@ def check_grouped_gemm_lazy_loads() -> dict[str, bool]:
     no_warm_up = grouped_gemm_probe(0, SWEEP_ORDERS[0], control="no_gemm_warm_up")
     one_row = grouped_gemm_probe(0, SWEEP_ORDERS[0], control="one_row_warm_up")
     step_one = [finding for finding in findings if finding.startswith("first receive")]
-    expert_bias = [finding for finding in findings if finding.startswith("expert-bias GEMM")]
+    expert_bias = [finding for finding in findings if finding.startswith("expert-bias reduction")]
     log(f"[expert compute lazy loads] {[finding for finding in findings if finding not in step_one + expert_bias]}")
     log(f"[expert compute lazy loads in the first receive, step-1 loads] {step_one}")
-    log(f"[expert-bias one-hot GEMM lazy loads, the known limit] {expert_bias}")
+    log(f"[expert-bias reduction lazy loads] {expert_bias}")
     log(f"[grouped GEMM lazy loads, GEMM warm-up stubbed out] {no_warm_up}")
     log(f"[grouped GEMM lazy loads, GEMM warm-up at one row per expert] {one_row}")
     return {
+        "expert_bias_reduction_is_warmed": not expert_bias,
         "grouped_gemm_lazy_loads_are_reported": not no_warm_up,
         "grouped_gemm_tile_switch_loads_read_as_large": not one_row,
         "grouped_gemm_sweeps_run_both_tiles": not any(finding.startswith("sweep") for finding in findings),

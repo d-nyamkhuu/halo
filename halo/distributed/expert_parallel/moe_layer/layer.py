@@ -158,6 +158,8 @@ class EPMoELayerBase(
 
         # Latched on the first forward: at init the eager loader may still hold this layer on CPU.
         self._expert_kernels_warmed = False
+        self._expert_kernels_warmed_cpu = False
+        self._router_kernels_warmed = False
 
         # Not cacheable once experts are FSDP2-managed: the unsharded param's version counter is pinned,
         # so the per-step quant cache would serve step-0 weights forever.
@@ -329,18 +331,28 @@ class EPMoELayerBase(
 
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
-        with self._perf("ep.dispatch"):
+        perf = self._perf
+        if perf is torch.profiler.record_function and not torch.autograd._profiler_enabled():
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
                 flat, experts, weights, owner=self
             )
-
-        with self._perf("ep.expert_compute"):
             output = self._compute_experts(
                 recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
             )
-
-        with self._perf("ep.combine"):
             combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
+        else:
+            with perf("ep.dispatch"):
+                recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
+                    flat, experts, weights, owner=self
+                )
+
+            with perf("ep.expert_compute"):
+                output = self._compute_experts(
+                    recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
+                )
+
+            with perf("ep.combine"):
+                combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
 
         if self.expert_tp_size > 1:
             # The partners' partial outputs summed in token space: exact because the combine is linear, and the

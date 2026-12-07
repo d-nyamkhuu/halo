@@ -8,6 +8,8 @@ import torch
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.kernels.fused_router import can_fuse_router, fused_sigmoid_topk_router, warm_fused_router_kernels
+from halo.log import report_backend
 
 
 class EPSharedExpertsMoELayerBase(EPMoELayerBase):
@@ -110,8 +112,69 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
         """Scores selection and gate weights both read: sigmoid, the DeepSeek-V3 form (Mistral4 uses softmax)."""
         return router_logits.sigmoid()
 
+    def _fused_selection_bias(self, router_logits: torch.Tensor) -> torch.Tensor | None:
+        """Combined native + transient balancing bias tensor (detached, fp32), preserving missing-slot validation."""
+        target = self._native_balancing_target()
+        if target is None and self._native_balancing_attr and not self._native_slot_absence_is_legal():
+            raise AttributeError(
+                f"{type(self).__name__} declares the balancing slot "
+                f"'{self._native_balancing_attr}' as the bias its own selection applies, but this "
+                f"instance carries no such tensor — the family renamed it upstream. Routing on would "
+                f"silently drop the pretrained correction bias. Fix the declaration, or override "
+                f"_native_slot_absence_is_legal() to answer True for the configuration that omits it."
+            )
+        bias: torch.Tensor | None = None
+        if target is not None:
+            bias = getattr(*target).detach().float()
+        transient = self._transient_balancing_bias(router_logits)
+        if transient is not None:
+            transient_f = transient.detach().float()
+            bias = transient_f if bias is None else bias + transient_f
+        return bias
+
+    def _warm_expert_kernels(self, device: torch.device, dtype: torch.dtype, hidden: int, top_k: int) -> None:
+        super()._warm_expert_kernels(device, dtype, hidden, top_k)
+        if device.type != "cuda" or self._router_kernels_warmed:
+            return
+        if type(self)._routing_scores is EPGroupLimitedMoELayerBase._routing_scores:
+            has_bias = (
+                self._native_balancing_target() is not None
+                or self._transient_balancing_bias(
+                    torch.empty((1, self.num_experts), device=device, dtype=torch.float32)
+                )
+                is not None
+            )
+            warm_fused_router_kernels(
+                self.num_experts,
+                self.top_k,
+                device,
+                kind="sigmoid",
+                n_group=self.n_group,
+                topk_group=self.topk_group,
+                has_bias=has_bias,
+                norm_topk_prob=self.norm_topk_prob,
+            )
+        self._router_kernels_warmed = True
+
     def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Select on the biased scores; weights read the unbiased ones."""
+        if (
+            self._forced_topk_indices is None
+            and type(self)._routing_scores is EPGroupLimitedMoELayerBase._routing_scores
+            and can_fuse_router(router_logits, self.top_k, self.n_group)
+        ):
+            report_backend("router", "fused_sigmoid")
+            bias = self._fused_selection_bias(router_logits)
+            return fused_sigmoid_topk_router(
+                router_logits,
+                bias=bias,
+                top_k=self.top_k,
+                n_group=self.n_group,
+                topk_group=self.topk_group,
+                norm_topk_prob=self.norm_topk_prob,
+                norm_eps=self._TOPK_WEIGHT_NORM_EPS,
+                routed_scaling_factor=self.routed_scaling_factor,
+            )
         scores = self._routing_scores(router_logits)
         return self._group_limited_topk(self._selection_scores(scores), scores)
 

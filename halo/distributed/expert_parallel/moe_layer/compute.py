@@ -10,6 +10,7 @@ import torch.nn as nn
 from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.env import env_pinned
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
@@ -17,7 +18,13 @@ from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
-from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
+from halo.kernels.moe_route_sort import (
+    RECEIVE_COUNTS_DISAGREE,
+    attach_cu_seqlens,
+    sort_routing_by_expert,
+    warm_route_sort_kernels,
+)
+from halo.kernels.quack_grouped_mm import needs_sm90_dynamic_warmup
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -42,6 +49,7 @@ class EPExpertComputeMixin:
     act_fn: Callable[[torch.Tensor], torch.Tensor]
     _use_grouped_mm: bool
     _expert_kernels_warmed: bool
+    _expert_kernels_warmed_cpu: bool = False
     _lowp: LowpSpec | None
     _lowp_weight_cacheable: bool
     _expert_lora_attrs: frozenset[str]
@@ -157,9 +165,11 @@ class EPExpertComputeMixin:
         barrier. The grouped path warms at every ``ep_size``: its GEMM tile and ``index_select`` kernel follow the
         receive, and a rank first needing one later still holds up the expert-TP reduce or FSDP's next collective."""
         grouped, dispatched = self._use_grouped_mm, self.ep_size > 1
+        is_cuda = device.type == "cuda"
         if self._expert_kernels_warmed or not (grouped or dispatched):
             return
-        self._expert_kernels_warmed = True
+        if not is_cuda and self._expert_kernels_warmed_cpu:
+            return
         width = 2 * self._expert_intermediate_width()
         # Zeros, not a draw: the recompute restores the RNG to region entry and this latched warmup does not
         # rerun, so a draw would shift expert-LoRA dropout's sample. Grad on and inference mode off, since a
@@ -178,6 +188,10 @@ class EPExpertComputeMixin:
             if dispatched:
                 with torch.no_grad():
                     self._warm_expert_activation(torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype))
+        if is_cuda:
+            self._expert_kernels_warmed = True
+        else:
+            self._expert_kernels_warmed_cpu = True
 
     def _expert_intermediate_width(self) -> int:
         """This rank's expert FFN width ``M``: ``down_proj`` is ``[E, M, H]`` on every layout, ETP included."""
@@ -186,23 +200,33 @@ class EPExpertComputeMixin:
     def _warm_expert_gemm(self, device: torch.device, dtype: torch.dtype, hidden: int) -> None:
         """Run :meth:`_grouped_expert_ffn`, forward and backward, over zero tokens at one row per local expert and at
         one past :data:`GROUPED_MM_SMALL_TILE_DIM`: torch's bf16 grouped GEMM picks its tile by mean rows per group,
-        which change with every receive. The backward also covers the expert-bias gather, whose one-hot GEMM cuBLAS
-        picks by receive length. The RNG is restored, since expert-LoRA dropout draws; adapters run even if the first
-        forward has them off, as training does. Under the native fp8 backward each trainable bank's weight gradient
-        also has a kernel for long groups, which these few rows per expert never reach."""
+        which change with every receive. On SM90 ``(9, 0)`` under default ``HALO_QUACK_SM90_DYNAMIC=auto``, also runs
+        one pass under ``env_pinned("HALO_QUACK_SM90_DYNAMIC", "1")`` so the software-DYNAMIC QuACK plans compile
+        before the first DeepEP span instead of stalling peers mid-step. The RNG is restored, since expert-LoRA
+        dropout draws; adapters run even if the first forward has them off, as training does."""
         experts, adapters_enabled = self.experts_per_rank, self._expert_adapters_enabled
         self._expert_adapters_enabled = True
         try:
             trainable = [param for _, param in self.expert_named_params() if param.requires_grad]
+
+            def _run_warm_pass(rows_per_expert: int) -> None:
+                rows = experts * rows_per_expert
+                tokens = torch.zeros((rows, hidden), device=device, dtype=dtype, requires_grad=True)
+                cu_seqlens = torch.arange(0, experts + 1, device=device, dtype=torch.int32) * rows_per_expert
+                offs = attach_cu_seqlens(cu_seqlens[1:], cu_seqlens)
+                expert_ids = torch.arange(rows, device=device) // rows_per_expert
+                with torch.amp.autocast("cuda", dtype=dtype):
+                    out = self._grouped_expert_ffn(tokens, offs, expert_ids, dtype)
+                torch.autograd.grad(out.sum(), [tokens, *trainable], allow_unused=True)
+
             with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
                 for rows_per_expert in (1, GROUPED_MM_SMALL_TILE_DIM + 1):
-                    rows = experts * rows_per_expert
-                    tokens = torch.zeros((rows, hidden), device=device, dtype=dtype, requires_grad=True)
-                    offs = torch.arange(1, experts + 1, device=device, dtype=torch.int32) * rows_per_expert
-                    expert_ids = torch.arange(rows, device=device) // rows_per_expert
-                    with torch.amp.autocast("cuda", dtype=dtype):
-                        out = self._grouped_expert_ffn(tokens, offs, expert_ids, dtype)
-                    torch.autograd.grad(out.sum(), [tokens, *trainable], allow_unused=True)
+                    _run_warm_pass(rows_per_expert)
+                if device.type == "cuda":
+                    dev_idx = torch.cuda.current_device() if device.index is None else device.index
+                    if needs_sm90_dynamic_warmup(dev_idx, ep_size=self.ep_size):
+                        with env_pinned("HALO_QUACK_SM90_DYNAMIC", "1"):
+                            _run_warm_pass(GROUPED_MM_SMALL_TILE_DIM + 1)
             if self._lowp is not None and self._lowp.native and self._lowp.backward_precision == "fp8":
                 for _, bank in self._base_expert_named_params():
                     if bank.ndim == 3 and bank.requires_grad:  # [E, K, N]; a bias has no GEMM of its own
@@ -229,7 +253,7 @@ class EPExpertComputeMixin:
     ) -> torch.Tensor:
         """Grouped GEMM when enabled and non-empty, else the per-expert loop. ``experts``/``weights`` are
         ``[T, top_k]`` local ids and gate weights; ``recv_counts`` counts per local expert, None at ``ep_size`` 1."""
-        if self._use_grouped_mm and tokens.shape[0] > 0:
+        if self._use_grouped_mm and tokens.shape[0] > 0 and (recv_counts is None or sum(recv_counts) > 0):
             return self._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
         return self._compute_experts_loop(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
@@ -329,6 +353,7 @@ class EPExpertComputeMixin:
             offs=offs,
             lowp=self._lowp if lowp else None,
             weight_cacheable=self._lowp_weight_cacheable,
+            ep_size=self.ep_size,
         )
 
     def _compute_experts_loop(
@@ -342,10 +367,11 @@ class EPExpertComputeMixin:
     ) -> torch.Tensor:
         """The per-expert loop: :meth:`_expert_forward` per expert, outputs weighted and accumulated."""
         if tokens.shape[0] == 0:
-            return torch.zeros((0, tokens.shape[-1]), device=tokens.device, dtype=output_dtype)
+            return self._empty_expert_output(tokens, weights, output_dtype)
 
         counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
         output = torch.zeros(tokens.shape, device=tokens.device, dtype=output_dtype)
+        any_expert_ran = False
 
         with torch.amp.autocast("cuda", dtype=output_dtype, enabled=self.fp32_experts):
             for local_idx in range(self.experts_per_rank):
@@ -359,11 +385,29 @@ class EPExpertComputeMixin:
                     top_k_pos, token_idx = torch.nonzero_static(slots, size=counts[local_idx]).unbind(1)
                 if token_idx.numel() == 0:
                     continue
+                any_expert_ran = True
                 expert_weights = weights[token_idx, top_k_pos]
                 out = self._expert_forward(local_idx, tokens.index_select(0, token_idx))
                 expert_output = out.to(output_dtype) * expert_weights.unsqueeze(-1).to(output_dtype)
                 output.index_add_(0, token_idx, expert_output)
 
+        if not any_expert_ran:
+            return self._empty_expert_output(tokens, weights, output_dtype)
+        return output
+
+    @staticmethod
+    def _empty_expert_output(tokens: torch.Tensor, weights: torch.Tensor, output_dtype: torch.dtype) -> torch.Tensor:
+        """Return a zero receive while retaining every input edge needed for a collective backward.
+
+        A rank can receive a non-empty transport buffer whose per-expert counts are all zero. Keep the input edge
+        for normal or trainable-expert forwards and the routing-weight edge when the hidden input and expert banks
+        are frozen; otherwise that rank would skip dispatch backward while its peers enter it.
+        """
+        output = torch.zeros((tokens.shape[0], tokens.shape[-1]), device=tokens.device, dtype=output_dtype)
+        if tokens.requires_grad:
+            output = output + tokens[:0].sum().to(output_dtype)
+        if weights.requires_grad:
+            output = output + weights[:0].sum().to(output_dtype)
         return output
 
     def _expert_forward(self, idx: int, x: torch.Tensor) -> torch.Tensor:
