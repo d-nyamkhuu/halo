@@ -17,9 +17,10 @@ from torch import nn
 from transformers.activations import ReLUSquaredActivation
 
 from halo.kernels.gated_rms_norm import gated_rms_norm, warm_gated_rms_norm_kernels
-from halo.kernels.mamba2_chunk_scan import mamba2_chunk_scan, warm_chunk_scan_kernels
+from halo.kernels.mamba2_chunk_scan import diag_tile_bytes, mamba2_chunk_scan, warm_chunk_scan_kernels
 from halo.kernels.mamba_inputs import mamba_conv_scan_inputs, mamba_time_step
 from halo.kernels.squared_relu import squared_relu
+from halo.log import report_backend
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -288,6 +289,7 @@ def _supports_conv_scan_inputs(mixer, hidden, mask):
 def _conv_scan_training(mixer, hidden, mask, seq_idx):
     if seq_idx is not None and seq_idx.shape != hidden.shape[:2]:
         raise ValueError("seq_idx must match the scan batch and sequence dimensions")
+    report_backend("mamba", "conv_scan_training", diag_tile=f"{diag_tile_bytes(hidden) // (1024 * 1024)}MiB")
     starts = None if seq_idx is None else _row_starts(seq_idx)
     projected = mixer.in_proj(nemotron_modeling.apply_mask_to_padding_states(hidden, mask))
     gate, y, steps = mamba_conv_scan_inputs(

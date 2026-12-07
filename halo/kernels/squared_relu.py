@@ -12,6 +12,7 @@ import triton
 import triton.language as tl
 
 from halo.env import env_flag
+from halo.log import report_backend
 
 # Elements per program.
 _BLOCK = 2048
@@ -85,6 +86,9 @@ def squared_relu_enabled() -> bool:
 @torch.compiler.disable
 def squared_relu(x: torch.Tensor) -> torch.Tensor:
     """``relu(x) ** 2`` in ``x``'s dtype, differentiable. The saved input is ``x`` itself."""
-    if (x.is_cuda or os.environ.get("TRITON_INTERPRET") == "1") and squared_relu_enabled():
+    enabled = squared_relu_enabled()
+    if x.is_cuda:
+        report_backend("squared_relu", "triton" if enabled else "eager")
+    if (x.is_cuda or os.environ.get("TRITON_INTERPRET") == "1") and enabled:
         return _SquaredReLU.apply(x)
     return F.relu(x).square()

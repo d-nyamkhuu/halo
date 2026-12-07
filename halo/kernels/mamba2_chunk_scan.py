@@ -49,6 +49,21 @@ def _adaptive_diag_tile_bytes(device_index: int) -> int:
     return l2_tile
 
 
+def diag_tile_bytes(x: torch.Tensor) -> int:
+    """Effective diagonal score tile budget in bytes for ``x``'s device."""
+    diag_mb = env_non_negative_int("HALO_MAMBA_DIAG_TILE_MB", 0)
+    if diag_mb > 0:
+        return diag_mb * 1024 * 1024
+    if (
+        x.is_cuda
+        and _DIAG_TILE_BYTES == _DEFAULT_DIAG_TILE_BYTES
+        and env_flag("HALO_MAMBA_DIAG_ADAPTIVE", default=True)
+    ):
+        dev_idx = torch.cuda.current_device() if x.device.index is None else x.device.index
+        return _adaptive_diag_tile_bytes(dev_idx)
+    return _DIAG_TILE_BYTES
+
+
 # Integers that change with batch size, length or tile position, held unspecialized so one compile serves every step.
 _LENGTH_ARGUMENTS = ["seqlen", "n_chunks", "stride_xb"]
 _GROUP_PACK_ARGUMENTS = ["seqlen", "n_chunks", "stride_b", "stride_t", "stride_g"]
@@ -471,20 +486,9 @@ class _Layout:
         self.block_n = max(16, triton.next_power_of_2(self.state))
         self.bmm_dtype = gemm_dtype(x) if x.dtype == b.dtype == c.dtype else torch.float32
         chunk_score_bytes = self.heads * chunk_size * chunk_size * 4
-        diag_mb = env_non_negative_int("HALO_MAMBA_DIAG_TILE_MB", 0)
-        if diag_mb > 0:
-            diag_tile_bytes = diag_mb * 1024 * 1024
-        elif (
-            x.is_cuda
-            and _DIAG_TILE_BYTES == _DEFAULT_DIAG_TILE_BYTES
-            and env_flag("HALO_MAMBA_DIAG_ADAPTIVE", default=True)
-        ):
-            dev_idx = torch.cuda.current_device() if x.device.index is None else x.device.index
-            diag_tile_bytes = _adaptive_diag_tile_bytes(dev_idx)
-        else:
-            diag_tile_bytes = _DIAG_TILE_BYTES
-        self.diag_tile_bytes = diag_tile_bytes
-        self.tile_chunks = max(1, min(self.total_chunks, diag_tile_bytes // max(1, chunk_score_bytes)))
+        tile_bytes = diag_tile_bytes(x)
+        self.diag_tile_bytes = tile_bytes
+        self.tile_chunks = max(1, min(self.total_chunks, tile_bytes // max(1, chunk_score_bytes)))
         self.diag_constexprs = {
             "HEADS": self.heads,
             "CHUNK": chunk_size,

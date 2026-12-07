@@ -91,8 +91,11 @@ def test_empty_tensor_guards_and_cpu_fallback(monkeypatch):
     assert squared_relu_enabled() is True
     monkeypatch.setenv("HALO_SQUARED_RELU", "0")
     assert squared_relu_enabled() is False
+    reported: list[tuple[str, str]] = []
+    monkeypatch.setattr("halo.kernels.squared_relu.report_backend", lambda c, ch, **_k: reported.append((c, ch)))
     monkeypatch.setattr(_SquaredReLU, "apply", lambda *_a, **_k: pytest.fail("kill-switch bypassed"))
     assert torch.allclose(squared_relu(x.as_subclass(_ReportsCuda)), torch.tensor([0.0, 0.0, 9.0]))
+    assert reported == [("squared_relu", "eager")]
 
 
 if __name__ == "__main__":

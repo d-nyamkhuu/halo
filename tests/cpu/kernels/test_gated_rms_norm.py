@@ -66,5 +66,14 @@ def test_on_cuda_the_mixers_norm_runs_the_kernel(monkeypatch):
     assert calls == [(1e-3, 4)]
 
 
+def test_gated_rms_norm_reports_backend_on_cuda(monkeypatch):
+    reported: list[tuple[str, str]] = []
+    monkeypatch.setattr("halo.kernels.gated_rms_norm.report_backend", lambda c, ch, **_k: reported.append((c, ch)))
+    monkeypatch.setattr("halo.kernels.gated_rms_norm._GatedRMSNorm.apply", lambda x, *_a: x)
+    gated_rms_norm(torch.zeros(1, 8).as_subclass(_ReportsCuda), torch.zeros(1, 8), torch.ones(8), 1e-5, 4)
+    gated_rms_norm(torch.zeros(1, 8), torch.zeros(1, 8), torch.ones(8), 1e-5, 4)
+    assert reported == [("gated_rms_norm", "triton")]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

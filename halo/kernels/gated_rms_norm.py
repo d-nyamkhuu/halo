@@ -9,6 +9,8 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.log import report_backend
+
 # Rows per backward program: each sums its rows' weight gradient into one partial, which torch adds.
 _ROWS_PER_PROGRAM = 64
 
@@ -128,6 +130,8 @@ def gated_rms_norm(
             f"gated_rms_norm takes x and gate of one shape and a weight over x's last dimension, split in whole groups: "
             f"x {tuple(x.shape)}, gate {tuple(gate.shape)}, weight {tuple(weight.shape)}, group_size {group_size}"
         )
+    if x.is_cuda:
+        report_backend("gated_rms_norm", "triton")
     return _GatedRMSNorm.apply(x, gate, weight, eps, group_size)
 
 
