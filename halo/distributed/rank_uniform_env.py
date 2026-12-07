@@ -24,7 +24,11 @@ from halo.kernels.gradient_norm import fused_grad_norm_enabled
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
-from halo.models.gradient_checkpointing_plan import auto_gc_fractional_setting, auto_gc_plan_enabled
+from halo.models.gradient_checkpointing_plan import (
+    auto_gc_fractional_setting,
+    auto_gc_per_layer_enabled,
+    auto_gc_plan_enabled,
+)
 from halo.optimizers import adamw_bf16
 from halo.runtime.consensus import reject_divergent_settings
 from halo.runtime.manual_gc import manual_gc_enabled, manual_gc_interval
@@ -68,6 +72,7 @@ def rank_uniform_settings() -> dict[str, object]:
             adamw_bf16, "adamw_hybrid_batch_enabled", "HALO_ADAMW_HYBRID_BATCH", True
         ),
         "HALO_AUTO_GC_PLAN": auto_gc_plan_enabled(),
+        "HALO_AUTO_GC_PER_LAYER": auto_gc_per_layer_enabled(),
         "HALO_AUTO_GC_FRACTIONAL": auto_gc_fractional_setting(),
         "HALO_MANUAL_GC": manual_gc_enabled(),
         "HALO_MANUAL_GC_INTERVAL": manual_gc_interval(),

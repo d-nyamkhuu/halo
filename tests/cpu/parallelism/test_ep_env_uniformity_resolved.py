@@ -188,6 +188,7 @@ def test_core_all_flags_are_rank_uniform_and_catch_divergence(monkeypatch):
         "HALO_ADAMW_UNMASKED_INTERIOR": ("1", "0"),
         "HALO_ADAMW_HYBRID_BATCH": ("1", "0"),
         "HALO_AUTO_GC_PLAN": ("1", "0"),
+        "HALO_AUTO_GC_PER_LAYER": ("1", "0"),
         "HALO_MANUAL_GC": ("1", "0"),
         "HALO_MANUAL_GC_INTERVAL": ("50", "10"),
     }
