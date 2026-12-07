@@ -90,6 +90,10 @@ DeepSeek-V4 and the towers that scale queries by position (Mistral 4, Ministral 
 
 The default path materializes `[B, T_completion, vocab]` logits, the memory peak on wide vocabularies with long completions (twice per micro-batch where the reference is scored live). `use_chunked_grpo_logprobs: true` computes the same log-probs from `last_hidden_state` with a vocab-chunked softmax. CP always takes this path, as do the [row-position families](#row-positions). Limits: [Chunked log-probs](../async-grpo/performance.md#chunked-log-probs).
 
+### Packed scoring
+
+A micro-batch of several rows is scored as one flattened `[1, N]` forward when the policy's attention keeps packed rows apart (FlashAttention 2, 3 or 4, FA4 also with live sinks, and sequence mixers with segment markers): each row's positions restart at 0 and the flash backends get `cu_seq_lens`, so a row scores as it does alone, without padding and with one expert dispatch per layer instead of one per row. Both the full-logits path (only the real completion positions are projected) and the chunked path pack. The batches, their order and the loss are unchanged. `HALO_OFFLINE_GRPO_PACK=0` keeps padded scoring; CP and PP never pack ([Configuration reference](../../reference/configuration-reference.md#environment-variables)).
+
 ### MoE balancing
 
 `moe_balancing: aux_loss` warns and does nothing (a policy-gradient loss adds no router aux term), or raises at construction with `output_router_logits` on and a positive `router_aux_loss_coef`. `bias_update` works on a family whose bias exports ([Callbacks](../callbacks.md#balancingbiascallback)). The recipes set `none`.

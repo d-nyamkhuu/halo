@@ -21,12 +21,19 @@ def async_completion_log_enabled() -> bool:
     return env_flag("HALO_GRPO_ASYNC_COMPLETION_LOG", default=True)
 
 
+def offline_grpo_pack_enabled() -> bool:
+    """``HALO_OFFLINE_GRPO_PACK`` (default on): score a multi-row offline GRPO micro-batch as one ``[1, N]`` varlen
+    forward where the attention keeps the packed rows apart."""
+    return env_flag("HALO_OFFLINE_GRPO_PACK", default=True)
+
+
 def rl_uniform_settings() -> dict[str, object]:
     """The switches that change a rank's collectives, as resolved values."""
     return {
         "HALO_GRPO_ROLLOUT_PREFETCH": rollout_prefetch_enabled(),
         "HALO_GRPO_AUTO_LOSS_FORWARD": auto_loss_forward_enabled(),
         "HALO_WEIGHT_SYNC_STREAM": weight_sync_stream_enabled(),
+        "HALO_OFFLINE_GRPO_PACK": offline_grpo_pack_enabled(),
     }
 
 
