@@ -1,7 +1,8 @@
-"""The ``inkling2_relative_flex`` attention: Inkling 2's attention layers on compiled FlexAttention, the relative
-logits read per score at their compact ``[batch, heads, q_len, rel_extent]`` size, the sinks applied from the softmax
-normalizer, and causality, the sliding window, padding and packed documents in one block mask per row and forward. A
-KV-cache decode step runs the eager attention."""
+"""The ``inkling2_relative_flex`` attention: Inkling 2's attention layers on Triton factored relative-bias FlashAttention
+(when supported and enabled via ``HALO_INKLING2_TRITON_ATTN``) with base compiled block-sparse FlexAttention as the
+fallback. The relative logits are read per score at their compact size, sinks are applied from the softmax normalizer,
+and causality, the sliding window, padding and packed documents are enforced without building a dense ``[q_len, kv_len]``
+bias or score plane. A KV-cache decode step runs the eager attention."""
 
 from __future__ import annotations
 
@@ -15,13 +16,21 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.kernels.inkling2_relative_attention import (
+    inkling2_relative_attention_factored,
+    supports_inkling2_relative_triton,
+    warm_inkling2_relative_triton_kernels,
+)
+from halo.log import report_backend
+
 logger = logging.getLogger(__name__)
 
 INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
 
-# Set on the forward's ``position_ids``, so every layer and the checkpoint recompute share the masks and they are freed
-# with the forward.
+# Set on the forward's ``position_ids``, so every layer and the checkpoint recompute share the masks/bounds and they are
+# freed with the forward.
 _BLOCK_MASKS_ATTR = "_inkling2_relative_flex_block_masks"
+_TRITON_BOUNDS_ATTR = "_halo_inkling2_triton_bounds"
 
 # Inkling-2-Mini's are transformers' copies of Inkling 2's, classes of their own.
 _ATTENTION_CLASSES = (
@@ -49,6 +58,19 @@ _compiled_flex = torch.compile(flex_attention, dynamic=True)
 _compiled_block_mask = torch.compile(create_block_mask, dynamic=True)
 
 
+class RelativeLogits(NamedTuple):
+    """Projected relative logits in the linear layer's token-major layout ``[B, L, H, rel_extent]``."""
+
+    values: torch.Tensor
+
+
+class FactoredRelativeLogits(NamedTuple):
+    """Unmaterialized ``(relative_states, proj)`` whose product is ``[B, L, H, rel_extent]``."""
+
+    relative_states: torch.Tensor
+    proj: torch.Tensor
+
+
 class _WarmupCall(NamedTuple):
     """What the compiled kernel's guards key on."""
 
@@ -67,6 +89,25 @@ def _first_keys(position_ids: torch.Tensor, window: int | None, batch: int, leng
     if window is not None:
         first = torch.maximum(first, index - (window - 1))
     return first
+
+
+def _triton_bounds(
+    position_ids: torch.Tensor, padding_mask: torch.Tensor | None, window: int | None, batch: int, length: int
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Cached ``(first, valid)`` int32 bounds on ``position_ids`` for the Triton kernel across layers and recompute."""
+    cache = getattr(position_ids, _TRITON_BOUNDS_ATTR, None)
+    if cache is None:
+        cache = {}
+        setattr(position_ids, _TRITON_BOUNDS_ATTR, cache)
+    key = (window, batch, length)
+    entry = cache.get(key)
+    if entry is not None and entry[0] is padding_mask:
+        return entry[1]
+    first = _first_keys(position_ids, window, batch, length).contiguous()
+    valid = None if padding_mask is None else padding_mask.bool().to(torch.int32).expand(batch, length).contiguous()
+    bounds = (first, valid)
+    cache[key] = (padding_mask, bounds)
+    return bounds
 
 
 def _row_block_mask(first: torch.Tensor, valid: torch.Tensor) -> BlockMask:
@@ -143,18 +184,18 @@ def inkling2_relative_flex_attention(
     scaling: float,
     dropout: float = 0.0,
     sliding_window: int | None = None,
-    position_bias: torch.Tensor | None = None,
+    position_bias: torch.Tensor | RelativeLogits | FactoredRelativeLogits | None = None,
     sinks: torch.Tensor | None = None,
     position_ids: torch.Tensor | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
-    """``query`` ``[B, H, Q, D]``, ``key``/``value`` ``[B, KV, Q, D]``, ``position_bias`` the compact
-    ``[B, H, Q, rel_extent]`` logits, ``sinks`` ``[B, H, Q, 1]``, ``attention_mask`` the 2D padding mask or None.
+    """``query`` ``[B, H, Q, D]``, ``key``/``value`` ``[B, KV, Q, D]``, ``position_bias`` compact
+    ``[B, H, Q, rel_extent]`` logits, token-major :class:`RelativeLogits`, or :class:`FactoredRelativeLogits`,
+    ``sinks`` ``[B, H, Q, 1]``, ``attention_mask`` the 2D padding mask or None.
 
-    The ``score_mod`` adds the bias entry at each score's distance, none at or past ``rel_extent``, so no
-    ``[q_len, kv_len]`` bias or score plane is built. The sink column, logit ``sink`` and value zero, takes the share
-    ``exp(sink) / (exp(lse) + exp(sink))`` of the softmax mass, so the output is the sink-free attention scaled by
-    ``sigmoid(lse - sink)``.
+    When ``position_bias`` is :class:`FactoredRelativeLogits` and Triton is supported and enabled, dispatches directly
+    to the fused Triton relative-bias FlashAttention kernel without building a block mask or dense ``[B, L, H, E]``
+    bias activation. Otherwise falls back to base per-row FlexAttention.
 
     A KV-cache decode step (fewer queries than keys) arrives with the eager mask and the dense relative bias, and runs
     the eager attention. So does the composite's vision tower, whose config carries the same implementation name and
@@ -183,16 +224,47 @@ def inkling2_relative_flex_attention(
             f"{INKLING2_RELATIVE_FLEX} serves Inkling 2's text attention layers, which pass both a relative bias and "
             f"sinks; this call passes one of them."
         )
+    if position_ids is None:
+        position_ids = torch.arange(length, device=query.device).unsqueeze(0)
+    if attention_mask is not None and attention_mask.dim() != 2:
+        raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
+    if isinstance(position_bias, FactoredRelativeLogits) and supports_inkling2_relative_triton(query):
+        if position_bias.relative_states.ndim != 4 or position_bias.relative_states.shape[:3] != (
+            batch,
+            length,
+            query.shape[1],
+        ):
+            raise ValueError(
+                f"{INKLING2_RELATIVE_FLEX} received incompatible factored relative states "
+                f"{tuple(position_bias.relative_states.shape)}."
+            )
+        report_backend("attention", "inkling2_triton", factored=1)
+        first, valid = _triton_bounds(position_ids, attention_mask, sliding_window, batch, length)
+        with torch.autocast(query.device.type, enabled=False):
+            out = inkling2_relative_attention_factored(
+                query,
+                key,
+                value,
+                position_bias.relative_states,
+                position_bias.proj,
+                sinks,
+                first,
+                valid,
+                scaling=scaling,
+                sliding_window=sliding_window,
+            )
+        return out, None
+    if isinstance(position_bias, FactoredRelativeLogits):
+        position_bias = (position_bias.relative_states @ position_bias.proj).transpose(1, 2)
+    elif isinstance(position_bias, RelativeLogits):
+        position_bias = position_bias.values.transpose(1, 2)
     extent = position_bias.shape[-1]
     if position_bias.shape != (batch, query.shape[1], length, extent):
         raise ValueError(
             f"{INKLING2_RELATIVE_FLEX} reads the compact [batch, heads, q_len, rel_extent] relative logits, got "
             f"{tuple(position_bias.shape)}: the relative-logits patch is not active on this layer."
         )
-    if position_ids is None:
-        position_ids = torch.arange(length, device=query.device).unsqueeze(0)
-    if attention_mask is not None and attention_mask.dim() != 2:
-        raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
+    report_backend("attention", "inkling2_flex")
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
@@ -213,11 +285,17 @@ def inkling2_relative_flex_attention(
     outputs, normalizers = [], []
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
         for row, block_mask in enumerate(block_masks):
+            row_bias = position_bias[row : row + 1]
+            # AOTAutograd can lose the gradient of a view captured by score_mod.
+            if records_grad and row_bias._base is not None:
+                row_bias = row_bias.clone(memory_format=torch.contiguous_format)
+            else:
+                row_bias = row_bias.contiguous()
             out, aux = _compiled_flex(
                 query[row : row + 1],
                 key[row : row + 1],
                 value[row : row + 1],
-                score_mod=_relative_score_mod(position_bias[row : row + 1]),
+                score_mod=_relative_score_mod(row_bias),
                 block_mask=block_mask,
                 scale=scaling,
                 enable_gqa=key.shape[1] != query.shape[1],
@@ -239,8 +317,8 @@ def register_inkling2_relative_flex() -> str:
         ALL_ATTENTION_FUNCTIONS.register(INKLING2_RELATIVE_FLEX, inkling2_relative_flex_attention)
         ALL_MASK_ATTENTION_FUNCTIONS.register(INKLING2_RELATIVE_FLEX, inkling2_relative_flex_mask)
         logger.info(
-            f"Registered attention '{INKLING2_RELATIVE_FLEX}': Inkling 2's relative logits and sinks on compiled "
-            "block-sparse FlexAttention."
+            f"Registered attention '{INKLING2_RELATIVE_FLEX}': Inkling 2's relative logits and sinks on Triton "
+            "FlashAttention with FlexAttention fallback."
         )
     return INKLING2_RELATIVE_FLEX
 
@@ -262,14 +340,20 @@ def _warmup_calls(model: torch.nn.Module) -> set[_WarmupCall]:
 def warm_inkling2_relative_flex_kernels(
     model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
 ) -> None:
-    """Compile the block-mask graph and, per attention signature of the model, the training and forward-only graphs,
-    so no rank compiles one mid-run. Rank-local; the caller fences it."""
+    """Compile the active Triton or FlexAttention kernels per attention signature of the model, so no rank compiles
+    mid-run. Rank-local; the caller fences it."""
     calls = _warmup_calls(model)
     if not calls:
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
     for call in sorted(calls, key=str):
+        probe = torch.empty((1, 1, 1, call.head_dim), dtype=dtype, device=device)
+        if supports_inkling2_relative_triton(probe):
+            warm_inkling2_relative_triton_kernels(
+                call.heads, call.kv_heads, call.head_dim, call.extent, call.scaling, dtype=dtype, device=device
+            )
+            continue
         span = max(call.extent, _TILE)
         seq = 2 * span + 3  # past the relative extent (a sliding layer's window), off the tile edge; two documents
         position_ids = torch.cat([torch.arange(span), torch.arange(seq - span)]).to(device).unsqueeze(0)
@@ -293,6 +377,5 @@ def warm_inkling2_relative_flex_kernels(
             if records_grad:
                 out.sum().backward()
     logger.info(
-        f"Compiled the {INKLING2_RELATIVE_FLEX} FlexAttention kernels of {len(calls)} call(s) (training and "
-        "forward-only)"
+        f"Compiled the {INKLING2_RELATIVE_FLEX} attention kernels of {len(calls)} call(s) (training and forward-only)"
     )

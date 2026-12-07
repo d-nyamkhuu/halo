@@ -5,10 +5,11 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBankMixin
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.fp32_matmul import linear_fp32
+from halo.kernels.fused_glu import GluCombine, verify_glu_combine
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 
 
@@ -25,16 +26,17 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
     _OPTIONAL_ROUTING_KNOBS = ("n_group", "num_group", "topk_group", "norm_topk_prob")
 
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
-        """In fp32, as the upstream router; the weight is upcast too, since a loader may have cast it to the run
-        dtype."""
-        with torch.amp.autocast("cuda", enabled=False):
-            return F.linear(self._router_input(flat).float(), self.gate.weight.float())
+        """In fp32, as the upstream router; retain bf16 inputs for backward via ``linear_fp32``."""
+        return linear_fp32(flat, self.gate.weight)
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
-        """``Inkling2SoftcappedSwiGLU(gate, up)`` is the whole combine. The latch takes the bound ``forward``: assigning
-        the module would register it as a submodule and leave the class-level ``None`` latch in place."""
-        self.act_fn = experts.act_fn
-        self._fused_glu_mul = experts.act_fn.forward
+        """``Inkling2SoftcappedSwiGLU(gate, up)`` is the whole combine, latched as the fused softcapped kernel at the
+        module's two caps once its eager form matches the module bit for bit."""
+        act_fn = experts.act_fn
+        combine = GluCombine.softcapped_silu(act_fn.gate_softcap.softcap, act_fn.up_softcap.softcap)
+        verify_glu_combine(act_fn, combine)
+        self.act_fn = act_fn
+        self._fused_glu_mul = combine
 
 
 class EPInkling2LoopMoELayer(EPInkling2MoELayer):
