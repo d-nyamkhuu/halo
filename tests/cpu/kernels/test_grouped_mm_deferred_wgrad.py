@@ -4,6 +4,8 @@ import pytest
 import torch
 from torch.utils.checkpoint import checkpoint
 
+from halo.distributed.expert_parallel.moe_layer.compute import ep_wgrad_overlap_enabled
+from halo.distributed.rank_uniform_env import rank_uniform_settings
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.grouped_mm import grouped_mm
 from halo.kernels.grouped_mm_split import grouped_mm_split_backward
@@ -141,6 +143,16 @@ def test_split_edge_grouped_layout_matches_synchronous_path():
 
     torch.testing.assert_close(x.grad, reference_x.grad)
     torch.testing.assert_close(weight.grad, reference_weight.grad)
+
+
+def test_ep_wgrad_overlap_kill_switch_and_rank_uniform(monkeypatch):
+    monkeypatch.delenv("HALO_EP_WGRAD_OVERLAP", raising=False)
+    assert ep_wgrad_overlap_enabled() is True
+    assert rank_uniform_settings()["HALO_EP_WGRAD_OVERLAP"] is True
+
+    monkeypatch.setenv("HALO_EP_WGRAD_OVERLAP", "0")
+    assert ep_wgrad_overlap_enabled() is False
+    assert rank_uniform_settings()["HALO_EP_WGRAD_OVERLAP"] is False
 
 
 if __name__ == "__main__":

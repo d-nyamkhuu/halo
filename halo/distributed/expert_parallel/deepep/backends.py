@@ -32,7 +32,9 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
-from halo.log import warn_once
+from halo.kernels.ep_wire_pad import fuse_wire_padding, wire_padded_rows
+from halo.log import report_backend, warn_once
+from halo.runtime.collectives import gloo_group_for
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
 
@@ -61,6 +63,14 @@ def deep_ep_available() -> bool:
     except (ImportError, OSError):
         return False
     return True
+
+
+def _internode_fallback_num_sms() -> int:
+    """Even SM count fallback (~1/6 of device SMs, clamped to [4, 32]) when DeepEP hits ZeroDivisionError."""
+    if not torch.cuda.is_available():
+        return DEEPEP_DEFAULT_INTERNODE_NUM_SMS
+    num_sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    return max(4, min(32, (num_sms // 6) & ~1))
 
 
 def _destroy(buffers: list) -> None:
@@ -257,6 +267,11 @@ class DeepEPBackend(ABC):
     def combine_backward(self, grad_combined_x, handle):
         """A combine's backward, a dispatch reusing the routing layout ``handle`` carries → ``grad_x``."""
 
+    def can_pad_strided(self, t: torch.Tensor) -> bool:
+        """Whether :meth:`dispatch_forward` / :meth:`combine_forward` can copy a non-contiguous row-major ``t``
+        directly into a padded wire buffer without an extra ``.contiguous()`` materialization."""
+        return False
+
     def destroy(self, *, free_buffer: bool) -> None:
         arena, self._arena = self._arena, None
         if arena is not None:
@@ -323,6 +338,30 @@ class _ElasticBackend(DeepEPBackend):
                     f"HALO_EP_CAPACITY_DEDUP=0 to size every layer with its own all-reduce."
                 )
             return cached
+        prefetched = capacity_scope.consume_prefetch(gid, num_tokens) if EP_CAPACITY_DEDUP else None
+        if prefetched is not None:
+            needed = ep_dispatch_capacity(prefetched)
+            capacity_scope.store(d.dispatch_group, gid, num_topk, needed)
+            return needed
+        gloo = gloo_group_for(d.dispatch_group)
+        if gloo is not None:
+            expected = capacity_scope.forward_input_tokens
+            can_arm = EP_CAPACITY_DEDUP and expected > 0 and not capacity_scope.forward_has_vision
+            cap = torch.tensor(
+                [num_tokens, 0 if (can_arm and expected == num_tokens) else 1],
+                device="cpu",
+                dtype=torch.int64,
+            )
+            dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=gloo)
+            max_tokens = int(cap[0].item())
+            needed = ep_dispatch_capacity(max_tokens)
+            # M7: cache capacity only when prefetch is armed rank-uniformly (so every rank agreed
+            # input_ids.numel() bounds every MoE layer in this forward); otherwise every layer runs
+            # its own Gloo MAX all-reduce with no cache.
+            if can_arm and int(cap[1].item()) == 0:
+                capacity_scope.arm_prefetch(d.dispatch_group, gid, gloo)
+                capacity_scope.store(d.dispatch_group, gid, num_topk, needed)
+            return needed
         cap = torch.tensor([num_tokens], device="cuda", dtype=torch.int64)
         dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
         needed = ep_dispatch_capacity(int(cap.item()))
@@ -336,12 +375,14 @@ class _ElasticBackend(DeepEPBackend):
         try:
             return self.buffer.get_theoretical_num_sms(self._d.num_experts, num_topk)
         except ZeroDivisionError:
-            # Seen on some cross-NVLink-domain Blackwell topologies.
+            # Seen on some cross-NVLink-domain Blackwell topologies. Derive an even SM count from the device SM count
+            # (~1/6 of SMs, clamped to [4, 32]: 22 on 132-SM H100/H200, 24 on 148-SM B200/B300, 30 on 188-SM SM120).
+            fallback = _internode_fallback_num_sms()
             logger.warning(
                 "DeepEP get_theoretical_num_sms hit a zero-division on this inter-node topology; "
-                f"falling back to num_sms={DEEPEP_DEFAULT_INTERNODE_NUM_SMS} (override with HALO_DEEPEP_NUM_SMS)."
+                f"falling back to num_sms={fallback} (override with HALO_DEEPEP_NUM_SMS)."
             )
-            return DEEPEP_DEFAULT_INTERNODE_NUM_SMS
+            return fallback
 
     def _log_built(self, capacity: int, deterministic: bool) -> None:
         d = self._d
@@ -356,6 +397,7 @@ class _ElasticBackend(DeepEPBackend):
             f"{pad_info}, num_max_tokens_per_rank={capacity}, num_sms={self._resolved_num_sms}{tp_info}"
             f"{det_info}"
         )
+        report_backend("deepep", "elastic", ep_size=d.ep_size, num_sms=self._resolved_num_sms)
 
     def dispatch_forward(self, x, topk_idx, topk_weights):
         recv_x, recv_topk_idx, recv_topk_weights, handle, _ = self.buffer.dispatch(
@@ -392,10 +434,16 @@ class _ElasticBackend(DeepEPBackend):
         )
         return self._slice(grad_x)
 
+    def can_pad_strided(self, t: torch.Tensor) -> bool:
+        return self._needs_pad and t.ndim == 2 and t.stride(1) == 1 and fuse_wire_padding(t.device, t.dtype)
+
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
         """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
         if not self._needs_pad:
             return t
+        if t.ndim == 2 and fuse_wire_padding(t.device, t.dtype):
+            report_backend("wire_pad", "fused", width=f"{self._d.hidden_dim}->{self._padded_hidden}")
+            return wire_padded_rows(t, self._padded_hidden)
         hidden = self._d.hidden_dim
         out = t.new_empty((*t.shape[:-1], self._padded_hidden))
         out[..., :hidden].copy_(t)

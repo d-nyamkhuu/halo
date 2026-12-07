@@ -10,7 +10,9 @@ import torch.nn as nn
 from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
-from halo.env import env_pinned
+from halo.distributed.expert_parallel.deepep.capacity import padded_wire_hidden
+from halo.env import env_flag, env_pinned
+from halo.kernels.ep_wire_pad import fuse_wire_padding, wire_padded_rows
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
@@ -25,6 +27,7 @@ from halo.kernels.moe_route_sort import (
     warm_route_sort_kernels,
 )
 from halo.kernels.quack_grouped_mm import needs_sm90_dynamic_warmup
+from halo.log import report_backend
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -33,6 +36,11 @@ logger = logging.getLogger(__name__)
 # Tokens the expert-kernel warmup runs. The kernels do not specialize on their row count
 # (``do_not_specialize``), so one count compiles the binary every dispatch size runs.
 _WARMUP_TOKENS = 16
+
+
+def ep_wgrad_overlap_enabled() -> bool:
+    """Whether EP>1 grouped-GEMM weight gradients run on the overlapped side stream (default on)."""
+    return env_flag("HALO_EP_WGRAD_OVERLAP", True)
 
 
 class EPExpertComputeMixin:
@@ -186,6 +194,8 @@ class EPExpertComputeMixin:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
             if dispatched:
+                if fuse_wire_padding(device, dtype) and padded_wire_hidden(hidden) != hidden:
+                    wire_padded_rows(torch.zeros((1, hidden), device=device, dtype=dtype), padded_wire_hidden(hidden))
                 with torch.no_grad():
                     self._warm_expert_activation(torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype))
         if is_cuda:
@@ -347,12 +357,16 @@ class EPExpertComputeMixin:
     ) -> torch.Tensor:
         """Grouped GEMM at this layer's quantization format; ``lowp=False`` keeps bf16 (the LoRA adapters).
         Expert biases go through ``MoEExpertBiasGather``, never a fused bias."""
+        overlap_wgrad = self.ep_size > 1 and self.expert_tp_size == 1 and ep_wgrad_overlap_enabled()
+        if self.ep_size > 1 and self.expert_tp_size == 1:
+            report_backend("wgrad_overlap", "on" if overlap_wgrad else "off")
         return expert_gemm(
             mat_a,
             mat_b,
             offs=offs,
             lowp=self._lowp if lowp else None,
             weight_cacheable=self._lowp_weight_cacheable,
+            overlap_weight_grad=overlap_wgrad,
             ep_size=self.ep_size,
         )
 

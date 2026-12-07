@@ -15,7 +15,7 @@ from halo.distributed.fsdp import (
     fsdp2_param_groups,
     reject_unfinished_fsdp2_backward,
 )
-from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
+from halo.distributed.grad_reduce import agree_grad_presence, flush_async_grad_reduces, reduce_grads_bucketed
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
 from halo.kernels.gradient_norm import fused_normalize_expert_grads_
@@ -98,6 +98,7 @@ class GradientSyncMixin:
         """COLLECTIVE where a group reduces. Complete the post-backward FSDP2's hooks left undone, then refuse one still
         undone, before the clip. Groups come off the model the step ran, which an accelerate launch wraps only in
         ``train()``."""
+        flush_async_grad_reduces()
         cached_model, groups = getattr(self, "_fsdp2_groups_of", (None, None))
         if cached_model is not model:
             groups = fsdp2_param_groups(model)
@@ -161,6 +162,7 @@ class GradientSyncMixin:
         """COLLECTIVE, once per optimizer step. Deferred because in-backward hooks would race the EP group's DeepEP
         combine, re-fire per microbatch (PP), or re-fire per nested backward of a reentrant recompute, which the expert
         divide cannot absorb."""
+        flush_async_grad_reduces()
         ep_cfg = require_ep_config(self._ep_config)
         if not ep_cfg.runs_post_backward_sweep:
             return

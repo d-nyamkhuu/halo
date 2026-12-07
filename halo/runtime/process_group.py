@@ -9,6 +9,7 @@ import torch.distributed as dist
 from torch.distributed import distributed_c10d as c10d
 
 from halo.env import nccl_timeout
+from halo.runtime.collectives import init_companion_groups
 from halo.runtime.filesystem import resolve_shared_filesystem_consensus
 from halo.runtime.ranks import (
     get_local_rank,
@@ -82,6 +83,7 @@ def init_distributed(backend: str = "nccl") -> bool:
     world = launcher_global_world_size()
     if has_process_group():
         _apply_default_pg_timeout(timeout)
+        init_companion_groups(timeout)
         resolve_shared_filesystem_consensus()
         return False
     rank = launcher_global_rank()
@@ -117,6 +119,7 @@ def init_distributed(backend: str = "nccl") -> bool:
 
     dist.init_process_group(**kwargs)
     _apply_default_pg_timeout(timeout)
+    init_companion_groups(timeout)
     resolve_shared_filesystem_consensus()
     if is_global_main_process():
         logger.info("Initialized distributed: backend=%s timeout=%s world_size=%d", backend, kwargs["timeout"], world)

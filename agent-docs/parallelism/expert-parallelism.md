@@ -322,6 +322,11 @@ squared expert gradient norm; the TP shard norms are batch-`all_reduce(SUM)`ed v
 the expert norms are `all_reduce(SUM)`ed over the expert-TP group, then over the dispatch group; the
 total is `sqrt(expert² + non_expert² + tp_shard²)`. Replicas
 across EP groups need no reduce: the clip runs the deferred sweep first, which leaves them identical.
+For a single EP group, the sweep divides each expert gradient in place before the norm; on CUDA it can
+accumulate that normalized gradient's FP32 norm in the same pass for contiguous BF16/FP32 shards with a
+power-of-two divisor. This preserves the storage rounding written to `.grad`, so callbacks, norm code and
+optimizer pre-hooks all observe the normalized values. Other divisors, layouts and cross-replica sweeps use
+the existing divide or collective path.
 The [striped checkpoint save](../reference/checkpoints.md) relies on it: its writers take layers from different EP groups, so a
 change to the sweep's cadence that leaves the groups unequal at a save writes a mixed checkpoint.
 
@@ -444,8 +449,8 @@ which follow the routing; the small tile serves 128 rows or fewer
 ([Grouped GEMM](../optimization/grouped-gemm.md#tile-selection)). So the same pass runs the layer's own expert FFN, forward and backward, at one row per local expert and at 129 (`_warm_expert_gemm`), with the
 expert adapters on even when that first forward has them off. Its backward takes the gradients of the expert
 parameters as well as the tokens', so it also runs the expert-bias gather's backward, which sits off the tokens'
-path: the one-hot GEMM ([Grouped GEMM](../optimization/grouped-gemm.md#the-duplicate-index-gather-trap)), at those two
-receive sizes ([Limitations](#limitations)). Under `lowp_backend: native` with `lowp_backward_precision: fp8` the pass
+path: the segmented bias reduction ([Grouped GEMM](../optimization/grouped-gemm.md#the-duplicate-index-gather-trap)), at those two
+receive sizes. Under `lowp_backend: native` with `lowp_backward_precision: fp8` the pass
 also warms DeepGEMM's weight-gradient kernel for each trainable expert bank (`warm_fp8_wgrad`).
 
 The warm-up's inputs are zeros, and its backward runs under identity saved-tensor hooks. The expert FFN's

@@ -585,6 +585,7 @@ def test_cpu_warmup_does_not_latch_cuda_expert_warmup(monkeypatch):
     monkeypatch.setattr(
         compute, "warm_permute_kernels", lambda _t, _h, _k, dev, *_rest: permute_devices.append(dev.type)
     )
+    monkeypatch.setattr(compute, "fuse_wire_padding", lambda _dev, _dtype: False)
     monkeypatch.setattr(
         compute.torch,
         "zeros",

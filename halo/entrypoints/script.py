@@ -39,7 +39,7 @@ from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
 from halo.models.attention.selection import effective_attn_implementation, enable_flash_attention_deterministic
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import BIAS_UPDATE_MODES
-from halo.runtime.collectives import broadcast_from_rank0
+from halo.runtime.collectives import broadcast_from_rank0, clear_companion_groups
 from halo.runtime.consensus import run_on_rank0_raising_everywhere
 from halo.runtime.filesystem import verify_input_filesystem_sharing, verify_output_filesystem_sharing
 from halo.runtime.process_group import init_distributed
@@ -341,6 +341,7 @@ def run_trainer(
 def _tear_down_distributed() -> None:
     """COLLECTIVE: destroy the EP dispatchers, then the process group."""
     destroy_all_dispatchers()
+    clear_companion_groups()
     if has_process_group():
         dist.destroy_process_group()
 

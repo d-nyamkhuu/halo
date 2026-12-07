@@ -18,6 +18,7 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     model_has_expert_lora,
 )
 from halo.distributed.fsdp import reshard_fsdp2_modules
+from halo.distributed.grad_reduce import defer_async_grad_flush, discard_async_grad_reduces, flush_async_grad_reduces
 from halo.distributed.parallelism_rules import (
     reject_cross_domain_determinism,
     reject_custom_parallelism_under_accelerate,
@@ -641,17 +642,27 @@ class DistributedTrainerMixin(
         self._warn_once_on_thin_memory_margin()
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
+        defer_async_grad_flush(True)
+        failed = False
         try:
             loss = super().training_step(model, inputs, num_items_in_batch)
-        except torch.OutOfMemoryError as e:
-            # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
-            # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.
-            logger.error(
-                f"RANK {get_global_rank()}: torch.OutOfMemoryError in training_step — THIS RANK IS THE PRIMARY "
-                f"FAILURE. Peer ranks will report DeepEP/NCCL/cuBLAS launch failures (Xid 43) as collateral of this "
-                f"context tearing down; diagnose this OOM, not those. {e}"
-            )
+        except BaseException as e:
+            failed = True
+            if isinstance(e, torch.OutOfMemoryError):
+                # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
+                # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.
+                logger.error(
+                    f"RANK {get_global_rank()}: torch.OutOfMemoryError in training_step — THIS RANK IS THE PRIMARY "
+                    f"FAILURE. Peer ranks will report DeepEP/NCCL/cuBLAS launch failures (Xid 43) as collateral of this "
+                    f"context tearing down; diagnose this OOM, not those. {e}"
+                )
             raise
+        finally:
+            if defer_async_grad_flush(False):
+                if failed:
+                    discard_async_grad_reduces()
+                else:
+                    flush_async_grad_reduces()
         self._finish_fsdp2_backward(model)
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()

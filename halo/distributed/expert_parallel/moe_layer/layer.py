@@ -15,7 +15,12 @@ import torch.nn as nn
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
 from halo.distributed.expert_parallel.moe_layer.balancing_bias import EPBalancingBiasMixin
-from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin
+from halo.distributed.expert_parallel.moe_layer.compute import (
+    EPExpertComputeMixin,
+)
+from halo.distributed.expert_parallel.moe_layer.compute import (
+    ep_wgrad_overlap_enabled as _compute_ep_wgrad_overlap_enabled,
+)
 from halo.distributed.expert_parallel.moe_layer.expert_lora import EPExpertLoraMixin
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
@@ -31,6 +36,11 @@ logger = logging.getLogger(__name__)
 # Opt-in overlap of the shared-expert FFN with the latency-bound dispatch all-to-all; one stream per device.
 _SHARED_OVERLAP_ENABLED = env_flag("HALO_EP_SHARED_OVERLAP")
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
+
+
+def ep_wgrad_overlap_enabled() -> bool:
+    """Public MoE-layer entry point for the rank-uniform ``HALO_EP_WGRAD_OVERLAP`` resolver."""
+    return _compute_ep_wgrad_overlap_enabled()
 
 
 class EPMoELayerBase(

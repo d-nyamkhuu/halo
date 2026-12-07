@@ -15,7 +15,7 @@ from torch.distributed import distributed_c10d as c10d
 
 from halo.env import store_timeout
 from halo.log import KEY_PREVIEW_COUNT
-from halo.runtime.collectives import broadcast_from_rank0, collective_device
+from halo.runtime.collectives import broadcast_from_rank0, collective_device, gloo_group_for
 from halo.runtime.ranks import get_global_rank, get_global_world_size, is_global_main_process, is_multi_rank_run
 
 logger = logging.getLogger(__name__)
@@ -113,6 +113,11 @@ def rank_max(values: list[int], group: dist.ProcessGroup | None = None) -> list[
     """COLLECTIVE: each int64 value's MAX across ``group`` (default: the world) in one fixed-size all-reduce."""
     if not is_multi_rank_run():
         return list(values)
+    gloo = gloo_group_for(group)
+    if gloo is not None:
+        reduced = torch.tensor(values, dtype=torch.int64, device="cpu")
+        dist.all_reduce(reduced, op=dist.ReduceOp.MAX, group=gloo)
+        return reduced.tolist()
     reduced = torch.tensor(values, dtype=torch.int64, device=collective_device(group))
     dist.all_reduce(reduced, op=dist.ReduceOp.MAX, group=group)
     return reduced.tolist()
@@ -220,8 +225,13 @@ class RankConsensus:
 def rank_consensus(local_ok: bool, group: dist.ProcessGroup | None = None) -> RankConsensus:
     """COLLECTIVE: whether every and whether any rank of ``group`` is ok, in one SUM all-reduce."""
     if is_multi_rank_run():
-        count = torch.tensor([1 if local_ok else 0], device=collective_device())
-        dist.all_reduce(count, op=dist.ReduceOp.SUM, group=group)
+        gloo = gloo_group_for(group)
+        if gloo is not None:
+            count = torch.tensor([1 if local_ok else 0], dtype=torch.int64)
+            dist.all_reduce(count, op=dist.ReduceOp.SUM, group=gloo)
+        else:
+            count = torch.tensor([1 if local_ok else 0], device=collective_device(group))
+            dist.all_reduce(count, op=dist.ReduceOp.SUM, group=group)
         n = int(count.item())
         return RankConsensus(n == dist.get_world_size(group), n > 0)
     return RankConsensus(local_ok, local_ok)

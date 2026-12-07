@@ -5,9 +5,11 @@ from __future__ import annotations
 import math
 
 import torch
+import torch.distributed as dist
 
 from halo.distributed.expert_parallel.deepep.settings import EP_CAPACITY_DEDUP
 from halo.env import env_non_negative_int
+from halo.log import report_backend
 
 # DeepEP V1 (legacy) drives its CUDA-IPC buffer over at most this many NVLink peers; its NVSHMEM
 # internode path is not wired up here, hence ``num_rdma_bytes=0``.
@@ -41,9 +43,65 @@ class CapacityScope:
         # id(group) -> (group, generation, top_k, capacity). The group is held because its id is the
         # key, which the allocator could otherwise recycle onto a rebuilt group.
         self._entries: dict[int, tuple[object, int, int, int]] = {}
+        # Async CPU Gloo capacity prefetch: armed once every rank agrees input_ids.numel() == num_tokens on a
+        # world-spanning dispatch group, so the Gloo RTT overlaps with embed_tokens + Layer 0 attention.
+        self.forward_input_tokens = 0
+        self.forward_has_vision = False
+        self._prefetch_group_ref: object | None = None
+        self._prefetch_group_id = 0
+        self._prefetch_gloo: dist.ProcessGroup | None = None
+        self._prefetch: tuple[int, int, int, torch.Tensor, dist.Work] | None = None
 
     def bump(self) -> None:
+        self.drain_prefetch()
         self.generation += 1
+        self.forward_input_tokens = 0
+        self.forward_has_vision = False
+
+    def arm_prefetch(self, group: object, group_id: int, gloo: dist.ProcessGroup) -> None:
+        self._prefetch_group_ref = group
+        self._prefetch_group_id = group_id
+        self._prefetch_gloo = gloo
+        report_backend("capacity_prefetch", "armed")
+
+    def begin_forward(self, local_tokens: int, *, has_vision: bool) -> None:
+        self.forward_input_tokens = max(0, local_tokens)
+        self.forward_has_vision = bool(has_vision)
+        if self._prefetch_gloo is None:
+            return
+        # Every rank in an armed dispatch group must enter the prefetch collective together;
+        # missing/empty input_ids or any non-text input sets flag=1 so all ranks uniformly fall back.
+        reject_flag = 1 if (has_vision or local_tokens <= 0) else 0
+        buf = torch.tensor([max(0, local_tokens), reject_flag], device="cpu", dtype=torch.int64)
+        work = dist.all_reduce(buf, op=dist.ReduceOp.MAX, group=self._prefetch_gloo, async_op=True)
+        self._prefetch = (self.generation, self._prefetch_group_id, max(0, local_tokens), buf, work)
+
+    def consume_prefetch(self, group_id: int, num_tokens: int) -> int | None:
+        prefetch = self._prefetch
+        if prefetch is None:
+            return None
+        self._prefetch = None
+        gen, p_gid, _expected_local, buf, work = prefetch
+        work.wait()
+        # The skip-vs-fallback decision must be strictly rank-uniform: never branch on local
+        # ``num_tokens == expected_local`` (which would let one rank skip the fallback all-reduce
+        # while a peer enters it and deadlocks).
+        if gen == self.generation and p_gid == group_id and int(buf[1].item()) == 0:
+            prefetched = int(buf[0].item())
+            if num_tokens > ep_dispatch_capacity(prefetched):
+                raise RuntimeError(
+                    f"EP capacity prefetch: a MoE layer dispatched {num_tokens} tokens/rank, exceeding the "
+                    f"prefetched capacity {ep_dispatch_capacity(prefetched)} (generation {self.generation}) without "
+                    f"flagging non-text expansion in forward kwargs. Set HALO_EP_CAPACITY_DEDUP=0 to disable prefetch."
+                )
+            return prefetched
+        return None
+
+    def drain_prefetch(self) -> None:
+        prefetch = self._prefetch
+        if prefetch is not None:
+            self._prefetch = None
+            prefetch[4].wait()
 
     def lookup(self, group_id: int, top_k: int) -> int | None:
         entry = self._entries.get(group_id)
@@ -56,7 +114,13 @@ class CapacityScope:
 
     def clear(self) -> None:
         """Drop every entry and the groups they hold (EP teardown)."""
+        self.drain_prefetch()
         self._entries.clear()
+        self.forward_input_tokens = 0
+        self.forward_has_vision = False
+        self._prefetch_group_ref = None
+        self._prefetch_group_id = 0
+        self._prefetch_gloo = None
 
 
 capacity_scope = CapacityScope()
@@ -78,10 +142,29 @@ def bump_forward_generation() -> None:
     capacity_scope.bump()
 
 
-def _enter_hooked_forward(*_hook_args) -> None:
+_NON_TEXT_FORWARD_SUBSTRINGS = ("pixel", "image", "video", "audio", "embeds")
+
+
+def _has_non_text_forward_inputs(kwargs: dict | None) -> bool:
+    if not isinstance(kwargs, dict):
+        return True
+    if not isinstance(kwargs.get("input_ids"), torch.Tensor):
+        return True
+    for key, val in kwargs.items():
+        if val is None or key == "input_ids":
+            continue
+        if key == "input_features" or any(tok in key for tok in _NON_TEXT_FORWARD_SUBSTRINGS):
+            return True
+    return False
+
+
+def _enter_hooked_forward(_module=None, _args=(), kwargs=None) -> None:
     if not capacity_scope.open_forwards or capacity_scope.nested_forward_ended:
         capacity_scope.bump()
         capacity_scope.nested_forward_ended = False
+        input_ids = kwargs.get("input_ids") if isinstance(kwargs, dict) else None
+        local_tokens = int(input_ids.numel()) if isinstance(input_ids, torch.Tensor) else 0
+        capacity_scope.begin_forward(local_tokens, has_vision=_has_non_text_forward_inputs(kwargs))
     capacity_scope.open_forwards += 1
 
 
@@ -89,6 +172,8 @@ def _leave_hooked_forward(*_hook_args) -> None:
     # Floored: torch runs this hook for a forward whose earlier pre-hook raised before the entering one ran.
     capacity_scope.open_forwards = max(capacity_scope.open_forwards - 1, 0)
     capacity_scope.nested_forward_ended = capacity_scope.open_forwards > 0
+    if capacity_scope.open_forwards == 0:
+        capacity_scope.drain_prefetch()
 
 
 def register_forward_generation_hook(model: torch.nn.Module) -> None:
@@ -99,7 +184,7 @@ def register_forward_generation_hook(model: torch.nn.Module) -> None:
     attribute to the wrapped model."""
     if not EP_CAPACITY_DEDUP or _enter_hooked_forward in model._forward_pre_hooks.values():
         return
-    model.register_forward_pre_hook(_enter_hooked_forward)
+    model.register_forward_pre_hook(_enter_hooked_forward, with_kwargs=True)
     model.register_forward_hook(_leave_hooked_forward, always_call=True)
 
 

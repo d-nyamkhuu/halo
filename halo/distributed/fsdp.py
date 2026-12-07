@@ -3,6 +3,7 @@ multi-layer unit's hooks and :func:`complete_fsdp2_post_backward` drive FSDP2 in
 
 import functools
 import logging
+import sys
 from collections.abc import Sequence
 
 import torch
@@ -23,19 +24,28 @@ from torch.distributed.tensor import DTensor
 from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
+from halo.distributed.grad_reduce import (
+    defer_async_grad_flush,
+    discard_async_grad_reduces,
+    flush_async_grad_reduces,
+    register_fsdp2_grad_comm,
+)
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
+from halo.env import env_flag
+from halo.log import report_backend
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
     DECODER_LAYER_LIST_ATTRS,
     backbone_with_layers,
     decoder_layers,
+    embedding_module,
     input_embedding_backbone,
 )
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR, fp32_pinned_names
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.mtp.head import find_mtp_head
-from halo.runtime.collectives import nccl_safe_broadcast
+from halo.runtime.collectives import gloo_group_for, nccl_safe_broadcast
 from halo.runtime.dtensor import to_local
 from halo.runtime.ranks import is_global_main_process
 
@@ -290,12 +300,19 @@ def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
         fsdp_param.unsharded_param.grad is not None or fsdp_param.unsharded_accumulated_grad is not None
         for fsdp_param in trainable
     ]
-    present = torch.tensor(local, dtype=torch.uint8, device=group.device)
+    need_shard = isinstance(group.mesh_info, FSDPMeshInfo)
+    need_rep = isinstance(group.mesh_info, DDPMeshInfo)
+    gloo_shard = gloo_group_for(group._reduce_scatter_process_group) if need_shard else None
+    gloo_rep = gloo_group_for(group._all_reduce_process_group) if need_rep else None
+    use_gloo = (not need_shard or gloo_shard is not None) and (not need_rep or gloo_rep is not None)
+    present = torch.tensor(local, dtype=torch.uint8, device="cpu" if use_gloo else group.device)
     # MAX along the shard dim, then along the replicate dim, is the MAX over every rank of an HSDP mesh.
-    if isinstance(group.mesh_info, FSDPMeshInfo):
-        dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._reduce_scatter_process_group)
-    if isinstance(group.mesh_info, DDPMeshInfo):
-        dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._all_reduce_process_group)
+    if need_shard:
+        dist.all_reduce(
+            present, op=dist.ReduceOp.MAX, group=gloo_shard if use_gloo else group._reduce_scatter_process_group
+        )
+    if need_rep:
+        dist.all_reduce(present, op=dist.ReduceOp.MAX, group=gloo_rep if use_gloo else group._all_reduce_process_group)
     for fsdp_param, here, anywhere in zip(trainable, local, present.tolist(), strict=True):
         if anywhere and not here:
             fsdp_param.unsharded_param.grad = torch.zeros_like(fsdp_param.unsharded_param)
@@ -321,6 +338,167 @@ def _agree_grad_presence_before_reducing(module: nn.Module) -> None:
         post_backward(*unused)
 
     group.post_backward = agreeing_post_backward
+
+
+_EARLY_HEAD_GROUP_ATTRS = ("wait_for_unshard", "pre_backward", "finalize_backward")
+_ASYNC_COMM_GROUP_ATTRS = ("pre_backward", "finalize_backward")
+
+
+def fsdp_early_head_reduce_enabled() -> bool:
+    """Whether an untied root ``lm_head`` launches its FSDP2 reduce-scatter early in backward (default on)."""
+    return env_flag("HALO_FSDP_EARLY_HEAD_REDUCE", default=True)
+
+
+def _enable_early_head_post_backward(model: nn.Module, embed_backbone: nn.Module) -> bool:
+    """When the root FSDP2 group holds only an untied output head (``lm_head``), launch its post-backward
+    reduce-scatter as soon as its gradients accumulate at the start of backward instead of waiting for the root
+    final callback at the end, overlapping the head's reduction with every decoder layer's backward."""
+    if not fsdp_early_head_reduce_enabled():
+        report_backend("early_head", "off", reason="disabled")
+        return False
+    if model is embed_backbone or not isinstance(model, FSDPModule) or find_mtp_head(model) is not None:
+        return False
+    root_group = model._get_fsdp_state()._fsdp_param_group
+    if root_group is None:
+        return False
+    missing = [attr for attr in _EARLY_HEAD_GROUP_ATTRS if not hasattr(root_group, attr)]
+    if missing:
+        if is_global_main_process():
+            logger.info(
+                "Disabling early head FSDP2 post-backward: FSDPParamGroup lacks %s.",
+                ", ".join(missing),
+            )
+        report_backend("early_head", "off", reason="unsupported_fsdp_api")
+        return False
+    output_emb = embedding_module(model, "output")
+    input_emb = embedding_module(model, "input")
+    if output_emb is None or output_emb is input_emb:
+        report_backend("early_head", "off", reason="tied_head")
+        return False
+    head_ids = {id(param) for param in output_emb.parameters()}
+    trainable = [fsdp_param for fsdp_param in root_group.fsdp_params if fsdp_param.sharded_param.requires_grad]
+    if not trainable or not all(id(fsdp_param.sharded_param) in head_ids for fsdp_param in trainable):
+        return False
+
+    # Stamp each hooked unsharded tensor directly (a WeakSet would trigger Tensor.__eq__ on hash collisions, and a raw
+    # id set breaks if Python reuses an address across reallocation).
+    hooked_attr = "_halo_early_head_hooked"
+    # Models returning multiple grad-carrying outputs (loss + router_logits/aux_loss) trigger root_group.pre_backward
+    # again after lm_head's backward already finished and resharded; suppress that redundant re-AllGather.
+    # Multi-forward single-backward steps call wait_for_unshard >1x before finalize_backward; skip early resharding
+    # there so the earlier forward's backward still sees the unsharded head.
+    reduced_early = False
+    unshard_count = 0
+
+    def _on_head_grad_ready(_param: torch.Tensor) -> None:
+        nonlocal reduced_early
+        if reduced_early or unshard_count != 1 or not (root_group.reduce_grads and root_group.is_unsharded):
+            return
+        if root_group._training_state != TrainingState.PRE_BACKWARD:
+            return
+        if not all(fsdp_param.unsharded_param.grad is not None for fsdp_param in trainable):
+            return
+        reduced_early = True
+        root_group.post_backward()
+
+    orig_wait_for_unshard = root_group.wait_for_unshard
+    orig_pre_backward = root_group.pre_backward
+    orig_finalize_backward = root_group.finalize_backward
+
+    def _hooked_wait_for_unshard(*args, **kwargs):
+        nonlocal reduced_early, unshard_count
+        reduced_early = False
+        unshard_count += 1
+        result = orig_wait_for_unshard(*args, **kwargs)
+        for fsdp_param in trainable:
+            unsharded = getattr(fsdp_param, "_unsharded_param", None)
+            # A reference pass that freezes the head (adapters off) gathers it with no gradient to wait for.
+            if unsharded is not None and unsharded.requires_grad and not getattr(unsharded, hooked_attr, False):
+                setattr(unsharded, hooked_attr, True)
+                unsharded.register_post_accumulate_grad_hook(_on_head_grad_ready)
+        return result
+
+    def _hooked_pre_backward(*args, **kwargs):
+        if reduced_early:
+            return
+        return orig_pre_backward(*args, **kwargs)
+
+    def _hooked_finalize_backward(*args, **kwargs):
+        nonlocal reduced_early, unshard_count
+        reduced_early = False
+        unshard_count = 0
+        return orig_finalize_backward(*args, **kwargs)
+
+    root_group.wait_for_unshard = _hooked_wait_for_unshard
+    root_group.pre_backward = _hooked_pre_backward
+    root_group.finalize_backward = _hooked_finalize_backward
+    report_backend("early_head", "on")
+    return True
+
+
+def _register_async_grad_comm(model: nn.Module, dp_mesh: DeviceMesh) -> bool:
+    """Share FSDP2's single ``reduce_scatter_stream`` and NCCL communicator with async EP router/replicated
+    gradient reductions whose group matches FSDP2's reduce-scatter group, and defer their flush past nested
+    reentrant checkpoint backwards until root finalization."""
+    if not isinstance(model, FSDPModule) or dp_mesh.ndim not in (1, 2):
+        return False
+    root_group = model._get_fsdp_state()._fsdp_param_group
+    if root_group is None:
+        return False
+    missing = [attr for attr in _ASYNC_COMM_GROUP_ATTRS if not hasattr(root_group, attr)]
+    if missing:
+        if is_global_main_process():
+            logger.info(
+                "Disabling FSDP2 async grad comm registration: FSDPParamGroup lacks %s.",
+                ", ".join(missing),
+            )
+        return False
+    register_fsdp2_grad_comm(root_group)
+
+    orig_pre_backward = root_group.pre_backward
+    orig_finalize_backward = root_group.finalize_backward
+    entered = False
+
+    def _defer_pre_backward(*args, **kwargs):
+        nonlocal entered
+        if not entered:
+            entered = True
+            defer_async_grad_flush(True)
+        return orig_pre_backward(*args, **kwargs)
+
+    def _flush_finalize_backward(*args, **kwargs):
+        nonlocal entered
+        failed = False
+        try:
+            return orig_finalize_backward(*args, **kwargs)
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            if entered:
+                entered = False
+                if defer_async_grad_flush(False):
+                    if failed or sys.exc_info()[0] is not None:
+                        discard_async_grad_reduces()
+                    else:
+                        flush_async_grad_reduces()
+
+    root_group.pre_backward = _defer_pre_backward
+    root_group.finalize_backward = _flush_finalize_backward
+    return True
+
+
+def _install_root_group_hooks(
+    model: nn.Module, embed_backbone: nn.Module, dp_mesh: DeviceMesh, *, has_layers: bool
+) -> None:
+    """Single install owner for root FSDP2 param-group hooks: early head first, async grad-comm wrapper outside it."""
+    if config_declares_multimodality(getattr(model, "config", None)):
+        report_backend("early_head", "off", reason="multimodal")
+        for module in {embed_backbone, model}:
+            _agree_grad_presence_before_reducing(module)
+    elif has_layers:
+        _enable_early_head_post_backward(model, embed_backbone)
+    _register_async_grad_comm(model, dp_mesh)
 
 
 def apply_fsdp2_per_layer(
@@ -405,9 +583,7 @@ def apply_fsdp2_per_layer(
         _shard(model, reserved=IdentityParamSet())
         sharded += 1
 
-    if config_declares_multimodality(getattr(model, "config", None)):
-        for module in {embed_backbone, model}:
-            _agree_grad_presence_before_reducing(module)
+    _install_root_group_hooks(model, embed_backbone, dp_mesh, has_layers=layers is not None)
     return sharded
 
 

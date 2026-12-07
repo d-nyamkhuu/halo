@@ -48,10 +48,15 @@ def _release_uninitialized_memory_fill() -> None:
             )
 
 
+def _prepare_wire_tensor(x: torch.Tensor, backend: DeepEPBackend) -> torch.Tensor:
+    return x if x.is_contiguous() or backend.can_pad_strided(x) else x.contiguous()
+
+
 def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -> tuple[torch.Tensor, torch.Tensor]:
     """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``."""
-    grad_x, grad_topk_weights = ctx.dispatcher.backend.dispatch_backward(
-        grad_recv_x.contiguous(), grad_recv_topk_weights, ctx.handle
+    backend = ctx.dispatcher.backend
+    grad_x, grad_topk_weights = backend.dispatch_backward(
+        _prepare_wire_tensor(grad_recv_x, backend), grad_recv_topk_weights, ctx.handle
     )
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
@@ -60,7 +65,8 @@ def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -
 
 def _combine_backward(ctx, grad_combined_x: torch.Tensor) -> torch.Tensor:
     """The gradient of a combine: a dispatch over the layout cached on ``ctx.handle``."""
-    grad_x = ctx.dispatcher.backend.combine_backward(grad_combined_x.contiguous(), ctx.handle)
+    backend = ctx.dispatcher.backend
+    grad_x = backend.combine_backward(_prepare_wire_tensor(grad_combined_x, backend), ctx.handle)
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
     return grad_x
@@ -71,11 +77,21 @@ class DeepEPDispatchFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, dispatcher):
-        x = x.contiguous()
-        topk_idx = topk_idx.contiguous().to(deep_ep().topk_idx_t)
+        backend = dispatcher.backend
+        x = _prepare_wire_tensor(x, backend)
+        idx_dtype = getattr(dispatcher, "_topk_idx_dtype", None)
+        if idx_dtype is None:
+            idx_dtype = deep_ep().topk_idx_t
+        if topk_idx.dtype != idx_dtype:
+            topk_idx = topk_idx.to(idx_dtype)
+        if not topk_idx.is_contiguous():
+            topk_idx = topk_idx.contiguous()
         # DeepEP asserts contiguous float32 top-k weights.
-        topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
-        recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.backend.dispatch_forward(
+        if topk_weights.dtype != torch.float32:
+            topk_weights = topk_weights.to(dtype=torch.float32)
+        if not topk_weights.is_contiguous():
+            topk_weights = topk_weights.contiguous()
+        recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = backend.dispatch_forward(
             x, topk_idx, topk_weights
         )
         ctx.dispatcher = dispatcher
@@ -94,9 +110,13 @@ class DeepEPCombineFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher):
-        x = x.contiguous()
-        topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
-        combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
+        backend = dispatcher.backend
+        x = _prepare_wire_tensor(x, backend)
+        if topk_weights.dtype != torch.float32:
+            topk_weights = topk_weights.to(dtype=torch.float32)
+        if not topk_weights.is_contiguous():
+            topk_weights = topk_weights.contiguous()
+        combined_x = backend.combine_forward(x, topk_weights, handle)
         ctx.dispatcher = dispatcher
         ctx.handle = handle
         ctx.input_dtype = x.dtype
@@ -173,6 +193,7 @@ class DeepEPDispatcher:
                 "DeepEP is required for Expert Parallelism but is not installed. "
                 "See agent-docs/infrastructure/deepep.md for installation instructions."
             )
+        self._topk_idx_dtype = deep_ep().topk_idx_t
         self.backend = build_ep_backend(self, ep_config.ep_buffer_backend)
 
     def dispatch(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, *, owner: nn.Module):
@@ -221,8 +242,10 @@ class DeepEPDispatcher:
 
     def _ensure_buffer(self, num_tokens: int, num_topk: int) -> None:
         """COLLECTIVE over the EP group."""
-        _release_uninitialized_memory_fill()
-        self.backend.ensure(num_tokens, num_topk, deterministic=_deterministic_dispatch())
+        deterministic = _deterministic_dispatch()
+        if deterministic:
+            _release_uninitialized_memory_fill()
+        self.backend.ensure(num_tokens, num_topk, deterministic=deterministic)
         if not self._live:
             _live_dispatchers[id(self)] = self
             self._live = True
