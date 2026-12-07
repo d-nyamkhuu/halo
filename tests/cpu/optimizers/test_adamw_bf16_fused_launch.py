@@ -881,6 +881,7 @@ def test_cached_launch_tables_invalidate_on_stale_state_or_pointers(monkeypatch,
     # 6. load_state_dict invalidates immediately.
     sd = opt.state_dict()
     opt.load_state_dict(sd)
+    del sd
     assert opt._launch_cache is None
     _step_and_check_ptrs()
     assert opt._launch_cache is not None
@@ -892,6 +893,7 @@ def test_cached_launch_tables_invalidate_on_stale_state_or_pointers(monkeypatch,
     assert [opt.state[p]["step"] for p in params] == [s + 1 for s in steps_before]
     opt.settle_step(skipped=True)
     assert [opt.state[p]["step"] for p in params] == steps_before
+    launches.clear()
     ea_ref = weakref.ref(opt.state[params[0]]["exp_avg"])
     opt.state.clear()
     assert ea_ref() is None, "launch cache kept optimizer state alive after state.clear()"
