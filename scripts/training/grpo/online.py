@@ -2,36 +2,43 @@
 """RLVR online GRPO against a vLLM server, scored by the config's ``rewards`` terms. Modes: EP, TP, ETP (no CP); the
 rollout server takes its own GPUs, so size the launch to the remaining ones."""
 
-from datasets import DatasetDict, Features, Value
-from trl import GRPOConfig
+import sys
 
-from halo.config_validation import reject_non_default_args, reject_unsupported_args
-from halo.configs.grpo import RLRRArguments
-from halo.configs.grpo_online import OnlineGRPOScriptArguments
-from halo.configs.parallelism_arguments import ParallelismArguments
-from halo.configs.script_arguments import ModelArguments
-from halo.data.chat_render import render_generation_prompt
-from halo.data.conversation import (
+from halo.runtime.cuda_connections import raise_cuda_max_connections
+
+# Before trl/accelerate or any submodule probes CUDA (cuInit).
+raise_cuda_max_connections(sys.argv[1:])
+
+from datasets import DatasetDict, Features, Value  # noqa: E402
+from trl import GRPOConfig  # noqa: E402
+
+from halo.config_validation import reject_non_default_args, reject_unsupported_args  # noqa: E402
+from halo.configs.grpo import RLRRArguments  # noqa: E402
+from halo.configs.grpo_online import OnlineGRPOScriptArguments  # noqa: E402
+from halo.configs.parallelism_arguments import ParallelismArguments  # noqa: E402
+from halo.configs.script_arguments import ModelArguments  # noqa: E402
+from halo.data.chat_render import render_generation_prompt  # noqa: E402
+from halo.data.conversation import (  # noqa: E402
     as_conversation,
     chat_template_kwargs,
     fold_system_into_conversation,
     resolve_conversation_feature,
     template_column_kwargs,
 )
-from halo.data.pipeline.coordinated_map import coordinated_map_and_filter
-from halo.data.pipeline.rejected_rows import blank_conversation
-from halo.data.render_columns import reject_missing_render_column, render_column_checks_across_ranks
-from halo.data.sources.paths import TRAIN_TEST_SPLITS
-from halo.data.vlm_detection import reject_image_columns
-from halo.entrypoints.data_setup import load_script_datasets, log_script_dataset_examples
-from halo.entrypoints.model_setup import (
+from halo.data.pipeline.coordinated_map import coordinated_map_and_filter  # noqa: E402
+from halo.data.pipeline.rejected_rows import blank_conversation  # noqa: E402
+from halo.data.render_columns import reject_missing_render_column, render_column_checks_across_ranks  # noqa: E402
+from halo.data.sources.paths import TRAIN_TEST_SPLITS  # noqa: E402
+from halo.data.vlm_detection import reject_image_columns  # noqa: E402
+from halo.entrypoints.data_setup import load_script_datasets, log_script_dataset_examples  # noqa: E402
+from halo.entrypoints.model_setup import (  # noqa: E402
     apply_prompt_completion_window,
     grpo_row_attn_implementation,
     load_export_processor,
     load_model_and_tokenizer,
     log_model_info,
 )
-from halo.entrypoints.script import (
+from halo.entrypoints.script import (  # noqa: E402
     configure_balancing_and_build_callbacks,
     distributed_trainer_kwargs,
     init_training_script,
@@ -40,29 +47,29 @@ from halo.entrypoints.script import (
     verify_backend_on_rank0,
     with_distributed_teardown,
 )
-from halo.environments.episodes.reasoning_effort import resolve_reasoning_effort
-from halo.environments.rollout_config import VLLM_BACKEND
-from halo.model_loading.parallel.frozen_models import (
+from halo.environments.episodes.reasoning_effort import resolve_reasoning_effort  # noqa: E402
+from halo.environments.rollout_config import VLLM_BACKEND  # noqa: E402
+from halo.model_loading.parallel.frozen_models import (  # noqa: E402
     load_reference_model_for_on_policy_grpo,
     reject_unfit_on_policy_reference,
 )
-from halo.model_loading.parallel.model_source import probe_checkpoint
-from halo.model_loading.parallel.peft_setup import configure_adapter_training
-from halo.models.introspection.config_access import config_model_types
-from halo.models.moe.config_fields import has_routed_experts
-from halo.models.moe.family_specs import llama_4_query_scale_start
-from halo.rewards.graders.verifiable import RLVR_GRADERS
-from halo.rewards.trl_reward_functions import ScorerRewardFunction, build_trl_reward_functions
-from halo.runtime.collectives import barrier
-from halo.trainers.distillation.sdpg import DistributedSDPGTrainer
-from halo.trainers.grpo.online import DistributedOnlineGRPOTrainer
-from halo.trainers.grpo.rollout.engine_preflight import (
+from halo.model_loading.parallel.model_source import probe_checkpoint  # noqa: E402
+from halo.model_loading.parallel.peft_setup import configure_adapter_training  # noqa: E402
+from halo.models.introspection.config_access import config_model_types  # noqa: E402
+from halo.models.moe.config_fields import has_routed_experts  # noqa: E402
+from halo.models.moe.family_specs import llama_4_query_scale_start  # noqa: E402
+from halo.rewards.graders.verifiable import RLVR_GRADERS  # noqa: E402
+from halo.rewards.trl_reward_functions import ScorerRewardFunction, build_trl_reward_functions  # noqa: E402
+from halo.runtime.collectives import barrier  # noqa: E402
+from halo.trainers.distillation.sdpg import DistributedSDPGTrainer  # noqa: E402
+from halo.trainers.grpo.online import DistributedOnlineGRPOTrainer  # noqa: E402
+from halo.trainers.grpo.rollout.engine_preflight import (  # noqa: E402
     ServerRequirements,
     verify_context_window,
     verify_sampler_logprob_reference,
     verify_server_flags,
 )
-from halo.trainers.grpo.rollout.weight_push import reject_unsyncable_config
+from halo.trainers.grpo.rollout.weight_push import reject_unsyncable_config  # noqa: E402
 
 
 def build_rlvr_row_fn(args: OnlineGRPOScriptArguments, tokenizer):
