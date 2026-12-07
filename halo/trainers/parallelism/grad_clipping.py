@@ -13,7 +13,12 @@ from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
+from halo.kernels.gradient_norm import fused_grad_norm_sq, fused_normalize_expert_grads_, normalize_expert_grad_
+from halo.runtime.collectives import same_group_ranks
 from halo.trainers.parallelism.ep_layers import require_ep_config
+
+# Sentinel key in the cached-norm dict holding ``(frozenset[int], norm_sq)`` from ``fused_normalize_expert_grads_``.
+BATCHED_NORM_SQ_KEY = object()
 
 
 def require_l2(norm_type, path: str) -> None:
@@ -45,13 +50,32 @@ def local_grad_shards(params) -> list[torch.Tensor]:
     return [g.to_local() if isinstance(g, DTensor) else g for g in (p.grad for p in params) if g is not None]
 
 
-def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
+def local_grad_norm_sq(shards: list[torch.Tensor], *, device, cached=None) -> torch.Tensor:
     """This rank's summed squared L2 norms, 0-dim on ``device``, accumulated in fp32 rather than the shard's bf16. An
     empty list returns a zero, since every caller reduces the result across ranks."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
-    norms = torch._foreach_norm(shards, dtype=torch.float32)
-    return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
+    if cached:
+        batched = cached.get(BATCHED_NORM_SQ_KEY)
+        if batched is not None:
+            batched_ids, batched_sq = batched
+            if batched_ids <= {id(g) for g in shards}:
+                covered = batched_ids
+                total = batched_sq.to(device)
+            else:
+                covered = frozenset()
+                total = torch.zeros((), device=device, dtype=torch.float32)
+        else:
+            covered = frozenset()
+            total = torch.zeros((), device=device, dtype=torch.float32)
+        missing = [g for g in shards if id(g) not in covered and id(g) not in cached]
+        cached_norms = [cached[id(g)] for g in shards if id(g) not in covered and id(g) in cached]
+        if missing:
+            total = total + fused_grad_norm_sq(missing, device)
+        if cached_norms:
+            total = total + torch.linalg.vector_norm(torch.stack(cached_norms)).pow(2).to(device)
+        return total
+    return fused_grad_norm_sq(shards, device)
 
 
 def clip_coefficient(max_norm: float | torch.Tensor, total_norm: torch.Tensor) -> torch.Tensor:
@@ -93,14 +117,30 @@ class GradientClippingMixin:
                 "diverge. Load the model with EP patching (via load_distributed_model), or drop "
                 "expert_parallel_size for a dense model."
             )
-        require_ep_config(self._ep_config)
+        ep = require_ep_config(self._ep_config)
+        self._expert_norm_dtypes = set()
+        if torch.cuda.is_available() and ep.runs_post_backward_sweep and not ep.sweep_reduces_across_replicas:
+            ids = self._get_sharded_expert_param_ids()
+            self._expert_norm_dtypes = {
+                p.dtype
+                for p in self.model.parameters()
+                if id(p) in ids and p.requires_grad and p.is_cuda and p.dtype in (torch.float32, torch.bfloat16)
+            }
+            for dtype in self._expert_norm_dtypes:
+                fused_normalize_expert_grads_([torch.zeros(16, device=current_device(), dtype=dtype)], 2)
+                normalize_expert_grad_(torch.zeros(1, device=current_device(), dtype=dtype), 2)
 
-        def sync(params: list) -> None:
+        def sync(params: list):
             # Before the norm, so the clip runs on fully-synced grads and matches on every rank.
-            self._run_deferred_grad_sweep()
+            norms = {}
+            if self._expert_norm_dtypes:
+                self._run_deferred_grad_sweep(norms)
+            else:
+                self._run_deferred_grad_sweep()
             # EP+TP: TP-average replicated grads first, else norms / the shared expert drift across the TP axis.
             if self.parallelism_config.is_tp_mode:
                 self._sync_tp_replicated_grads(self._non_expert_params(params))
+            return norms
 
         self.accelerator.clip_grad_norm_ = self._global_norm_clip("Expert-parallel", sync, defer_to_optimizer=True)
 
@@ -108,7 +148,14 @@ class GradientClippingMixin:
         """TP mixes DTensor params with plain replicated ones, which accelerate's ``torch._foreach_norm`` refuses
         together. Replicated grads are TP-averaged first, else the weights and the norm diverge across the TP group."""
         self.accelerator.clip_grad_norm_ = self._global_norm_clip(
-            "Tensor-parallel", self._sync_tp_replicated_grads, defer_to_optimizer=False
+            "Tensor-parallel", self._sync_tp_replicated_grads, defer_to_optimizer=True
+        )
+
+    def _install_deferred_clip(self) -> None:
+        """Compute the global L2 norm and defer the clip scale into ``AdamWBF16`` (skipping an in-place pass over
+        every gradient tensor on single-GPU, plain FSDP2, and CP runs)."""
+        self.accelerator.clip_grad_norm_ = self._global_norm_clip(
+            "AdamWBF16", lambda _params: None, defer_to_optimizer=True
         )
 
     def _install_qlora_clip(self) -> None:
@@ -132,8 +179,12 @@ class GradientClippingMixin:
             # Structural, never grad-presence: the sync and the norm issue collectives.
             if not params:
                 return torch.tensor(0.0, device=current_device())
-            sync(params)
-            global_norm = self._compute_global_grad_norm(params)
+            expert_norms = sync(params)
+            global_norm = (
+                self._compute_global_grad_norm(params, expert_norms)
+                if expert_norms
+                else self._compute_global_grad_norm(params)
+            )
             # Device-resident: reading the norm back stalls the launch queue.
             if not is_clipping_enabled(max_norm):
                 return global_norm
@@ -158,15 +209,17 @@ class GradientClippingMixin:
         stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if p.grad is not None}
         return optimizer if clipped == stepped else None
 
-    def _compute_global_grad_norm(self, params: list[nn.Parameter]) -> torch.Tensor:
+    def _compute_global_grad_norm(self, params: list[nn.Parameter], expert_norms=None) -> torch.Tensor:
         """COLLECTIVE. Each bucket reduces over the group that tiles its shards once. Every reduce is gated on config,
         never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages."""
         device = current_device()
         norm_sq = {
-            name: local_grad_norm_sq(shards, device=device)
+            name: local_grad_norm_sq(shards, device=device, cached=expert_norms if name == "expert" else None)
             for name, shards in self._bucket_grad_shards(params).items()
         }
         total_norm_sq = norm_sq["other"]
+        ep_cfg = self._ep_config
+        expert_reduced = False
         if self._device_mesh is not None:
             total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
                 norm_sq["tp1d"], norm_sq["tp2d"], norm_sq["dp"]
@@ -184,12 +237,22 @@ class GradientClippingMixin:
                 None,
             )
             group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
-            dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
-            total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
+            if (
+                ep_cfg is not None
+                and ep_cfg.expert_tp_size == 1
+                and ep_cfg.dispatch_ep_group is not None
+                and same_group_ranks(group, ep_cfg.dispatch_ep_group)
+            ):
+                pair = torch.stack((norm_sq["fsdp_full"], norm_sq["expert"]))
+                dist.all_reduce(pair, op=dist.ReduceOp.SUM, group=group)
+                total_norm_sq = total_norm_sq + pair[0] + pair[1]
+                expert_reduced = True
+            else:
+                dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
+                total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
 
         # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
-        ep_cfg = self._ep_config
-        if ep_cfg is not None:
+        if ep_cfg is not None and not expert_reduced:
             expert_norm_sq = norm_sq["expert"]
             if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)

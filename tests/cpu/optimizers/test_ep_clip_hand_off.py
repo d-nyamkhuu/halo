@@ -22,14 +22,28 @@ class _EPTrainer(GradientClippingMixin):
         self.parallelism_config = SimpleNamespace(is_tp_mode=False)
         self._ep_layers = lambda: [object()]
         self._ep_config = SimpleNamespace()
+        self._expert_params = []
+        self._expert_divisor = 1
         self._install_ep_clip()
 
-    def _run_deferred_grad_sweep(self) -> None:
-        pass
+    def _run_deferred_grad_sweep(self, normalized_norms=None) -> None:
+        if normalized_norms is None:
+            return
+        for param in self._expert_params:
+            if param.grad is not None:
+                param.grad.div_(self._expert_divisor)
+                normalized_norms[id(param.grad)] = torch.linalg.vector_norm(param.grad, dtype=torch.float32)
 
-    def _compute_global_grad_norm(self, params) -> torch.Tensor:
+    def _compute_global_grad_norm(self, params, expert_norms=None) -> torch.Tensor:
         return torch.linalg.vector_norm(
-            torch.stack([torch.linalg.vector_norm(p.grad, dtype=torch.float32) for p in params])
+            torch.stack(
+                [
+                    expert_norms[id(p.grad)]
+                    if expert_norms and id(p.grad) in expert_norms
+                    else torch.linalg.vector_norm(p.grad, dtype=torch.float32)
+                    for p in params
+                ]
+            )
         )
 
 
@@ -98,6 +112,29 @@ def test_another_optimizer_gets_the_gradients_scaled_in_place(optimizer_cls):
         torch.testing.assert_close(p.grad, before * coefficient, rtol=0, atol=0)
     optimizer.step()
     _assert_steps_match(optimizer, _clip_then_step(optimizer_cls))
+
+
+@pytest.mark.parametrize("max_norm", [0.0, float("inf")], ids=["disabled", "infinite"])
+def test_normalized_expert_grads_are_visible_to_step_hooks_when_clip_is_skipped(max_norm):
+    """The divide happens before norm/optimizer hooks even when the threshold disables clipping."""
+    params = _params()
+    before = [p.grad.clone() for p in params]
+    optimizer = torch.optim.SGD(_named(params), lr=0.0)
+    trainer = _EPTrainer(optimizer)
+    trainer._expert_params = params
+    trainer._expert_divisor = 8
+    trainer._expert_norm_dtypes = {torch.float32}  # Exercise the CUDA-eligible normalized path on CPU.
+    observed = []
+    optimizer.register_step_pre_hook(lambda *_: observed.extend(p.grad.clone() for p in params))
+
+    trainer.accelerator.clip_grad_norm_(params, max_norm)
+    expected = [grad / trainer._expert_divisor for grad in before]
+    for param, want in zip(params, expected, strict=True):
+        torch.testing.assert_close(param.grad, want, rtol=0, atol=0)
+
+    optimizer.step()
+    for got, want in zip(observed, expected, strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
 
 
 def test_a_non_l2_norm_is_refused_rather_than_ignored():

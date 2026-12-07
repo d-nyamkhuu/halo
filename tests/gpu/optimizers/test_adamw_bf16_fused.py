@@ -1,5 +1,6 @@
 #!/usr/bin/env python
-"""The fused AdamWBF16 step matches per-parameter launches bit for bit on CUDA, at Qwen3-8B's FSDP2 scale shapes.
+"""The fused AdamWBF16 step matches per-parameter launches bit for bit on CUDA, at Qwen3-8B's FSDP2 scale shapes; its
+fp32 params match the eager fp32 step bit for bit.
 
 At 64 ranks the 2-element q/k norm shards move every later grad of a layer off the 8-element boundary. A step past the
 CUDA launch queue can't be queued whole, so it is timed as it runs under a ``_host_bound`` key.
@@ -30,6 +31,8 @@ _SHAPES = (
     ((1024,), torch.bfloat16, torch.bfloat16, 1),
     ((3, 1031), torch.bfloat16, torch.bfloat16, 0),
     ((2048,), torch.bfloat16, torch.float32, 0),
+    ((3, 1031), torch.float32, torch.float32, 1),
+    ((16 * 1024 + 9,), torch.float32, torch.float32, 0),
 )
 # Its grad is absent on odd steps.
 _INTERMITTENT = 5

@@ -11,7 +11,11 @@ import torch.nn as nn
 from transformers.utils.output_capturing import _CAN_RECORD_REGISTRY
 
 from halo.distributed.context_parallel.ulysses_model import UlyssesModel, find_ulysses_model
-from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_for_dp, apply_fsdp2_for_tp
+from halo.distributed.fsdp import (
+    IdentityParamSet,
+    apply_fsdp2_for_dp,
+    apply_fsdp2_for_tp,
+)
 from halo.distributed.mesh import tp_local_rank
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import has_packed_quantized_params, resolve_training_dtype
@@ -146,6 +150,10 @@ class ModeSetupMixin:
                     excluded_params=self._fsdp_excluded_params(),
                     dp_replicate_size=config.dp_replicate_size,
                 )
+                if getattr(self, "_bf16_optimizer", False):
+                    self._install_deferred_clip()
+        elif getattr(self, "_bf16_optimizer", False):
+            self._install_deferred_clip()
         if mode and is_global_main_process():
             logger.info(f"✓ {mode} mode configured")
 

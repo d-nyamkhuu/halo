@@ -48,6 +48,7 @@ _NON_EP_MODES = {"dp": {}, "cp": {"cp_size": 2}, "tp": {"tp_size": 2}}
 _PRE_GUARD_STEPS = (
     "_cast_peft_params_to_compute_dtype",
     "_upcast_non_ep_params_to_fp32",
+    "_install_deferred_clip",
     "_install_ep_clip",
     "_install_tp_clip",
     "_adopt_cp_wrapper",

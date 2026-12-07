@@ -20,6 +20,7 @@ from halo.optimizers.adamw_bf16 import (
     AdamWBF16,
     _divisibility,
     _eager_adam_bf16_step,
+    _eager_adam_fp32_step,
     _fused_update,
     _FusedUpdate,
     _launch_fused,
@@ -202,31 +203,32 @@ class PerParameterAdamWBF16(AdamWBF16):
 def _packed_views(buffer: Tensor, order: list[int]) -> list[Tensor]:
     """Views of :data:`CASE`'s tensors in ``buffer``: an aligned one on a 16-byte boundary, others at an odd offset."""
     views: list[Tensor | None] = [None] * len(CASE)
+    boundary = _DIVISIBILITY.value // buffer.element_size()
     cursor = 0
     for i in order:
         n, _, _, aligned = CASE[i]
-        cursor = -(-cursor // _BOUNDARY) * _BOUNDARY + (0 if aligned else 1)
+        cursor = -(-cursor // boundary) * boundary + (0 if aligned else 1)
         views[i] = buffer.narrow(0, cursor, n)
         cursor += n
     return views
 
 
-def _case_tensors(device: str) -> list[list[Tensor]]:
+def _case_tensors(device: str, dtype: torch.dtype = torch.bfloat16) -> list[list[Tensor]]:
     """``[params, grads, exp_avgs, exp_avg_sqs]``; second params view a shared buffer and grads another, in reverse as
     FSDP2 reduce-scatter can give, for negative offsets."""
     generator = torch.Generator().manual_seed(1)
     sizes = [n for n, _, _, _ in CASE]
     room = sum(sizes) + _BOUNDARY * (len(CASE) + 1)
-    shared_params = _packed_views(torch.randn(room, generator=generator).bfloat16().to(device), list(range(len(CASE))))
+    shared_params = _packed_views(torch.randn(room, generator=generator).to(dtype).to(device), list(range(len(CASE))))
     params = [
-        shared_params[i] if i % 2 == 0 else torch.randn(n, generator=generator).bfloat16().to(device)
+        shared_params[i] if i % 2 == 0 else torch.randn(n, generator=generator).to(dtype).to(device)
         for i, n in enumerate(sizes)
     ]
     grads = _packed_views(
-        torch.randn(room, generator=generator).bfloat16().to(device), list(reversed(range(len(CASE))))
+        torch.randn(room, generator=generator).to(dtype).to(device), list(reversed(range(len(CASE))))
     )
-    exp_avgs = [(torch.randn(n, generator=generator) * 1e-3).bfloat16().to(device) for n in sizes]
-    exp_avg_sqs = [(torch.rand(n, generator=generator) * 1e-6).bfloat16().to(device) for n in sizes]
+    exp_avgs = [(torch.randn(n, generator=generator) * 1e-3).to(dtype).to(device) for n in sizes]
+    exp_avg_sqs = [(torch.rand(n, generator=generator) * 1e-6).to(dtype).to(device) for n in sizes]
     return [params, grads, exp_avgs, exp_avg_sqs]
 
 
@@ -261,6 +263,72 @@ def fused_kernel_mismatches(device: str, *, seed_shift: int = 0) -> list[str]:
             for i, (expected, got) in enumerate(zip(oracle[role], fused[role], strict=True)):
                 if not torch.equal(expected, got):
                     mismatches.append(f"scale={grad_scale is not None} {name}[{i}] ({CASE[i][0]} elements)")
+    return mismatches
+
+
+# The eager fp32 step on CPU divides where CUDA multiplies by a reciprocal, and may contract its multiply-adds: a few
+# fp32 units of a tensor's largest magnitude apart per step, compounded over three steps. Near zero, cancellation makes
+# a relative bound meaningless.
+FP32_TOLERANCE = 16 * 2.0**-24
+
+
+def _fp32_launches(fused: list[list[Tensor]], grad_scale: Tensor | None, skip: Tensor | None, *, lone: bool) -> None:
+    """Step :data:`CASE` in fp32 ``fused`` once, one launch per specialization or (``lone``) one per tensor."""
+    launches: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+    for i, (n, step, wd, _) in enumerate(CASE):
+        if not n:
+            continue
+        tensors = tuple(role[i] for role in fused)
+        hparams = (
+            *_step_hparams({"betas": BETAS, "lr": LR, "eps": EPS, "weight_decay": wd}, step),
+            *(1.0 - b for b in BETAS),
+        )
+        update = _FusedUpdate(tensors[0], tensors, hparams, 0, _divisibility(tensors))
+        launches[(i,) if lone else update.group_key].append(update)
+    for live in launches.values():
+        index, hparams, num_programs = _launch_tables(live)
+        device = live[0].tensors[0].device
+        size = 1 if lone else _MAX_TENSORS_PER_LAUNCH
+        _launch_fused(live, index.to(device), hparams.to(device), num_programs, grad_scale, skip, size)
+
+
+def fp32_fused_mismatches(device: str) -> list[str]:
+    """Step :data:`CASE` in fp32 three times through the fused launch, through one launch per tensor and through the
+    eager fp32 step, naming each output the lone launches change and each the eager step leaves out of tolerance. Then
+    a skipped step over non-finite gradients, which must leave every tensor as it was."""
+    fused, lone, eager = (_case_tensors(device, torch.float32) for _ in range(3))
+    mismatches = []
+    for grad_scale in (None, torch.tensor(0.3, device=device), None):
+        _fp32_launches(fused, grad_scale, None, lone=False)
+        _fp32_launches(lone, grad_scale, None, lone=True)
+        for i, (n, step, wd, _) in enumerate(CASE):
+            if n:
+                hparams = _step_hparams({"betas": BETAS, "lr": LR, "eps": EPS, "weight_decay": wd}, step)
+                beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = hparams
+                tensors = (role[i] for role in eager)
+                _eager_adam_fp32_step(
+                    *tensors, step_size, bc2_sqrt, eps, wd_factor, beta1, beta2, wd != 0.0, grad_scale
+                )
+    for role, name in enumerate(("param", "grad", "exp_avg", "exp_avg_sq")):
+        for i, (got, alone, expected) in enumerate(zip(fused[role], lone[role], eager[role], strict=True)):
+            if not torch.equal(got, alone):
+                mismatches.append(f"{name}[{i}] ({CASE[i][0]} elements) differs from its lone launch")
+            worst = (got - expected).abs().max().item() / expected.abs().max().item() if got.numel() else 0.0
+            if not worst <= FP32_TOLERANCE:
+                mismatches.append(
+                    f"{name}[{i}] ({CASE[i][0]} elements) is {worst:.2e} of its scale from the eager step"
+                )
+    if torch.equal(fused[0][1], _case_tensors(device, torch.float32)[0][1]):
+        mismatches.append("three steps left a parameter unchanged: the comparison is blind")
+
+    before = [[t.clone() for t in role] for role in fused]
+    for grad in fused[1]:
+        grad.fill_(math.nan)
+    _fp32_launches(fused, torch.tensor(0.3, device=device), torch.tensor(True, device=device), lone=False)
+    for role, name in ((0, "param"), (2, "exp_avg"), (3, "exp_avg_sq")):
+        for i, (got, expected) in enumerate(zip(fused[role], before[role], strict=True)):
+            if not torch.equal(got, expected):
+                mismatches.append(f"a skipped step wrote {name}[{i}]")
     return mismatches
 
 

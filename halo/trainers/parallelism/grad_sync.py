@@ -18,9 +18,10 @@ from halo.distributed.fsdp import (
 from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
+from halo.kernels.gradient_norm import fused_normalize_expert_grads_
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.parallelism.ep_layers import require_ep_config
-from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
+from halo.trainers.parallelism.grad_clipping import BATCHED_NORM_SQ_KEY, is_clipping_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -156,7 +157,7 @@ class GradientSyncMixin:
         grads = [p.grad for p in agree_grad_presence(params)]
         reduce_grads_bucketed(grads, op=dist.ReduceOp.AVG, fp32=self.parallelism_config.fp32_grad_reduce)
 
-    def _run_deferred_grad_sweep(self) -> None:
+    def _run_deferred_grad_sweep(self, normalized_norms=None) -> None:
         """COLLECTIVE, once per optimizer step. Deferred because in-backward hooks would race the EP group's DeepEP
         combine, re-fire per microbatch (PP), or re-fire per nested backward of a reentrant recompute, which the expert
         divide cannot absorb."""
@@ -180,8 +181,29 @@ class GradientSyncMixin:
             # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
             # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
             # grads train with.
-            for grad in (param.grad for param in expert_params if param.grad is not None):
-                grad.div_(expert_divisor)
+            expert_grads = [param.grad for param in expert_params if param.grad is not None]
+            if not expert_grads:
+                return
+            norm_dtypes = getattr(self, "_expert_norm_dtypes", ())
+            if normalized_norms is not None and expert_divisor & (expert_divisor - 1) == 0 and norm_dtypes:
+                fused: list[torch.Tensor] = []
+                for grad in expert_grads:
+                    if (
+                        not isinstance(grad, DTensor)
+                        and grad.is_cuda
+                        and grad.is_contiguous()
+                        and grad.dtype in norm_dtypes
+                        and grad.numel() < 2**31
+                    ):
+                        fused.append(grad)
+                    else:
+                        grad.div_(expert_divisor)
+                if fused:
+                    norm_sq = fused_normalize_expert_grads_(fused, expert_divisor)
+                    normalized_norms[BATCHED_NORM_SQ_KEY] = (frozenset(id(g) for g in fused), norm_sq)
+            else:
+                for grad in expert_grads:
+                    grad.div_(expert_divisor)
             return
 
         if replica_group is not None:

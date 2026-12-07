@@ -31,7 +31,9 @@ A resumed run restores `step` with the optimizer state, so it rounds exactly as 
 
 ## Fused launch
 
-On sm_100 and sm_103 (B200, B300) one launch steps up to 256 bf16 parameters that share a device, dtypes and launch specialization, so a step costs a few launches whatever the parameter count. A launch goes out as soon as its 256 are collected, while the host builds the rest. On any other GPU, Hopper included, each launch steps one parameter. The optimizer's build line names the step the run's bf16 parameters take: `fused Triton step, up to 256 per launch`, `up to 1 per launch`, or `eager step` off CUDA.
+On sm_100 and sm_103 (B200, B300) one launch steps up to 256 parameters that share a device, dtypes and launch specialization, so a step costs a few launches whatever the parameter count. A launch goes out as soon as its 256 are collected, while the host builds the rest. On any other GPU, Hopper included, each launch steps one parameter. bf16 and fp32 parameters never share a launch. The optimizer's build line names the step the run's parameters take: `fused Triton step, up to 256 per launch`, `up to 1 per launch`, or `eager step` off CUDA.
+
+An fp32 parameter takes the same launch without stochastic rounding: one pass reads the weight, gradient and both moments and writes the weight and moments, 28 bytes per element with an fp32 gradient. The eager fp32 update it replaces ran about ten kernels per tensor with full-size temporaries. The kernel rounds where the eager CUDA step rounds: it is compiled without fp contraction, fuses only the three multiply-adds ATen fuses, multiplies by the reciprocal of the bias correction as ATen does for a host scalar divisor, and takes square root and division round-to-nearest. On a skipped step it writes nothing, where the eager step could turn a -0.0 weight +0.0.
 
 A per-step table, copied to the device pinned and non-blocking, holds one row per tensor: its local-shard offsets, element count, scalars, seed and first program. Each program steps up to 16 consecutive 1024-element blocks of one tensor, which it finds by binary search over the first-program column (8 probes at the cap). The block's index within its tensor keys the Philox counter, so every element draws the noise a launch over its tensor alone would, and the result is bit-identical to stepping each tensor in its own launch.
 
@@ -45,7 +47,7 @@ The compiled FMA association of an element depends on its register, so a launch 
 
 `defer_grad_scale(coef)` hands the step a device scalar that the kernel multiplies into each gradient as it reads it. The EP clip uses it in place of a `_foreach_mul_` over every gradient, whose fp32-scalar-on-bf16 form runs one unvectorized kernel per parameter. It does so whenever the optimizer exposes the hook and the optimizer's parameters with gradients are exactly the clipped ones. The gradients stay unscaled until the step, and `zero_grad` drops a scale no step consumed. So a `TrainerCallback.on_pre_optimizer_step`, which Hugging Face documents as running after clipping, sees the unclipped gradients. The reported `grad_norm` is the pre-clip norm either way.
 
-`skip_next_step_if(flag)` (`halo/optimizers/step_skip.py`) hands the next step a 0-dim device bool. With the flag set, the fused kernel steps no block and the eager bf16 path keeps every old value. The fp32 path carries the flag in its own ops: decay factors of one, an infinite `eps` and the gradient selected to -0.0, one select per parameter. Its weights and moments keep their values, though a -0.0 weight can turn +0.0.
+`skip_next_step_if(flag)` (`halo/optimizers/step_skip.py`) hands the next step a 0-dim device bool. With the flag set, the fused kernel steps no block and the eager bf16 path keeps every old value. The eager fp32 path (off CUDA or with `use_triton=False`) carries the flag in its own ops: decay factors of one, an infinite `eps` and the gradient selected to -0.0, one select per parameter. Its weights and moments keep their values, though a -0.0 weight can turn +0.0.
 
 The host bookkeeping (`state["step"]` and first-step state) still moves until `settle_step(skipped)` rolls it back, and `settle_step` drops the copy of the old state either way. With the flag unset, the step writes what a step without the flag does, bit for bit. The [non-finite step guard](../reference/trainer-architecture.md#non-finite-steps) skips this way, so it never waits for its verdict.
 
@@ -95,7 +97,7 @@ To build it directly, call `AdamWBF16(model.named_parameters(), lr=1e-4, betas=(
 
 ## Master-weight and grad-reduce options
 
-AdamWBF16 picks the update by each parameter's dtype: bf16 parameters take the fused Triton SR path, and fp32 parameters take standard in-place AdamW (DTensor-aware). So it composes with `fp32_router` and `fp32_experts`, whose parameters stay fp32, and with `fp32_non_ep_params`.
+AdamWBF16 picks the update by each parameter's dtype: bf16 parameters take the fused Triton SR path, and fp32 parameters take standard AdamW without rounding, in the [fused launch](#fused-launch) on CUDA (DTensor-aware). So it composes with `fp32_router` and `fp32_experts`, whose parameters stay fp32, and with `fp32_non_ep_params`.
 
 `fp32_non_ep_params: true` moves the non-expert parameters to fp32 storage (12 B/param) for exact updates, while experts stay bf16 with SR. Use it for headroom on a large-vocabulary `lm_head` and embeddings. On a MoE at `ep_size: 1` it needs `fsdp_shard_ep1_experts: false`; otherwise the FSDP-managed experts would stay bf16 inside an fp32 shard group, and the loader's `reject_unsupported_model` refuses the pair ([Precision control](../parallelism/expert-parallelism.md#precision-control)).
 

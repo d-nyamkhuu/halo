@@ -79,6 +79,7 @@ _OWNERSHIP = {
     GradientClippingMixin: (
         "_compute_global_grad_norm",
         "_has_mixed_mesh_grads",
+        "_install_deferred_clip",
         "_install_ep_clip",
         "_install_qlora_clip",
         "_install_tp_clip",

@@ -29,6 +29,7 @@ from halo.optimizers.adamw_bf16 import (
     _SR_KEY,
     AdamWBF16,
     _adam_bf16_sr_kernel,
+    _can_fuse_fp32,
     _divisibility,
     _fused_update,
     _FusedUpdate,
@@ -66,6 +67,13 @@ import os
 os.environ["TRITON_INTERPRET"] = "1"
 from tests.common.adamw_bf16_reference import first_step_cancellation_mismatches
 print({_FIRST_STEP_MARKER!r} + "|".join(first_step_cancellation_mismatches()))
+"""
+_FP32_MARKER = "FUSED_FP32_MISMATCHES:"
+_FP32_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+from tests.common.adamw_bf16_reference import fp32_fused_mismatches
+print({_FP32_MARKER!r} + "|".join(fp32_fused_mismatches("cpu")))
 """
 _FUSED_VS_EAGER_PROBE = f"""
 import os
@@ -351,13 +359,13 @@ def test_only_sm100_and_sm103_launch_many_tensors_at_once(capability, major_mino
 @pytest.mark.parametrize(
     ("parameter", "major_minor", "named_step"),
     [
-        (_CudaParameter, (10, 3), f"(SR, fused Triton step, up to {_MAX_TENSORS_PER_LAUNCH} per launch)"),
-        (_CudaParameter, (9, 0), "(SR, fused Triton step, up to 1 per launch)"),
-        (nn.Parameter, (10, 3), "(SR, eager step)"),
+        (_CudaParameter, (10, 3), f"(fused Triton step, up to {_MAX_TENSORS_PER_LAUNCH} per launch)"),
+        (_CudaParameter, (9, 0), "(fused Triton step, up to 1 per launch)"),
+        (nn.Parameter, (10, 3), "(eager step)"),
     ],
     ids=["sm103", "sm90", "off_cuda"],
 )
-def test_the_build_line_names_the_step_the_bf16_params_take(capability, caplog, parameter, major_minor, named_step):
+def test_the_build_line_names_the_step_the_params_take(capability, caplog, parameter, major_minor, named_step):
     """The launch width moves step time between GPUs."""
     capability(major_minor)
     model = nn.Module()
@@ -375,6 +383,8 @@ def test_the_build_line_names_the_step_the_bf16_params_take(capability, caplog, 
 def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capability, major_minor):
     """Grads reallocated between steps (an FSDP2 reshard) are addressed where they now live."""
     capability(major_minor)
+    # One tensor per launch on SM90; small-tensor hybrid batching would regroup the expected launches.
+    monkeypatch.setenv("HALO_ADAMW_HYBRID_BATCH", "0")
     launches = []
     monkeypatch.setattr(
         adamw_bf16,
@@ -524,7 +534,16 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
         "grad_scale_ptr": scale_ptr,
         "skip_ptr": "*i1",
         **dict.fromkeys(
-            ("HAS_GRAD_SCALE", "HAS_SKIP", *specialization, "TABLE_SIZE", "BLOCKS_PER_PROGRAM", "BLOCK_SIZE"),
+            (
+                "HAS_GRAD_SCALE",
+                "HAS_SKIP",
+                *specialization,
+                "BF16_MASTER",
+                "UNMASKED_INTERIOR",
+                "TABLE_SIZE",
+                "BLOCKS_PER_PROGRAM",
+                "BLOCK_SIZE",
+            ),
             "constexpr",
         ),
     }
@@ -536,6 +555,8 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
         {
             "HAS_GRAD_SCALE": has_scale,
             "HAS_SKIP": has_skip,
+            "BF16_MASTER": True,
+            "UNMASKED_INTERIOR": False,
             "TABLE_SIZE": _MAX_TENSORS_PER_LAUNCH
             if divmod(target.arch, 10) in _MULTI_TENSOR_LAUNCH_CAPABILITIES
             else 1,
@@ -563,6 +584,141 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
     assert data_accesses(fused["ptx"]) == expected
     assert float_ops(fused["ptx"]) == float_ops(oracle["ptx"])
     assert _GLOBAL_ACCESS.findall(fused["ptx"]).count(_SKIP_FLAG_LOAD) == int(has_skip)
+
+
+@pytest.mark.parametrize("target", _TARGETS[:2], ids=lambda t: f"sm{t.arch}")
+def test_compiled_fp32_kernel_rounds_each_eager_op_apart(target):
+    """Only the three multiply-adds the eager step fuses run as FMAs, and sqrt and division round exactly: contracted,
+    the same launch fuses more."""
+    specialization = _specialization([(True, True, True, True, True)])
+    signature = {
+        **dict.fromkeys(("p_base", "grad_base", "ea_base", "easq_base"), "*fp32"),
+        "index_table": "*i64",
+        "hparam_table": "*fp32",
+        "num_tensors": "i32",
+        "grad_scale_ptr": "*fp32",
+        "skip_ptr": "*i1",
+        **dict.fromkeys(
+            (
+                "HAS_GRAD_SCALE",
+                "HAS_SKIP",
+                *specialization,
+                "BF16_MASTER",
+                "UNMASKED_INTERIOR",
+                "TABLE_SIZE",
+                "BLOCKS_PER_PROGRAM",
+                "BLOCK_SIZE",
+            ),
+            "constexpr",
+        ),
+    }
+    constexprs = {
+        "HAS_GRAD_SCALE": True,
+        "HAS_SKIP": True,
+        "BF16_MASTER": False,
+        "UNMASKED_INTERIOR": False,
+        "TABLE_SIZE": _MAX_TENSORS_PER_LAUNCH,
+        "BLOCKS_PER_PROGRAM": _BLOCKS_PER_PROGRAM,
+        "BLOCK_SIZE": SR_BLOCK_SIZE,
+        **specialization,
+    }
+    divisible = ("p_base", "grad_base", "ea_base", "easq_base", "index_table", "hparam_table", "grad_scale_ptr")
+
+    def fmas(fusion: bool) -> collections.Counter:
+        ptx = _compiled_asm(
+            _adam_bf16_sr_kernel,
+            target,
+            signature,
+            constexprs,
+            divisible,
+            maxnreg=_ADAM_MAX_REGISTERS,
+            enable_fp_fusion=fusion,
+        )["ptx"]
+        return collections.Counter(op for op in _FLOAT_OP.findall(ptx) if op.endswith(".f32"))
+
+    per_thread = SR_BLOCK_SIZE // (_ADAM_NUM_WARPS * 32)
+    unfused, contracted = fmas(False), fmas(True)
+    assert unfused["fma.rn.f32"] == 3 * per_thread, unfused
+    assert unfused["sqrt.rn.f32"] == per_thread and unfused["div.rn.f32"] >= per_thread, unfused
+    assert contracted["fma.rn.f32"] > unfused["fma.rn.f32"], "the probe cannot see contraction"
+
+
+def test_fp32_params_take_their_own_fused_launch(monkeypatch, capability):
+    """fp32 params (fp32_experts, fp32_non_ep_params) leave the eager per-tensor step for one launch per
+    specialization, uncontracted, beside the bf16 launch."""
+    capability((10, 0))
+    launches = []
+    monkeypatch.setattr(
+        adamw_bf16,
+        "_launch_fused",
+        lambda updates, *_: launches.append([update.tensors[0].dtype for update in updates]),
+    )
+    monkeypatch.setattr(
+        adamw_bf16, "_eager_adam_fp32_step", lambda *_, **__: pytest.fail("an fp32 CUDA param took the eager step")
+    )
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    dtypes = [torch.float32, torch.bfloat16] * 3
+    params = [_CudaParameter(torch.zeros(32, dtype=dtype)) for dtype in dtypes]
+    for p in params:
+        p.grad = torch.ones_like(p)
+    optimizer = AdamWBF16([(f"w{i}", p) for i, p in enumerate(params)], lr=1e-2)
+    versions = [p._version for p in params]
+    optimizer.step()
+    assert sorted(launches, key=str) == [[torch.bfloat16] * 3, [torch.float32] * 3]
+    assert [p._version for p in params] == [v + 1 for v in versions], "every fused param's version moves"
+
+
+@pytest.mark.parametrize("case", ["noncontiguous", "tensor_lr", "index_bound"])
+def test_fp32_fused_eligibility_preserves_eager_cases(case):
+    """The flat launch declines layouts, scalar types and sizes that the eager update accepts."""
+    group = {"lr": 1e-2, "betas": (0.9, 0.999), "eps": 1e-8, "weight_decay": 0.01}
+    if case == "noncontiguous":
+        param = _CudaParameter(torch.zeros(4, 8, dtype=torch.float32).t())
+        param.grad = torch.ones_like(param)
+        state = {"step": 1, "exp_avg": torch.zeros_like(param), "exp_avg_sq": torch.zeros_like(param)}
+    elif case == "tensor_lr":
+        param = _CudaParameter(torch.zeros(32, dtype=torch.float32))
+        param.grad = torch.ones_like(param)
+        state = {"step": 1, "exp_avg": torch.zeros_like(param), "exp_avg_sq": torch.zeros_like(param)}
+        group["lr"] = torch.tensor(1e-2)
+    else:
+
+        class _HugeTensor:
+            dtype = torch.float32
+
+            def __init__(self):
+                self.grad = self
+
+            def numel(self):
+                return 2**31
+
+            def is_contiguous(self):
+                return True
+
+        huge = _HugeTensor()
+        param = huge
+        state = {"step": 1, "exp_avg": huge, "exp_avg_sq": huge}
+
+    assert not _can_fuse_fp32(param, state, group)
+
+
+@pytest.mark.parametrize("case", ["noncontiguous", "tensor_lr"], ids=["strided", "tensor_lr"])
+def test_fp32_cuda_fallback_runs_the_eager_update(monkeypatch, case):
+    """Unsupported FP32 layouts and tensor learning rates must not enter the flat launch."""
+    if case == "noncontiguous":
+        param = _CudaParameter(torch.zeros(4, 8, dtype=torch.float32).t())
+        lr = 1e-2
+    else:
+        param = _CudaParameter(torch.zeros(32, dtype=torch.float32))
+        lr = torch.tensor(1e-2)
+    param.grad = torch.ones_like(param)
+    monkeypatch.setattr(adamw_bf16, "_launch_fused", lambda *_: pytest.fail("ineligible FP32 update was fused"))
+    optimizer = AdamWBF16([("w", param)], lr=lr)
+    optimizer.step()
+
+
+def test_fused_fp32_kernel_matches_lone_launches_and_the_eager_step_interpreted():
+    assert probe_findings(_FP32_PROBE, _FP32_MARKER) == []
 
 
 def test_lookup_matches_the_block_scan_interpreted():

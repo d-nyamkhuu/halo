@@ -55,6 +55,18 @@ def test_local_value_matches_the_per_tensor_reference(topology):
         assert got[empty].item() == 0.0
 
 
+def test_cached_norms_preserve_shard_order_and_the_selected_subset():
+    shards = _shards(0, "expert", 4)
+    cached = {id(p): p.float().norm() for p in shards[::2]}
+    selected = shards[1:]
+    torch.testing.assert_close(
+        local_grad_norm_sq(selected, device="cpu", cached=cached),
+        local_grad_norm_sq(selected, device="cpu"),
+        rtol=0,
+        atol=0,
+    )
+
+
 def _worker(rank: int, out: str) -> None:
     failures = []
     for topology, names in TOPOLOGY_BUCKETS.items():

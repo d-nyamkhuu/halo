@@ -1,7 +1,7 @@
 """AdamW with bf16 master weights and moments (6 B/param), stochastically rounded so a sub-ULP ``lr*step`` update
-and the non-negative second moment stay unbiased. The fused step advances ``_version`` itself, as its Triton stores
-are invisible to ATen and every reader of the counter, autograd's check on saved tensors among them, must see each
-write."""
+and the non-negative second moment stay unbiased; fp32 params (``fp32_router`` / ``fp32_experts``) take the same fused
+launch without rounding. The fused step advances ``_version`` itself, as its Triton stores are invisible to ATen and
+every reader of the counter, autograd's check on saved tensors among them, must see each write."""
 
 import functools
 import logging
@@ -15,6 +15,8 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from halo.env import env_flag
+from halo.log import report_backend
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -55,8 +57,14 @@ _ROW_WD_FACTOR = tl.constexpr(5)
 # is off by that rounding over 1 - beta (1.3e-5 relative at beta2 0.999), which the bias correction does not cancel.
 _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
+# The master dtypes the fused launch steps: bf16 with stochastic rounding, fp32 without.
+_FUSED_DTYPES = frozenset({torch.bfloat16, torch.float32})
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
 _MAX_TENSORS_PER_LAUNCH = 256
+# Small-tensor hybrid batching threshold & table size on architectures whose default launch steps one tensor (SM90/SM120):
+# tensors under 262,144 elements (<512 KiB bf16) batch together into TABLE_SIZE=128 while large tensors keep TABLE_SIZE=1.
+_SMALL_TENSOR_BATCH_THRESHOLD = 262_144
+_SMALL_TENSOR_TABLE_SIZE = 128
 # B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at TABLE_SIZE 1,
 # which compiles to a lone tensor's per-element code.
 _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(10, 0), (10, 3)})
@@ -102,6 +110,101 @@ def _program_blocks(
     return tensor, n_elements, first, tl.minimum(first + BLOCKS_PER_PROGRAM, tl.cdiv(n_elements, BLOCK_SIZE))
 
 
+@triton.jit
+def _adamw_step_block(
+    p_base,
+    grad_base,
+    ea_base,
+    easq_base,
+    hparam_table,
+    num_tensors,
+    grad_scale_ptr,
+    tensor,
+    n_elements,
+    seed,
+    p_off,
+    grad_off,
+    ea_off,
+    easq_off,
+    beta1,
+    beta2,
+    step_size,
+    bc2_sqrt,
+    eps,
+    wd_factor,
+    block,
+    HAS_GRAD_SCALE: tl.constexpr,
+    BF16_MASTER: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    QUARTER: tl.constexpr,
+    MASKED: tl.constexpr,
+):
+    lane = tl.arange(0, QUARTER)
+    offsets = block * BLOCK_SIZE + (lane[:, None] * 4 + tl.arange(0, 4)[None, :])
+    if MASKED:
+        mask = offsets < n_elements
+        p = tl.load(p_base + p_off + offsets, mask=mask).to(tl.float32)
+        grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask)
+        ea = tl.load(ea_base + ea_off + offsets, mask=mask).to(tl.float32)
+        easq = tl.load(easq_base + easq_off + offsets, mask=mask).to(tl.float32)
+    else:
+        p = tl.load(p_base + p_off + offsets).to(tl.float32)
+        grad_raw = tl.load(grad_base + grad_off + offsets)
+        ea = tl.load(ea_base + ea_off + offsets).to(tl.float32)
+        easq = tl.load(easq_base + easq_off + offsets).to(tl.float32)
+
+    grad = grad_raw.to(tl.float32)
+    if HAS_GRAD_SCALE:
+        scale = tl.load(grad_scale_ptr).to(grad_raw.dtype).to(tl.float32)
+        grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)
+
+    # Read here: hoisted, they change sm_100/sm_103's f32x2 pairing against the per-parameter kernel.
+    one_minus_beta1 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA1 * num_tensors + tensor)
+    one_minus_beta2 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA2 * num_tensors + tensor)
+    ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
+
+    if BF16_MASTER:
+        easq = tl.fma(one_minus_beta2 * grad, grad, beta2 * easq)
+        # exp_avg is a signed ~zero-mean EMA, so nearest rounding is already unbiased.
+        if MASKED:
+            tl.store(ea_base + ea_off + offsets, ea.to(tl.bfloat16), mask=mask)
+        else:
+            tl.store(ea_base + ea_off + offsets, ea.to(tl.bfloat16))
+
+        r0, r1, r2, r3 = tl.randint4x(seed, block * QUARTER + lane)
+        bits = tl.reshape(tl.join(tl.join(r0, r1), tl.join(r2, r3)), (QUARTER, 4)).to(tl.uint32, bitcast=True)
+        easq_noise = (bits >> 16).to(tl.int32)
+        rand_noise = (bits & 0xFFFF).to(tl.int32)
+
+        # Near the bf16 underflow floor nearest rounding biases this accumulator, and the step, by tens of percent.
+        easq_out = sr_round_to_bf16(easq, easq_noise)
+        # The weight update reads the un-rounded second moment.
+        p = p * wd_factor
+        denom = tl.math.sqrt(easq) / bc2_sqrt + eps
+        p = p - step_size * ea / denom
+        p_out = sr_round_to_bf16(p, rand_noise)
+        if MASKED:
+            tl.store(easq_base + easq_off + offsets, easq_out, mask=mask)
+            tl.store(p_base + p_off + offsets, p_out, mask=mask)
+        else:
+            tl.store(easq_base + easq_off + offsets, easq_out)
+            tl.store(p_base + p_off + offsets, p_out)
+    else:
+        # ATen's addcmul_(grad, grad, value=1-beta2) multiplies grad*grad before scaling by (1-beta2).
+        easq = tl.fma(one_minus_beta2, grad * grad, beta2 * easq)
+        # ATen divides by a host scalar as a multiply by its host-computed fp64 reciprocal (passed in bc2_sqrt).
+        denom = tl.sqrt_rn(easq) * bc2_sqrt + eps
+        p = tl.fma(-step_size, tl.div_rn(ea, denom), p * wd_factor)
+        if MASKED:
+            tl.store(ea_base + ea_off + offsets, ea, mask=mask)
+            tl.store(easq_base + easq_off + offsets, easq, mask=mask)
+            tl.store(p_base + p_off + offsets, p, mask=mask)
+        else:
+            tl.store(ea_base + ea_off + offsets, ea)
+            tl.store(easq_base + easq_off + offsets, easq)
+            tl.store(p_base + p_off + offsets, p)
+
+
 @triton.jit(do_not_specialize=["num_tensors"])
 def _adam_bf16_sr_kernel(
     p_base,
@@ -120,11 +223,15 @@ def _adam_bf16_sr_kernel(
     GRAD_ALIGNED: tl.constexpr,
     EA_ALIGNED: tl.constexpr,
     EASQ_ALIGNED: tl.constexpr,
+    BF16_MASTER: tl.constexpr,
+    UNMASKED_INTERIOR: tl.constexpr,
     TABLE_SIZE: tl.constexpr,
     BLOCKS_PER_PROGRAM: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """Fused Adam step for a group of bf16 params: reads bf16, computes fp32, stochastically rounds the writes.
+    """Fused Adam step for a group of bf16 params (``BF16_MASTER``): reads bf16, computes fp32, stochastically rounds
+    the writes. Otherwise a group of fp32 params, rounded op by op as the eager fp32 step rounds on CUDA, which
+    :func:`_launch_fused` keeps by compiling it without fp contraction.
     A block's index within its tensor keys the noise exactly as a launch over that tensor alone would. The clip scale
     applies as CUDA's ``grad.mul_(scale)`` computes it, scale and product rounded to the gradient's dtype. The
     divisibility flags restore what the table loads hide from the compiler: the per-element code, each element's FMA
@@ -158,42 +265,40 @@ def _adam_bf16_sr_kernel(
     if EASQ_ALIGNED:
         easq_off = tl.multiple_of(easq_off, _DIVISIBILITY // easq_base.dtype.element_ty.itemsize)
 
-    for block in range(first_block, end_block):
-        lane = tl.arange(0, QUARTER)
-        offsets = block * BLOCK_SIZE + (lane[:, None] * 4 + tl.arange(0, 4)[None, :])
-        mask = offsets < n_elements
-
-        p = tl.load(p_base + p_off + offsets, mask=mask).to(tl.float32)
-        grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask)
-        grad = grad_raw.to(tl.float32)
-        if HAS_GRAD_SCALE:
-            scale = tl.load(grad_scale_ptr).to(grad_raw.dtype).to(tl.float32)
-            grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)
-        ea = tl.load(ea_base + ea_off + offsets, mask=mask).to(tl.float32)
-        easq = tl.load(easq_base + easq_off + offsets, mask=mask).to(tl.float32)
-
-        # Read here: hoisted, they change sm_100/sm_103's f32x2 pairing against the per-parameter kernel.
-        one_minus_beta1 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA1 * num_tensors + tensor)
-        one_minus_beta2 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA2 * num_tensors + tensor)
-        ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
-        easq = tl.fma(one_minus_beta2 * grad, grad, beta2 * easq)
-
-        # exp_avg is a signed ~zero-mean EMA, so nearest rounding is already unbiased.
-        tl.store(ea_base + ea_off + offsets, ea.to(tl.bfloat16), mask=mask)
-
-        r0, r1, r2, r3 = tl.randint4x(seed, block * QUARTER + lane)
-        bits = tl.reshape(tl.join(tl.join(r0, r1), tl.join(r2, r3)), (QUARTER, 4)).to(tl.uint32, bitcast=True)
-        easq_noise = (bits >> 16).to(tl.int32)
-        rand_noise = (bits & 0xFFFF).to(tl.int32)
-
-        # Near the bf16 underflow floor nearest rounding biases this accumulator, and the step, by tens of percent.
-        tl.store(easq_base + easq_off + offsets, sr_round_to_bf16(easq, easq_noise), mask=mask)
-
-        # The weight update reads the un-rounded second moment.
-        p = p * wd_factor
-        denom = tl.math.sqrt(easq) / bc2_sqrt + eps
-        p = p - step_size * ea / denom
-        tl.store(p_base + p_off + offsets, sr_round_to_bf16(p, rand_noise), mask=mask)
+    full_end = tl.minimum(end_block, n_elements // BLOCK_SIZE) if UNMASKED_INTERIOR else first_block
+    for masked in tl.static_range(2):
+        if masked == 1 or UNMASKED_INTERIOR:
+            lo = tl.maximum(first_block, full_end) if masked == 1 else first_block
+            hi = end_block if masked == 1 else full_end
+            for block in range(lo, hi):
+                _adamw_step_block(
+                    p_base,
+                    grad_base,
+                    ea_base,
+                    easq_base,
+                    hparam_table,
+                    num_tensors,
+                    grad_scale_ptr,
+                    tensor,
+                    n_elements,
+                    seed,
+                    p_off,
+                    grad_off,
+                    ea_off,
+                    easq_off,
+                    beta1,
+                    beta2,
+                    step_size,
+                    bc2_sqrt,
+                    eps,
+                    wd_factor,
+                    block,
+                    HAS_GRAD_SCALE,
+                    BF16_MASTER,
+                    BLOCK_SIZE,
+                    QUARTER,
+                    masked == 1,
+                )
 
 
 class _FusedUpdate(NamedTuple):
@@ -246,14 +351,45 @@ def _specialization(divisible: Iterable[tuple[bool, ...]]) -> dict[str, bool]:
     return dict(zip(_DIVISIBILITY_FLAGS, distinct.pop(), strict=True))
 
 
-def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdate:
+def _fused_update(
+    p: Tensor, name: str, state: dict, group: dict, hparams: tuple[float, ...] | None = None
+) -> _FusedUpdate:
     tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
     step = state["step"]
     # The kernel derives both noise streams from the first seed.
     seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
-    beta1, beta2 = group["betas"]
-    hparams = (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
+    if hparams is None:
+        beta1, beta2 = group["betas"]
+        hparams = (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
     return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
+
+
+def _can_fuse_fp32(p: Tensor, state: dict, group: dict) -> bool:
+    """Whether an FP32 update satisfies the flat, scalar-hyperparameter kernel contract.
+
+    The eager path accepts tensor learning rates and strided local shards. The multi-tensor Triton table does not:
+    it addresses each role as a flat range and stores its scalar hyperparameters in an FP32 table. Keep those cases
+    on the eager update, along with a 32-bit-safe element bound.
+    """
+    tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
+    n = tensors[0].numel()
+    step_size = _step_hparams(group, state["step"])[2]
+    return (
+        n < 2**31
+        and isinstance(step_size, (float, int))
+        and tensors[1].dtype in (torch.float32, torch.bfloat16)
+        and tensors[2].dtype == torch.float32
+        and tensors[3].dtype == torch.float32
+        and all(t.numel() == n and t.is_contiguous() for t in tensors)
+    )
+
+
+def _table_hparams(update: _FusedUpdate) -> tuple[float, ...]:
+    """For fp32 masters, replace ``bc2_sqrt`` with its float64 reciprocal (matching ATen's ``div_scalar``)."""
+    hp = update.hparams
+    if update.tensors[0].dtype == torch.bfloat16:
+        return hp
+    return (*hp[: _ROW_BC2_SQRT.value], 1.0 / hp[_ROW_BC2_SQRT.value], *hp[_ROW_BC2_SQRT.value + 1 :])
 
 
 def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int]:
@@ -283,8 +419,30 @@ def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int
             column.append(byte_offset // size)
         num_programs += (n + per_program - 1) // per_program
     index = torch.tensor(rows, dtype=torch.int64)
-    hparams = torch.tensor(list(zip(*(update.hparams for update in updates), strict=True)), dtype=torch.float32)
+    hparams = torch.tensor(
+        list(zip(*(_table_hparams(update) for update in updates), strict=True)), dtype=torch.float32
+    )
     return index, hparams, num_programs
+
+
+def adamw_unmasked_interior_enabled() -> bool:
+    """Resolved ``HALO_ADAMW_UNMASKED_INTERIOR`` flag (default on)."""
+    return env_flag("HALO_ADAMW_UNMASKED_INTERIOR", default=True)
+
+
+def adamw_hybrid_batch_enabled() -> bool:
+    """Resolved ``HALO_ADAMW_HYBRID_BATCH`` flag (default on)."""
+    return env_flag("HALO_ADAMW_HYBRID_BATCH", default=True)
+
+
+def _report_adamw_backend(cap: int) -> None:
+    if cap > 1:
+        choice = "multi_tensor"
+    elif adamw_hybrid_batch_enabled():
+        choice = "hybrid_batch"
+    else:
+        choice = "single_tensor"
+    report_backend("adamw", choice, cap=cap)
 
 
 def _launch_fused(
@@ -302,6 +460,7 @@ def _launch_fused(
             f"{table_size} for {len(updates)} tensors"
         )
     p, grad, exp_avg, exp_avg_sq = updates[0].tensors
+    bf16_master = p.dtype == torch.bfloat16
     _adam_bf16_sr_kernel[(num_programs,)](
         p,
         grad,
@@ -314,30 +473,133 @@ def _launch_fused(
         skip if skip is not None else grad,
         HAS_GRAD_SCALE=grad_scale is not None,
         HAS_SKIP=skip is not None,
+        BF16_MASTER=bf16_master,
+        UNMASKED_INTERIOR=adamw_unmasked_interior_enabled(),
         TABLE_SIZE=table_size,
         BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
         BLOCK_SIZE=SR_BLOCK_SIZE,
         num_warps=_ADAM_NUM_WARPS,
         maxnreg=_ADAM_MAX_REGISTERS,
+        # Contracted, a multiply and an add the eager fp32 step rounds apart would round once.
+        enable_fp_fusion=bf16_master,
         **_specialization(update.divisible for update in updates),
     )
 
 
 @functools.cache
 def _tensors_per_launch(device: torch.device) -> int:
-    if torch.cuda.get_device_capability(device) in _MULTI_TENSOR_LAUNCH_CAPABILITIES:
+    capability = torch.cuda.get_device_capability(device)
+    if capability in _MULTI_TENSOR_LAUNCH_CAPABILITIES:
         return _MAX_TENSORS_PER_LAUNCH
     return 1
 
 
-def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
-    """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
-    index, hparams, num_programs = _launch_tables(updates)
-    device = updates[0].tensors[0].device
-    # A pageable copy would synchronize the stream at the step's head.
-    index = index.pin_memory().to(device, non_blocking=True)
-    hparams = hparams.pin_memory().to(device, non_blocking=True)
-    _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
+def _dispatch_single_tensor_launches(
+    device: torch.device,
+    launches: Sequence[list[_FusedUpdate]],
+    grad_scale: Tensor | None,
+    skip: Tensor | None,
+    table_size: int,
+) -> None:
+    """Fast path for ``table_size == 1`` (SM90): pack every launch's 7-int64 index and 8-fp32 hparam table directly
+    into one flat host list per slab without per-parameter tensor allocations or slice copies."""
+    per_program = SR_BLOCK_SIZE * _BLOCKS_PER_PROGRAM
+    idx_vals: list[int] = []
+    hp_vals: list[float] = []
+    program_counts: list[int] = []
+    idx_stride = (_INDEX_ROWS + 1) & ~1  # 8 int64s = 64 B (16-byte aligned)
+    hp_stride = 8  # 8 fp32s = 32 B (16-byte aligned)
+    for launch in launches:
+        update = launch[0]
+        tensors = update.tensors
+        n = tensors[0].numel()
+        for tensor in tensors:
+            if tensor.numel() != n or not tensor.is_contiguous():
+                raise ValueError(
+                    f"AdamWBF16 steps contiguous, element-aligned local shards: got a {tuple(tensor.shape)} "
+                    f"tensor with strides {tensor.stride()} at byte offset 0 beside a {n}-element parameter"
+                )
+        idx_vals.extend((0, n, update.seed, 0, 0, 0, 0, 0))
+        hp_vals.extend(_table_hparams(update))
+        program_counts.append((n + per_program - 1) // per_program)
+    idx_dev = torch.tensor(idx_vals, dtype=torch.int64).pin_memory().to(device, non_blocking=True)
+    hp_dev = torch.tensor(hp_vals, dtype=torch.float32).pin_memory().to(device, non_blocking=True)
+    for i, (launch, num_programs) in enumerate(zip(launches, program_counts, strict=True)):
+        ioff = i * idx_stride
+        hoff = i * hp_stride
+        _launch_fused(
+            launch,
+            idx_dev[ioff : ioff + _INDEX_ROWS].view(_INDEX_ROWS, 1),
+            hp_dev[hoff : hoff + hp_stride].view(hp_stride, 1),
+            num_programs,
+            grad_scale,
+            skip,
+            table_size,
+        )
+
+
+def _dispatch_fused_launches(
+    launches: Sequence[list[_FusedUpdate]], grad_scale: Tensor | None, skip: Tensor | None
+) -> None:
+    """Pack every fused launch's tables into one pinned H2D slab per device (2 copies total instead of 2 per launch),
+    preserving 16-byte slice alignment so Triton's pointer divisibility matches lone launches."""
+    if not launches:
+        return
+    launches_by_device: dict[torch.device, list[list[_FusedUpdate]]] = defaultdict(list)
+    for launch in launches:
+        launches_by_device[launch[0].tensors[0].device].append(launch)
+    for device, dev_launches in launches_by_device.items():
+        table_size = _tensors_per_launch(device)
+        _report_adamw_backend(table_size)
+        if len(dev_launches) > 1 and all(len(launch) == 1 for launch in dev_launches):
+            _dispatch_single_tensor_launches(device, dev_launches, grad_scale, skip, table_size)
+            continue
+        entries = [(launch, *_launch_tables(launch)) for launch in dev_launches]
+        if len(entries) == 1:
+            launch, index, hparams, num_programs = entries[0]
+            eff_table = _SMALL_TENSOR_TABLE_SIZE if (table_size == 1 and len(launch) > 1) else table_size
+            _launch_fused(
+                launch,
+                index.pin_memory().to(device, non_blocking=True),
+                hparams.pin_memory().to(device, non_blocking=True),
+                num_programs,
+                grad_scale,
+                skip,
+                eff_table,
+            )
+            continue
+        # 16-byte alignment: 2 int64s (16 B) and 4 float32s (16 B).
+        idx_spans: list[tuple[int, int]] = []
+        hp_spans: list[tuple[int, int]] = []
+        idx_total = 0
+        hp_total = 0
+        for _, index, hparams, _ in entries:
+            n_idx = index.numel()
+            n_hp = hparams.numel()
+            idx_spans.append((idx_total, n_idx))
+            hp_spans.append((hp_total, n_hp))
+            idx_total += (n_idx + 1) & ~1
+            hp_total += (n_hp + 3) & ~3
+        idx_host = torch.empty(idx_total, dtype=torch.int64)
+        hp_host = torch.empty(hp_total, dtype=torch.float32)
+        for (_, index, hparams, _), (ioff, inum), (hoff, hnum) in zip(entries, idx_spans, hp_spans, strict=True):
+            idx_host[ioff : ioff + inum].copy_(index.reshape(-1))
+            hp_host[hoff : hoff + hnum].copy_(hparams.reshape(-1))
+        idx_dev = idx_host.pin_memory().to(device, non_blocking=True)
+        hp_dev = hp_host.pin_memory().to(device, non_blocking=True)
+        for (launch, index, hparams, num_programs), (ioff, inum), (hoff, hnum) in zip(
+            entries, idx_spans, hp_spans, strict=True
+        ):
+            eff_table = _SMALL_TENSOR_TABLE_SIZE if (table_size == 1 and len(launch) > 1) else table_size
+            _launch_fused(
+                launch,
+                idx_dev[ioff : ioff + inum].view(index.shape),
+                hp_dev[hoff : hoff + hnum].view(hparams.shape),
+                num_programs,
+                grad_scale,
+                skip,
+                eff_table,
+            )
 
 
 def _scaled_grad(grad: Tensor, grad_scale: Tensor | None) -> Tensor:
@@ -386,9 +648,47 @@ def _eager_adam_bf16_step(
     torch.autograd.graph.increment_version(p)
 
 
+def _eager_adam_fp32_step(
+    p: Tensor,
+    grad: Tensor,
+    exp_avg: Tensor,
+    exp_avg_sq: Tensor,
+    step_size: float,
+    bc2_sqrt: float,
+    eps: float,
+    wd_factor: float,
+    beta1: float,
+    beta2: float,
+    decays: bool,
+    grad_scale: Tensor | None = None,
+    skip: Tensor | None = None,
+    flagged_operands: tuple[Tensor, ...] | None = None,
+) -> None:
+    """Eager AdamW step for one fp32 parameter; a ``skip`` rides its :func:`_flagged_fp32_operands`."""
+    # _foreach_* cannot mix FSDP2 DTensor params with plain tensors. All four tensors share one sharding, so the
+    # pointwise update on local shards writes through.
+    p_data = to_local(p).detach()
+    exp_avg = to_local(exp_avg)
+    exp_avg_sq = to_local(exp_avg_sq)
+    grad_fp32 = _scaled_grad(to_local(grad), grad_scale).float()
+    ea_decay, easq_decay, p_decay, denom_eps = beta1, beta2, wd_factor, eps
+    if skip is not None:
+        if flagged_operands is None:
+            flagged_operands = _flagged_fp32_operands(skip, p_data.dtype, beta1, beta2, wd_factor, eps)
+        skipped_grad, ea_decay, easq_decay, p_decay, denom_eps = flagged_operands
+        # A select, as a non-finite gradient survives multiplication by zero.
+        grad_fp32 = torch.where(skip, skipped_grad, grad_fp32)
+    exp_avg.mul_(ea_decay).add_(grad_fp32, alpha=1.0 - beta1)
+    exp_avg_sq.mul_(easq_decay).addcmul_(grad_fp32, grad_fp32, value=1.0 - beta2)
+    if decays:
+        p_data.mul_(p_decay)
+    denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
+    p_data.addcdiv_(exp_avg, denom, value=-step_size)
+
+
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
-    """bf16 params take the fused Triton step (eager with ``use_triton=False`` or off CUDA), many per launch on
-    sm_100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
+    """bf16 and fp32 params take the fused Triton step (eager with ``use_triton=False`` or off CUDA), many per launch
+    on sm_100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW, unrounded."""
 
     def __init__(
         self,
@@ -435,10 +735,16 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         skip = self._take_step_skip(self.param_groups)
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+        small_pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+        hybrid_batch = adamw_hybrid_batch_enabled()
+        ready_launches: list[list[_FusedUpdate]] = []
         fused_params = []
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
             flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
+            beta1, beta2 = group["betas"]
+            one_minus_beta1, one_minus_beta2 = 1.0 - beta1, 1.0 - beta2
+            hparams_by_step: dict[int, tuple[float, ...]] = {}
             for p, name in zip(group["params"], group["param_names"], strict=True):
                 # A param with no grad counts too, so replicas whose grad presence differs agree on its seed's step.
                 state = self.state[p]
@@ -450,16 +756,34 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 if p.grad is None:
                     continue
 
-                if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
+                if (
+                    self._use_triton
+                    and p.is_cuda
+                    and (p.dtype == torch.bfloat16 or (p.dtype == torch.float32 and _can_fuse_fp32(p, state, group)))
+                ):
                     fused_params.append(p)
-                    update = _fused_update(p, name, state, group)
-                    if not update.tensors[0].numel():
+                    step = state["step"]
+                    hparams = hparams_by_step.get(step)
+                    if hparams is None:
+                        hparams = (*_step_hparams(group, step), one_minus_beta1, one_minus_beta2)
+                        hparams_by_step[step] = hparams
+                    update = _fused_update(p, name, state, group, hparams=hparams)
+                    numel = update.tensors[0].numel()
+                    if not numel:
+                        continue
+                    cap = _tensors_per_launch(update.tensors[0].device)
+                    if cap == 1 and hybrid_batch and numel < _SMALL_TENSOR_BATCH_THRESHOLD:
+                        launch = small_pending[update.group_key]
+                        launch.append(update)
+                        if len(launch) == _SMALL_TENSOR_TABLE_SIZE:
+                            ready_launches.append(launch)
+                            small_pending[update.group_key] = []
                         continue
                     launch = pending[update.group_key]
                     launch.append(update)
-                    if len(launch) == _tensors_per_launch(update.tensors[0].device):
-                        _fused_adam_bf16_step(launch, grad_scale, skip)
-                        launch.clear()
+                    if len(launch) == cap:
+                        ready_launches.append(launch)
+                        pending[update.group_key] = []
                     continue
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
                 if p.dtype == torch.bfloat16:
@@ -480,31 +804,33 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     )
                     continue
 
-                # _foreach_* cannot mix FSDP2 DTensor params with plain tensors. All four tensors share one sharding,
-                # so the pointwise update on local shards writes through.
-                p_data = to_local(p).detach()
-                exp_avg = to_local(state["exp_avg"])
-                exp_avg_sq = to_local(state["exp_avg_sq"])
-                grad_fp32 = _scaled_grad(to_local(p.grad), grad_scale).float()
-                ea_decay, easq_decay, p_decay, denom_eps = beta1, beta2, wd_factor, eps
-                if skip is not None:
-                    if p_data.dtype not in flagged_operands:
-                        flagged_operands[p_data.dtype] = _flagged_fp32_operands(
-                            skip, p_data.dtype, beta1, beta2, wd_factor, eps
-                        )
-                    skipped_grad, ea_decay, easq_decay, p_decay, denom_eps = flagged_operands[p_data.dtype]
-                    # A select, as a non-finite gradient survives multiplication by zero.
-                    grad_fp32 = torch.where(skip, skipped_grad, grad_fp32)
-                exp_avg.mul_(ea_decay).add_(grad_fp32, alpha=1.0 - beta1)
-                exp_avg_sq.mul_(easq_decay).addcmul_(grad_fp32, grad_fp32, value=1.0 - beta2)
-                if group["weight_decay"] != 0.0:
-                    p_data.mul_(p_decay)
-                denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
-                p_data.addcdiv_(exp_avg, denom, value=-step_size)
+                if skip is not None and p.dtype not in flagged_operands:
+                    flagged_operands[p.dtype] = _flagged_fp32_operands(skip, p.dtype, beta1, beta2, wd_factor, eps)
+                _eager_adam_fp32_step(
+                    p,
+                    p.grad,
+                    state["exp_avg"],
+                    state["exp_avg_sq"],
+                    step_size,
+                    bc2_sqrt,
+                    eps,
+                    wd_factor,
+                    beta1,
+                    beta2,
+                    group["weight_decay"] != 0.0,
+                    grad_scale,
+                    skip,
+                    flagged_operands.get(p.dtype),
+                )
 
         for launch in pending.values():
             if launch:
-                _fused_adam_bf16_step(launch, grad_scale, skip)
+                ready_launches.append(launch)
+        for launch in small_pending.values():
+            if launch:
+                ready_launches.append(launch)
+        if ready_launches:
+            _dispatch_fused_launches(ready_launches, grad_scale, skip)
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
         return loss
@@ -521,17 +847,16 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
         weight_decay=args.weight_decay,
     )
     if is_global_main_process():
-        bf16_params = [p for g in grouped for p in g["params"] if p.dtype == torch.bfloat16]
-        bf16_count = sum(p.numel() for p in bf16_params)
-        fp32_count = sum(p.numel() for g in grouped for p in g["params"] if p.dtype == torch.float32)
-        launch_device = next((p.device for p in bf16_params if p.is_cuda), None)
-        bf16_step = (
+        params = [p for g in grouped for p in g["params"]]
+        counts = {dtype: sum(p.numel() for p in params if p.dtype == dtype) for dtype in _FUSED_DTYPES}
+        launch_device = next((p.device for p in params if p.dtype in _FUSED_DTYPES and p.is_cuda), None)
+        step = (
             "eager step"
             if launch_device is None
             else f"fused Triton step, up to {_tensors_per_launch(launch_device)} per launch"
         )
         logger.info(
-            f"✓ AdamWBF16 optimizer: {bf16_count / 1e6:.1f}M bf16 params (SR, {bf16_step}), "
-            f"{fp32_count / 1e6:.1f}M fp32 params (standard)"
+            f"✓ AdamWBF16 optimizer ({step}): {counts[torch.bfloat16] / 1e6:.1f}M bf16 params (SR), "
+            f"{counts[torch.float32] / 1e6:.1f}M fp32 params (unrounded)"
         )
     return optimizer
