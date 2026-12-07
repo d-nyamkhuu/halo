@@ -1,11 +1,12 @@
 #!/usr/bin/env python
 """Nemotron-H's Mamba block at the release's shape on the CUDA conv kernel, whose packed path and recompute only run
-here: documents equal themselves alone, each GC mode equals no GC, the grouped body equals upstream's, and the recompute
-stays under its per-token memory bar."""
+here: documents equal themselves alone, each GC mode equals no GC, the scan kernels equal upstream's body, and the
+recompute stays under its per-token memory bar."""
 
 import functools
 import statistics
 import time
+from unittest.mock import patch
 
 import torch
 from torch.utils.checkpoint import checkpoint
@@ -83,11 +84,15 @@ def _graph_names(output: torch.Tensor) -> set[str]:
 
 
 def test_the_conv_kernel_runs(device: torch.device) -> None:
-    """The stack's proof of what it measured: the graph holds the kernel's backward, not a cuDNN convolution."""
+    """Training runs the fused convolution and scan inputs. Evaluation still dispatches the causal-conv kernel."""
     block = _block(device)
-    names = _graph_names(block(_hidden(2048, device)))
-    assert any("CausalConv1d" in name for name in names), sorted(names)
-    assert not any(name.startswith("Convolution") for name in names), sorted(names)
+    hidden = _hidden(2048, device)
+    names = _graph_names(block(hidden))
+    assert "_ConvStepBackward" in names, sorted(names)
+    assert "_ChunkScanBackward" in names, sorted(names)
+    assert "_GatedRMSNormBackward" in names, sorted(names)
+    eval_names = _graph_names(block.eval()(hidden))
+    assert any("CausalConv1d" in name for name in eval_names), sorted(eval_names)
 
 
 def test_a_document_equals_itself_alone(device: torch.device, lengths: tuple[int, ...]) -> None:
@@ -103,30 +108,27 @@ def test_a_document_equals_itself_alone(device: torch.device, lengths: tuple[int
     assert crossed >= _CROSSED, f"the whole row moved only {crossed}, so the row tests nothing"
 
 
-def test_upstreams_scan_refuses_the_marker(device: torch.device, stock_scan, stock_fused) -> None:
+def test_upstreams_scan_refuses_the_marker(device: torch.device, stock_scan, stock_fused, stock_mixer) -> None:
     """Upstream's dispatch raises on ``seq_idx`` without ``mamba-ssm``, so a packed row needs both replacements."""
-    nemotron_modeling.mamba2_chunk_scan, patched_scan = stock_scan, nemotron_modeling.mamba2_chunk_scan
-    nemotron_modeling.mamba2_split_conv1d_scan_combined, patched_fused = (
-        stock_fused,
-        nemotron_modeling.mamba2_split_conv1d_scan_combined,
-    )
     lengths = _DOCUMENTS["even"]
-    try:
+    with (
+        patch.object(nemotron_modeling, "mamba2_chunk_scan", stock_scan),
+        patch.object(nemotron_modeling, "mamba2_split_conv1d_scan_combined", stock_fused),
+        patch.object(nemotron_modeling.NemotronHMamba2Mixer, "forward", stock_mixer),
+        torch.no_grad(),
+    ):
         block = _block(device)
         try:
-            with torch.no_grad():
-                block(_hidden(sum(lengths), device), seq_idx=_seq_idx(lengths, device))
+            block(_hidden(sum(lengths), device), seq_idx=_seq_idx(lengths, device))
         except ValueError as error:
             assert "keep packed sequences apart" in str(error), error
         else:
             raise AssertionError("upstream took a packed row, so its dispatch no longer refuses and the pin is moot")
-    finally:
-        nemotron_modeling.mamba2_chunk_scan = patched_scan
-        nemotron_modeling.mamba2_split_conv1d_scan_combined = patched_fused
 
 
 def test_the_grouped_body_equals_upstreams(device: torch.device, stock_scan) -> None:
-    """On the kernel's fp32 path, where the CPU suite cannot reach a GEMM: output and gradients."""
+    """On CUDA, where the scan runs its Triton kernels and the CPU suite runs them only interpreted at small widths:
+    output and gradients at the release's widths."""
     block = _block(device)
     captured: dict[str, torch.Tensor] = {}
     scan = nemotron_modeling.mamba2_chunk_scan
@@ -136,12 +138,9 @@ def test_the_grouped_body_equals_upstreams(device: torch.device, stock_scan) -> 
         captured.update(arguments=(A.detach(), kwargs))
         return scan(hidden_states, dt, A, B, C, **kwargs)
 
-    nemotron_modeling.mamba2_chunk_scan = capture
-    try:
-        with torch.no_grad():
-            block(_hidden(_ROW_TOKENS, device))
-    finally:
-        nemotron_modeling.mamba2_chunk_scan = scan
+    # The BF16 training convolution enters the readout directly. Capture the standalone scan's inputs from evaluation.
+    with patch.object(nemotron_modeling, "mamba2_chunk_scan", capture), torch.no_grad():
+        block.eval()(_hidden(_ROW_TOKENS, device))
     A, kwargs = captured.pop("arguments")
     results = []
     for function in (stock_scan, nemotron_h._document_chunk_scan):
@@ -222,6 +221,7 @@ def _layer_milliseconds(device: torch.device, lengths: tuple[int, ...] | None) -
 def run(ctx):
     stock_scan = nemotron_modeling.mamba2_chunk_scan
     stock_fused = nemotron_modeling.mamba2_split_conv1d_scan_combined
+    stock_mixer = nemotron_modeling.NemotronHMamba2Mixer.forward
     apply_nemotron_h_patches()
     device = ctx.device
     checks: dict[str, bool] = {}
@@ -235,7 +235,7 @@ def run(ctx):
     record_check(
         checks,
         "upstreams_scan_refuses_the_marker",
-        lambda: test_upstreams_scan_refuses_the_marker(device, stock_scan, stock_fused),
+        lambda: test_upstreams_scan_refuses_the_marker(device, stock_scan, stock_fused, stock_mixer),
     )
     record_check(
         checks, "the_grouped_body_equals_upstreams", lambda: test_the_grouped_body_equals_upstreams(device, stock_scan)
