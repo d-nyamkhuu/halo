@@ -26,6 +26,7 @@ from halo.model_loading.parallel.freeze_patterns import freeze_parameters_by_pat
 from halo.model_loading.parallel.model_source import fetch_checkpoint_config
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, stamped_sinks_policy
 from halo.models.introspection.param_roles import EMBEDDING_HEAD_MARKERS, is_normalization_module
+from halo.models.lora_linear import fused_lora_linear_enabled, patch_peft_lora_linear
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec, expert_target_projections
 from halo.models.peft_adapters import adapted_tied_embeddings
@@ -393,6 +394,9 @@ def configure_adapter_training(
             stacklevel=2,
         )
 
+    if fused_lora_linear_enabled():
+        patch_peft_lora_linear()
+
     return build_peft_config(model, model_config)
 
 
@@ -493,6 +497,8 @@ def build_peft_model(model, peft_config, args, *, merge_existing: bool = True):
             prepare_kwargs["activation_checkpointing_kwargs"] = gc_kwargs
         model = prepare_model_for_kbit_training(model, **prepare_kwargs)
 
+    if fused_lora_linear_enabled():
+        patch_peft_lora_linear()
     model = get_peft_model(model, peft_config)
 
     casted = bool(getattr(args, "bf16", False) and getattr(model, "is_loaded_in_4bit", False))

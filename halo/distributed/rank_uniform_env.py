@@ -21,6 +21,7 @@ from halo.env import env_flag, fs_probe_timeout, nccl_timeout, store_timeout, we
 from halo.kernels import fp32_matmul, moe_permute, quack_grouped_mm
 from halo.kernels.fused_router import fused_router_enabled
 from halo.kernels.gradient_norm import fused_grad_norm_enabled
+from halo.kernels.inkling2_relative_attention import inkling2_triton_attn_enabled
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
@@ -71,6 +72,7 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_AUTO_GC_FRACTIONAL": auto_gc_fractional_setting(),
         "HALO_MANUAL_GC": manual_gc_enabled(),
         "HALO_MANUAL_GC_INTERVAL": manual_gc_interval(),
+        "HALO_INKLING2_TRITON_ATTN": inkling2_triton_attn_enabled(),
         "HALO_EP_CAPACITY_DEDUP": EP_CAPACITY_DEDUP,
         "HALO_DEEPEP_GPU_TIMEOUT_SECONDS": DEEPEP_GPU_TIMEOUT_S,
         "HALO_DEEPEP_NUM_SMS": DEEPEP_NUM_SMS,
