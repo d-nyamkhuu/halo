@@ -301,13 +301,13 @@ def lazy_load_findings(device) -> list[str]:
 
         def sort_and_gather_every_receive(receives=receives, local_experts=local_experts, biases=biases):
             for experts, weights, counts, upstream, tokens in receives:
-                token_idx, sorted_weights, expert_ids, ends, inv_map = sort_routing_by_expert(
+                token_idx, sorted_weights, expert_ids, _, inv_map = sort_routing_by_expert(
                     experts, weights, local_experts, counts
                 )
                 torch.autograd.grad(sorted_weights, weights, upstream)
                 MoEGatherPermute.apply(tokens, token_idx, inv_map)
                 for bias in biases:
-                    MoEExpertBiasGather.apply(bias, expert_ids, ends)
+                    MoEExpertBiasGather.apply(bias, expert_ids)
 
         findings += [
             f"top_k {top_k}, {local_experts} local experts: CUDA loaded {name} past the warm-up"
