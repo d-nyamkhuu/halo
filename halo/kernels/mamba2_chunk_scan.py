@@ -46,12 +46,12 @@ def _mamba_kernel_config(device_index: int) -> tuple[int, int, int, int, int, in
         return (256, 256, 4, 32, 32, 4)
     props = torch.cuda.get_device_properties(device_index)
     cap = (props.major, props.minor)
-    if cap == (9, 0):  # Hopper (H100/H200): 64 warps/SM, 227 KiB SMEM
+    if cap == (9, 0):  # Hopper (H100/H200): 64 warps/SM, 227 KiB SMEM, 4.8 TB/s HBM3e
+        return (512, 512, 4, 64, 64, 4)
+    if cap in ((10, 0), (10, 3)):  # Datacenter Blackwell (B200/B300): 64 warps/SM, 227 KiB SMEM, 8 TB/s HBM3e
+        return (512, 512, 4, 64, 64, 4)
+    if cap in ((12, 0), (12, 1)):  # Workstation Blackwell (SM120/121): 48 warps/SM, 99 KiB SMEM, 1.6 TB/s GDDR7
         return (256, 256, 4, 64, 64, 4)
-    if cap in ((10, 0), (10, 3)):  # Datacenter Blackwell (B200/B300): 64 warps/SM, 227 KiB SMEM
-        return (256, 256, 4, 64, 64, 4)
-    if cap in ((12, 0), (12, 1)):  # Workstation Blackwell (SM120/121): 48 warps/SM, 99 KiB SMEM
-        return (256, 256, 4, 64, 32, 4)
     # Portable fallback for any other compute capability.
     smem = getattr(props, "shared_memory_per_block", 0) or 0
     return (256, 256, 4, 64 if smem >= 65536 else 32, 32, 4)
@@ -651,7 +651,14 @@ def _fused_diag_scan_fwd_kernel(
     EXACT_P: tl.constexpr, STRIDE_ALIGN8: tl.constexpr,
 ):  # fmt: skip
     # Fuses _pack_x(x_pad) + _diag_weights_fwd + y_diag=M@x + _chunk_scan_fwd in one lower-triangular TC pass.
-    pid = tl.program_id(0).to(tl.int64)
+    # Tile indices are innermost on program_id(0) so all tiles of a head-chunk share x/cb in L2.
+    n_i: tl.constexpr = (CHUNK + BLOCK_M - 1) // BLOCK_M
+    n_p: tl.constexpr = (HEAD_DIM + BLOCK_P - 1) // BLOCK_P
+    linear = tl.program_id(0).to(tl.int64)
+    p_block = (linear % n_p).to(tl.int32)
+    rem = linear // n_p
+    i_block = (rem % n_i).to(tl.int32)
+    pid = rem // n_i
     head = pid % HEADS
     chunk = (pid // HEADS) % n_chunks
     batch = pid // (HEADS * n_chunks)
@@ -659,8 +666,6 @@ def _fused_diag_scan_fwd_kernel(
     groups = HEADS // GROUP_HEADS
     group = head // GROUP_HEADS
     q = head % GROUP_HEADS
-    i_block = tl.program_id(1)
-    p_block = tl.program_id(2)
     i = i_block * BLOCK_M + tl.arange(0, BLOCK_M)
     p = p_block * BLOCK_P + tl.max_contiguous(tl.arange(0, BLOCK_P), BLOCK_P)
     t_i = chunk * CHUNK + i
@@ -715,20 +720,23 @@ def _fused_diag_bwd_cb_kernel(
     FP32_SUM: tl.constexpr, ZERO_UPPER_SUMS: tl.constexpr,
 ):  # fmt: skip
     # Fuses _pack_x(x_pad, g_pad) + gx=g@x^T + _diag_bwd_scores without materialising gx or m_bwd.
-    pid = tl.program_id(0).to(tl.int64)
+    # Tile (i_block, j_block) is innermost on program_id(0) so all tiles of a group-chunk share x/grad_out in L2.
+    blocks: tl.constexpr = (CHUNK + BLOCK_R - 1) // BLOCK_R
+    linear = tl.program_id(0).to(tl.int64)
+    tile_id = (linear % (blocks * blocks)).to(tl.int32)
+    pid = linear // (blocks * blocks)
     groups = HEADS // GROUP_HEADS
     group = pid % groups
     bc = pid // groups
     batch = bc // n_chunks
     chunk = bc % n_chunks
-    i_block, j_block = tl.program_id(1), tl.program_id(2)
+    i_block, j_block = tile_id // blocks, tile_id % blocks
     i = i_block * BLOCK_R + tl.arange(0, BLOCK_R)
     j = j_block * BLOCK_R + tl.arange(0, BLOCK_R)
     in_i = i < CHUNK
     in_j = j < CHUNK
     in_chunk = in_i[:, None] & in_j[None, :]
     tile = i[:, None] * CHUNK + j[None, :]
-    blocks = tl.num_programs(2)
     if j_block > i_block:
         tl.store(
             grad_cb_ptr + (bc * groups + group) * CHUNK * CHUNK + tile,
@@ -818,7 +826,11 @@ def _fused_diag_bwd_du_epilogue_kernel(
     EXACT_P: tl.constexpr, STRIDE_ALIGN8: tl.constexpr,
 ):  # fmt: skip
     # Fuses du_diag=m_bwd^T@g + _chunk_scan_bwd_epilogue without materialising m_bwd, g_pad, or du_diag.
-    pid = tl.program_id(0).to(tl.int64)
+    # j_block is innermost on program_id(0) so all tiles of a head-chunk share cb/grad_out in L2.
+    n_j: tl.constexpr = (CHUNK + BLOCK_N - 1) // BLOCK_N
+    linear = tl.program_id(0).to(tl.int64)
+    j_block = (linear % n_j).to(tl.int32)
+    pid = linear // n_j
     head = pid % HEADS
     chunk = (pid // HEADS) % n_chunks
     batch = pid // (HEADS * n_chunks)
@@ -826,7 +838,6 @@ def _fused_diag_bwd_du_epilogue_kernel(
     groups = HEADS // GROUP_HEADS
     group = head // GROUP_HEADS
     q = head % GROUP_HEADS
-    j_block = tl.program_id(1)
     j = j_block * BLOCK_N + tl.arange(0, BLOCK_N)
     p = tl.max_contiguous(tl.arange(0, BLOCK_P), BLOCK_P)
     in_j = j < CHUNK
@@ -864,24 +875,25 @@ def _fused_diag_bwd_du_epilogue_kernel(
         )
         du_diag = tl.dot(tl.trans(m_bwd), g_i, du_diag, input_precision="ieee")
 
+    # Stage epilogue loads so at most 3 [BLOCK_N, BLOCK_P] fp32 tiles are live at once.
     dt_j = tl.load(dt_ptr + head_row + j, mask=in_j, other=0.0)
     local_exp = tl.load(local_exp_ptr + head_row + j, mask=in_j, other=0.0)
-    start_scale = tl.load(start_scale_ptr + head_row + j, mask=in_j, other=0.0)
-    x_j = tl.load(x_base + t_j[:, None] * st_eff + p[None, :], mask=cell_j, other=0.0).to(tl.float32)
-    grad_j = tl.load(g_base + t_j[:, None] * g_stride_t + p[None, :], mask=cell_j, other=0.0).to(tl.float32)
     group_base = (((batch * n_chunks + chunk) * groups + group) * CHUNK + j[:, None]) * (
         GROUP_HEADS * HEAD_DIM
     ) + q * HEAD_DIM
     du_state = tl.load(du_state_raw_ptr + group_base + p[None, :], mask=cell_j, other=0.0) * local_exp[:, None]
-    y_off_raw = tl.load(y_off_raw_ptr + group_base + p[None, :], mask=cell_j, other=0.0)
-    du = tl.where(cell_j, du_diag, 0.0) + du_state
-    grad_x = dt_j[:, None] * du + tl.load(d_ptr + head) * grad_j
-    out = grad_x_ptr + ((batch * seqlen + t_j[:, None]) * HEADS + head) * HEAD_DIM + p[None, :]
-    tl.store(out, grad_x.to(grad_x_ptr.dtype.element_ty), mask=cell_j)
-    tl.store(grad_dt_ptr + head_row + j, tl.sum(x_j * du, axis=1), mask=in_j)
+    x_j = tl.load(x_base + t_j[:, None] * st_eff + p[None, :], mask=cell_j, other=0.0).to(tl.float32)
     tl.store(state_term_ptr + head_row + j, dt_j * tl.sum(x_j * du_state, axis=1), mask=in_j)
+    du = tl.where(cell_j, du_diag, 0.0) + du_state
+    tl.store(grad_dt_ptr + head_row + j, tl.sum(x_j * du, axis=1), mask=in_j)
+    du_scaled = dt_j[:, None] * du
+    grad_j = tl.load(g_base + t_j[:, None] * g_stride_t + p[None, :], mask=cell_j, other=0.0).to(tl.float32)
+    out = grad_x_ptr + ((batch * seqlen + t_j[:, None]) * HEADS + head) * HEAD_DIM + p[None, :]
+    tl.store(out, (du_scaled + tl.load(d_ptr + head) * grad_j).to(grad_x_ptr.dtype.element_ty), mask=cell_j)
+    tl.store(grad_d_ptr + pid * n_j + j_block, tl.sum(tl.sum(grad_j * x_j, axis=1), axis=0))
+    start_scale = tl.load(start_scale_ptr + head_row + j, mask=in_j, other=0.0)
+    y_off_raw = tl.load(y_off_raw_ptr + group_base + p[None, :], mask=cell_j, other=0.0)
     tl.store(start_term_ptr + head_row + j, start_scale * tl.sum(grad_j * y_off_raw, axis=1), mask=in_j)
-    tl.store(grad_d_ptr + pid * tl.num_programs(1) + j_block, tl.sum(tl.sum(grad_j * x_j, axis=1), axis=0))
 
 
 @triton.jit(do_not_specialize=_LENGTH_ARGUMENTS)
@@ -892,15 +904,22 @@ def _fused_local_state_fwd_kernel(
     EXACT_P: tl.constexpr, EXACT_N: tl.constexpr, STRIDE_ALIGN8: tl.constexpr,
 ):  # fmt: skip
     # Fuses _pack_x(x, local_scale, group_major=True) + local=x_g^T@b_g without writing x_g.
-    pid = tl.program_id(0).to(tl.int64)
+    # Tile (p_block, n_block) is innermost on program_id(0) so tiles of a head-chunk share x/scale in L2.
+    n_p: tl.constexpr = (HEAD_DIM + BLOCK_P - 1) // BLOCK_P
+    n_n: tl.constexpr = (STATE + BLOCK_N - 1) // BLOCK_N
+    linear = tl.program_id(0).to(tl.int64)
+    n_block = (linear % n_n).to(tl.int32)
+    rem = linear // n_n
+    p_block = (rem % n_p).to(tl.int32)
+    pid = rem // n_p
     head = pid % HEADS
     chunk = (pid // HEADS) % n_chunks
     batch = pid // (HEADS * n_chunks)
     bc = batch * n_chunks + chunk
     groups = HEADS // GROUP_HEADS
     group = head // GROUP_HEADS
-    p = tl.program_id(1) * BLOCK_P + tl.max_contiguous(tl.arange(0, BLOCK_P), BLOCK_P)
-    n = tl.program_id(2) * BLOCK_N + tl.max_contiguous(tl.arange(0, BLOCK_N), BLOCK_N)
+    p = p_block * BLOCK_P + tl.max_contiguous(tl.arange(0, BLOCK_P), BLOCK_P)
+    n = n_block * BLOCK_N + tl.max_contiguous(tl.arange(0, BLOCK_N), BLOCK_N)
     sb_eff = (stride_xb // 8) * 8 if STRIDE_ALIGN8 else stride_xb
     st_eff = (stride_xt // 8) * 8 if STRIDE_ALIGN8 else stride_xt
     x_base = x_ptr + batch * sb_eff + head * stride_xh
@@ -919,24 +938,11 @@ def _fused_local_state_fwd_kernel(
         x_s = (x_blk * sc_k[:, None]).to(b_g_ptr.dtype.element_ty)
         b_blk = tl.load(b_base + k[:, None] * STATE + n[None, :], mask=mask_b, other=0.0)
         acc = tl.dot(tl.trans(x_s), b_blk, acc, input_precision="ieee")
-    out_mask = (
-        None
-        if (EXACT_P and EXACT_N)
-        else (
-            (p[:, None] < HEAD_DIM) & (n[None, :] < STATE)
-            if (not EXACT_P and not EXACT_N)
-            else (
-                (p[:, None] < HEAD_DIM) & tl.full((1, BLOCK_N), True, dtype=tl.int1)
-                if not EXACT_P
-                else tl.full((BLOCK_P, 1), True, dtype=tl.int1) & (n[None, :] < STATE)
-            )
-        )
-    )
     out_base = local_ptr + pid * HEAD_DIM * STATE + p[:, None] * STATE + n[None, :]
     if EXACT_P and EXACT_N:
         tl.store(out_base, acc)
     else:
-        tl.store(out_base, acc, mask=out_mask)
+        tl.store(out_base, acc, mask=(p[:, None] < HEAD_DIM) & (n[None, :] < STATE))
 
 
 @triton.jit(do_not_specialize=_LENGTH_ARGUMENTS)
@@ -947,14 +953,21 @@ def _fused_grad_b_bwd_kernel(
     EXACT_P: tl.constexpr, EXACT_N: tl.constexpr, STRIDE_ALIGN8: tl.constexpr,
 ):  # fmt: skip
     # Fuses _pack_x(x, local_scale, group_major=True) + grad_b_g=x_scaled@grad_local_g without writing x_scaled.
-    pid = tl.program_id(0).to(tl.int64)
+    # Tile (i_block, n_block) is innermost on program_id(0) so tiles of a group-chunk share x/grad_local in L2.
+    n_i: tl.constexpr = (CHUNK + BLOCK_M - 1) // BLOCK_M
+    n_n: tl.constexpr = (STATE + BLOCK_N - 1) // BLOCK_N
+    linear = tl.program_id(0).to(tl.int64)
+    n_block = (linear % n_n).to(tl.int32)
+    rem = linear // n_n
+    i_block = (rem % n_i).to(tl.int32)
+    pid = rem // n_i
     groups = HEADS // GROUP_HEADS
     group = pid % groups
     bc = pid // groups
     batch = bc // n_chunks
     chunk = bc % n_chunks
-    i = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
-    n = tl.program_id(2) * BLOCK_N + tl.max_contiguous(tl.arange(0, BLOCK_N), BLOCK_N)
+    i = i_block * BLOCK_M + tl.arange(0, BLOCK_M)
+    n = n_block * BLOCK_N + tl.max_contiguous(tl.arange(0, BLOCK_N), BLOCK_N)
     in_i = i < CHUNK
     t_i = chunk * CHUNK + i
     rows_i = in_i & (t_i < seqlen)
@@ -970,19 +983,6 @@ def _fused_grad_b_bwd_kernel(
         for p0 in range(0, HEAD_DIM, BLOCK_P):
             p = p0 + tl.max_contiguous(tl.arange(0, BLOCK_P), BLOCK_P)
             mask_x = rows_i[:, None] if EXACT_P else rows_i[:, None] & (p[None, :] < HEAD_DIM)
-            mask_gl = (
-                tl.full((BLOCK_P, BLOCK_N), True, dtype=tl.int1)
-                if (EXACT_P and EXACT_N)
-                else (
-                    (p[:, None] < HEAD_DIM) & (n[None, :] < STATE)
-                    if (not EXACT_P and not EXACT_N)
-                    else (
-                        (p[:, None] < HEAD_DIM) & tl.full((1, BLOCK_N), True, dtype=tl.int1)
-                        if not EXACT_P
-                        else tl.full((BLOCK_P, 1), True, dtype=tl.int1) & (n[None, :] < STATE)
-                    )
-                )
-            )
             x_blk = tl.load(
                 x_batch_base + head * stride_xh + t_i[:, None] * st_eff + p[None, :], mask=mask_x, other=0.0
             ).to(tl.float32)
@@ -990,7 +990,11 @@ def _fused_grad_b_bwd_kernel(
             if EXACT_P and EXACT_N:
                 gl_blk = tl.load(gl_head_base + p[:, None] * STATE + n[None, :])
             else:
-                gl_blk = tl.load(gl_head_base + p[:, None] * STATE + n[None, :], mask=mask_gl, other=0.0)
+                gl_blk = tl.load(
+                    gl_head_base + p[:, None] * STATE + n[None, :],
+                    mask=(p[:, None] < HEAD_DIM) & (n[None, :] < STATE),
+                    other=0.0,
+                )
             acc = tl.dot(x_s, gl_blk, acc, input_precision="ieee")
     out_mask = in_i[:, None] if EXACT_N else in_i[:, None] & (n[None, :] < STATE)
     tl.store(grad_b_g_ptr + (pid * CHUNK + i[:, None]) * STATE + n[None, :], acc, mask=out_mask)
@@ -1193,18 +1197,18 @@ class _Layout:
             self.state_blocks,
         )  # fmt: skip
         self.grid_fused_fwd = (
-            self.total_head_chunks, triton.cdiv(chunk_size, self.fused_fwd_bm),
-            triton.cdiv(self.head_dim, self.fused_fwd_bp),
+            self.total_head_chunks * triton.cdiv(chunk_size, self.fused_fwd_bm) * triton.cdiv(self.head_dim, self.fused_fwd_bp),
+            1, 1,
         )  # fmt: skip
-        self.grid_fused_bwd_cb = (self.n_group_chunks, self.row_blocks, self.row_blocks)
-        self.grid_fused_bwd_du = (self.total_head_chunks, self.fused_d_blocks, 1)
+        self.grid_fused_bwd_cb = (self.n_group_chunks * self.row_blocks * self.row_blocks, 1, 1)
+        self.grid_fused_bwd_du = (self.total_head_chunks * self.fused_d_blocks, 1, 1)
         self.grid_fused_local = (
-            self.total_head_chunks, triton.cdiv(self.head_dim, self.fused_fwd_bp),
-            triton.cdiv(self.state, self.fused_local_bn),
+            self.total_head_chunks * triton.cdiv(self.head_dim, self.fused_fwd_bp) * triton.cdiv(self.state, self.fused_local_bn),
+            1, 1,
         )  # fmt: skip
         self.grid_fused_gb = (
-            self.n_group_chunks, triton.cdiv(chunk_size, self.fused_gb_bm),
-            triton.cdiv(self.state, self.fused_local_bn),
+            self.n_group_chunks * triton.cdiv(chunk_size, self.fused_gb_bm) * triton.cdiv(self.state, self.fused_local_bn),
+            1, 1,
         )  # fmt: skip
 
     def group_chunks(self, tensor: torch.Tensor, stream: int = 0, key: tuple | None = None) -> torch.Tensor:
