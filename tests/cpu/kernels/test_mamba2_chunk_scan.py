@@ -183,6 +183,24 @@ def test_fast_host_kill_switch_matches_the_torch_construction():
     assert _probe("scan_findings", 'os.environ["HALO_MAMBA_FAST_HOST"] = "0"\n') == []
 
 
+def test_fast_kernels_kill_switch_and_arch_config():
+    assert _probe("scan_findings", 'os.environ["HALO_MAMBA_FAST_KERNELS"] = "0"\n') == []
+    cases = (
+        (9, 0, 227 * 1024, (256, 256, 4, 64, 64, 4)),
+        (10, 0, 227 * 1024, (256, 256, 4, 64, 64, 4)),
+        (10, 3, 227 * 1024, (256, 256, 4, 64, 64, 4)),
+        (12, 0, 99 * 1024, (256, 256, 4, 64, 32, 4)),
+        (12, 1, 99 * 1024, (256, 256, 4, 64, 32, 4)),
+        (8, 0, 48 * 1024, (256, 256, 4, 32, 32, 4)),
+    )
+    for major, minor, smem, expected in cases:
+        scan_mod._mamba_kernel_config.cache_clear()
+        props = SimpleNamespace(major=major, minor=minor, shared_memory_per_block=smem)
+        with patch.object(torch.cuda, "get_device_properties", return_value=props):
+            assert scan_mod._mamba_kernel_config(0) == expected
+    scan_mod._mamba_kernel_config.cache_clear()
+
+
 def test_chunk_document_starts_memoizes_and_handles_inference_and_strided():
     device = torch.device("cpu")
     scan_mod._none_doc_starts_cache.clear()
