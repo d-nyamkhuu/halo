@@ -615,6 +615,9 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_expert_gemm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_grouped_mm_empty_groups.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),
     "kernels/test_quack_grouped_mm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),
+    "kernels/test_quack_gated_epilogue.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "moe", "inkling2"), timeout=300
+    ),
     "kernels/test_quack_grouped_mm_stress.py": TestSpec(nproc=1, markers=("gpu", "full", "1gpu", "moe"), timeout=600),
     "kernels/test_liger_family_kernels.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
     "kernels/test_liger_routed_experts.py": TestSpec(
