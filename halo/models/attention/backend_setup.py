@@ -19,6 +19,7 @@ from halo.hardware import is_datacenter_blackwell_gpu, is_hopper_gpu
 from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
 from halo.log import report_backend
 from halo.models.attention.fa4_entry_points import install_fa4_entry_point_wrapper
+from halo.models.attention.fa4_fast_dispatch import install_fa4_fast_dispatch
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import attention_calls, non_causal_attention_calls
 from halo.models.attention.selection import (
@@ -55,6 +56,7 @@ CUDNN_SDPA_HOPPER_FIXED_VERSION = 92600
 def patch_transformers_flash_varlen_int_seqlen() -> None:
     """Pass varlen ``max_seqlen_{q,k}`` as python ints. FA4 compiles its head_dim-256 varlen kernels one way for a
     host-int bound and another for a tensor one; the warm-up warms the int variant, at one ``.item()`` per call."""
+    install_fa4_fast_dispatch()
     fn = flash_utils._process_flash_attention_kwargs
     if getattr(fn, "_halo_int_seqlen", False):
         return
