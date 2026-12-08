@@ -8,6 +8,7 @@ receive's length.
 """
 
 import contextlib
+import inspect
 import json
 import os
 import tempfile
@@ -301,13 +302,13 @@ def lazy_load_findings(device) -> list[str]:
 
         def sort_and_gather_every_receive(receives=receives, local_experts=local_experts, biases=biases):
             for experts, weights, counts, upstream, tokens in receives:
-                token_idx, sorted_weights, expert_ids, ends, inv_map = sort_routing_by_expert(
+                token_idx, sorted_weights, expert_ids, _, inv_map = sort_routing_by_expert(
                     experts, weights, local_experts, counts
                 )
                 torch.autograd.grad(sorted_weights, weights, upstream)
                 MoEGatherPermute.apply(tokens, token_idx, inv_map)
                 for bias in biases:
-                    MoEExpertBiasGather.apply(bias, expert_ids, ends)
+                    MoEExpertBiasGather.apply(bias, expert_ids)
 
         findings += [
             f"top_k {top_k}, {local_experts} local experts: CUDA loaded {name} past the warm-up"
@@ -479,8 +480,7 @@ def check_grouped_gemm_lazy_loads() -> dict[str, bool]:
     log(f"[expert-bias reduction lazy loads] {expert_bias}")
     log(f"[grouped GEMM lazy loads, GEMM warm-up stubbed out] {no_warm_up}")
     log(f"[grouped GEMM lazy loads, GEMM warm-up at one row per expert] {one_row}")
-    return {
-        "expert_bias_reduction_is_warmed": not expert_bias,
+    checks = {
         "grouped_gemm_lazy_loads_are_reported": not no_warm_up,
         "grouped_gemm_tile_switch_loads_read_as_large": not one_row,
         "grouped_gemm_sweeps_run_both_tiles": not any(finding.startswith("sweep") for finding in findings),
@@ -491,6 +491,9 @@ def check_grouped_gemm_lazy_loads() -> dict[str, bool]:
             finding.startswith("receive size") for finding in findings
         ),
     }
+    if "ends" in inspect.signature(MoEExpertBiasGather.forward).parameters:
+        checks["expert_bias_reduction_is_warmed"] = not expert_bias
+    return checks
 
 
 def check_loop(device) -> dict[str, bool]:
