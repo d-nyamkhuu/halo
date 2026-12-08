@@ -16,7 +16,6 @@ import torch
 import triton
 import triton.language as tl
 from torch import Tensor
-from torch.distributed.tensor import DTensor
 
 from halo.env import env_flag, env_int
 from halo.log import report_backend
@@ -77,16 +76,19 @@ _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(10, 0), (10, 3)})
 _BLOCKS_PER_PROGRAM = 16
 # Per-architecture register cap for _adam_bf16_sr_kernel (8 warps = 256 threads/CTA). The legacy 32-register cap
 # spilled to local memory across SM90 (32 B stack on TABLE_SIZE=128), SM100/103 (8-32 B stack), and SM120 (16 B
-# stack). On 64-warp/SM architectures (SM90, SM100/103), 48 eliminates aligned spills while keeping 62.5% occupancy
-# (5 CTAs/SM vs 50% at 64) and won paired ABBA on SM90; on 48-warp/SM SM120, 64 retains 66.7% occupancy (4 CTAs/SM)
-# while eliminating unaligned spills and won paired ABBA on RTX PRO 6000.
+# stack). Measured winners: SM90 (9, 0) = 48 (62.5% occ, 5 CTAs/SM) on H200; SM120 (12, 0) = 64 (66.7% occ, 4 CTAs/SM
+# on 48-warp/SM) on RTX PRO 6000. Assumed (pending B200 validation): SM100/103 (10, 0)/(10, 3) = 48 (matches uncapped
+# ptxas 13.2 on aligned variants and SM90's 64-warp/SM occupancy curve); SM121 (12, 1) = 64 (SM120 48-warp/SM family).
 _ADAM_MAX_REGISTERS = 48
 _ADAM_MAX_REGISTERS_BY_CAPABILITY: dict[tuple[int, int], int] = {
     (9, 0): 48,
     (10, 0): 48,
     (10, 3): 48,
     (12, 0): 64,
+    (12, 1): 64,
 }
+_WARNED_INVALID_MAX_REGISTERS: set[int] = set()
+_UNSET_MAXNREG: Any = object()
 _CACHE_RING_SLOTS = 3
 _SR_SEED_MASK_U64 = np.uint64((1 << 30) - 1)
 # Triton's launcher specializes an integer argument as divisible when it is a multiple of this, and a pointer
@@ -460,7 +462,9 @@ def adamw_max_registers_override() -> int | None:
     if value is None:
         return None
     if value < 0:
-        logger.warning(f"Ignoring HALO_ADAMW_MAX_REGISTERS={value!r} (expected >= 0); using per-arch default.")
+        if value not in _WARNED_INVALID_MAX_REGISTERS:
+            _WARNED_INVALID_MAX_REGISTERS.add(value)
+            logger.warning(f"Ignoring HALO_ADAMW_MAX_REGISTERS={value!r} (expected >= 0); using per-arch default.")
         return None
     return value
 
@@ -550,8 +554,11 @@ def _launch_fused(
     grad_scale: Tensor | None,
     skip: Tensor | None,
     table_size: int,
+    *,
+    maxnreg: Any = _UNSET_MAXNREG,
 ) -> None:
     p, grad, exp_avg, exp_avg_sq = updates[0].tensors
+    resolved_maxnreg = _adam_max_registers(p.device) if maxnreg is _UNSET_MAXNREG else maxnreg
     _launch_fused_kernel(
         p,
         grad,
@@ -566,11 +573,8 @@ def _launch_fused(
         table_size,
         _specialization(update.divisible for update in updates),
         unmasked_interior=adamw_unmasked_interior_enabled(),
-        maxnreg=_adam_max_registers(p.device),
+        maxnreg=resolved_maxnreg,
     )
-
-
-_default_launch_fused = _launch_fused
 
 
 @functools.cache
@@ -587,6 +591,7 @@ def _dispatch_single_tensor_launches(
     grad_scale: Tensor | None,
     skip: Tensor | None,
     table_size: int,
+    maxnreg: int | None,
 ) -> None:
     """Fast path for ``table_size == 1`` (SM90): pack every launch's 7-int64 index and 8-fp32 hparam table directly
     into one flat host list per slab without per-parameter tensor allocations or slice copies."""
@@ -622,6 +627,7 @@ def _dispatch_single_tensor_launches(
             grad_scale,
             skip,
             table_size,
+            maxnreg=maxnreg,
         )
 
 
@@ -637,9 +643,10 @@ def _dispatch_fused_launches(
         launches_by_device[launch[0].tensors[0].device].append(launch)
     for device, dev_launches in launches_by_device.items():
         table_size = _tensors_per_launch(device)
-        _report_adamw_backend(table_size, _adam_max_registers(device))
+        maxnreg = _adam_max_registers(device)
+        _report_adamw_backend(table_size, maxnreg)
         if len(dev_launches) > 1 and all(len(launch) == 1 for launch in dev_launches):
-            _dispatch_single_tensor_launches(device, dev_launches, grad_scale, skip, table_size)
+            _dispatch_single_tensor_launches(device, dev_launches, grad_scale, skip, table_size, maxnreg)
             continue
         entries = [(launch, *_launch_tables(launch)) for launch in dev_launches]
         if len(entries) == 1:
@@ -653,6 +660,7 @@ def _dispatch_fused_launches(
                 grad_scale,
                 skip,
                 eff_table,
+                maxnreg=maxnreg,
             )
             continue
         # 16-byte alignment: 2 int64s (16 B) and 4 float32s (16 B).
@@ -686,6 +694,7 @@ def _dispatch_fused_launches(
                 grad_scale,
                 skip,
                 eff_table,
+                maxnreg=maxnreg,
             )
 
 
@@ -788,7 +797,6 @@ class _CachedLaunch:
     table_size: int
     num_programs: int
     grad_ptrs: np.ndarray
-    steps_scratch: np.ndarray
 
 
 class _CachedDevicePlan:
@@ -895,7 +903,6 @@ def _build_cached_step_plan(
                 table_size=eff_table,
                 num_programs=num_programs,
                 grad_ptrs=np.empty(m, dtype=np.int64),
-                steps_scratch=np.empty(m, dtype=np.uint64),
             )
             entries.append((cl, index))
         devices.append(_CachedDevicePlan(device, cap, maxnreg, entries))
@@ -917,16 +924,6 @@ def _group_hparam_col(group: dict, step: int, bf16_master: bool) -> np.ndarray:
     if not bf16_master:
         hp = (*hp[: _ROW_BC2_SQRT.value], 1.0 / hp[_ROW_BC2_SQRT.value], *hp[_ROW_BC2_SQRT.value + 1 :])
     return np.array(hp, dtype=np.float32)
-
-
-def _local_quad(p: Tensor, st: dict) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    g, ea, easq = p.grad, st["exp_avg"], st["exp_avg_sq"]
-    return (
-        p._local_tensor if isinstance(p, DTensor) else p,
-        g._local_tensor if isinstance(g, DTensor) else g,
-        ea._local_tensor if isinstance(ea, DTensor) else ea,
-        easq._local_tensor if isinstance(easq, DTensor) else easq,
-    )
 
 
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
@@ -1025,7 +1022,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             st = state_dict.get(p)
             if p.grad is None or not p.is_cuda or st is None or "step" not in st:
                 return False
-            quad = _local_quad(p, st)
+            quad = (to_local(p), to_local(p.grad), to_local(st["exp_avg"]), to_local(st["exp_avg_sq"]))
             if any(
                 t.numel() != 0 or t.dtype != dt or t.device != dev or not t.is_contiguous()
                 for t, dt in zip(quad, dtypes, strict=True)
@@ -1033,20 +1030,24 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 return False
             states_to_inc.append(st)
 
-        spy_mode = _launch_fused is not _default_launch_fused
-        first_step, uniform_step = -1, True
+        first_step = -1
         launch_bases: list[tuple[Tensor, Tensor, Tensor, Tensor]] = []
         for dev_plan in cache.devices:
             dev = dev_plan.device
             for cl in dev_plan.launches:
                 p_dt, g_dt, ea_dt, easq_dt = cl.dtypes
-                g_al, g_elem, g_ptrs, steps_arr = cl.g_aligned, cl.g_elem_size, cl.grad_ptrs, cl.steps_scratch
+                g_al, g_elem, g_ptrs = cl.g_aligned, cl.g_elem_size, cl.grad_ptrs
                 base_g_ptr, bases = 0, None
                 for i, (p, p_ptr, ea_ptr, easq_ptr, numel) in enumerate(cl.items):
                     st = state_dict.get(p)
                     if p.grad is None or not p.is_cuda or st is None or "step" not in st:
                         return False
-                    p_l, g_l, ea_l, easq_l = _local_quad(p, st)
+                    p_l, g_l, ea_l, easq_l = (
+                        to_local(p),
+                        to_local(p.grad),
+                        to_local(st["exp_avg"]),
+                        to_local(st["exp_avg_sq"]),
+                    )
                     gp = g_l.data_ptr()
                     if (
                         p_l.data_ptr() != p_ptr
@@ -1082,8 +1083,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     if first_step < 0:
                         first_step = s
                     elif s != first_step:
-                        uniform_step = False
-                    steps_arr[i] = s + 1
+                        return False
                     states_to_inc.append(st)
                 assert bases is not None
                 launch_bases.append(bases)
@@ -1095,16 +1095,12 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             st["step"] += 1
 
         unmasked_interior = adamw_unmasked_interior_enabled()
-        if uniform_step:
-            new_step = first_step + 1
-            step_mix = _splitmix64_u64(np.uint64(_SR_KEY ^ new_step))
-            group_hp_bf16 = np.column_stack([_group_hparam_col(g, new_step, True) for g in groups])
-            group_hp_fp32 = (
-                np.column_stack([_group_hparam_col(g, new_step, False) for g in groups]) if cache.has_fp32 else None
-            )
-            hp_cache: dict[tuple[int, int, bool], np.ndarray] = {}
-        else:
-            step_mix, group_hp_bf16, group_hp_fp32, hp_cache = np.uint64(0), None, None, {}
+        new_step = first_step + 1
+        step_mix = _splitmix64_u64(np.uint64(_SR_KEY ^ new_step))
+        group_hp_bf16 = np.column_stack([_group_hparam_col(g, new_step, True) for g in groups])
+        group_hp_fp32 = (
+            np.column_stack([_group_hparam_col(g, new_step, False) for g in groups]) if cache.has_fp32 else None
+        )
 
         base_idx = 0
         for dev_plan in cache.devices:
@@ -1120,23 +1116,14 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 m = len(cl.items)
                 idx_v = idx_np[ioff : ioff + inum].reshape(_INDEX_ROWS, m)
                 hp_v = hp_np[hoff : hoff + hnum].reshape(8, m)
-                if uniform_step:
-                    seeds = (_splitmix64_u64(step_mix ^ cl.param_indices) & _SR_SEED_MASK_U64).astype(np.int64)
-                    ghp = group_hp_bf16 if cl.bf16_master else group_hp_fp32
-                    assert ghp is not None
-                    hp_v[:, :] = (
-                        ghp[:, cl.single_group : cl.single_group + 1]
-                        if cl.single_group is not None
-                        else ghp[:, cl.group_indices]
-                    )
-                else:
-                    step_mix_v = _splitmix64_u64(np.uint64(_SR_KEY) ^ cl.steps_scratch)
-                    seeds = (_splitmix64_u64(step_mix_v ^ cl.param_indices) & _SR_SEED_MASK_U64).astype(np.int64)
-                    for col in range(m):
-                        key = (int(cl.group_indices[col]), int(cl.steps_scratch[col]), cl.bf16_master)
-                        if key not in hp_cache:
-                            hp_cache[key] = _group_hparam_col(groups[key[0]], key[1], key[2])
-                        hp_v[:, col] = hp_cache[key]
+                seeds = (_splitmix64_u64(step_mix ^ cl.param_indices) & _SR_SEED_MASK_U64).astype(np.int64)
+                ghp = group_hp_bf16 if cl.bf16_master else group_hp_fp32
+                assert ghp is not None
+                hp_v[:, :] = (
+                    ghp[:, cl.single_group : cl.single_group + 1]
+                    if cl.single_group is not None
+                    else ghp[:, cl.group_indices]
+                )
                 idx_v[_ROW_SEED.value, :] = seeds
                 if m > 1:
                     idx_v[_ROW_GRAD.value, :] = (cl.grad_ptrs - cl.grad_ptrs[0]) // cl.g_elem_size
@@ -1160,33 +1147,19 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 ]
 
             for cl, (idx_t, hp_t) in zip(dev_plan.launches, views, strict=True):
-                if not spy_mode:
-                    _launch_fused_kernel(
-                        *launch_bases[base_idx],
-                        len(cl.items),
-                        idx_t,
-                        hp_t,
-                        cl.num_programs,
-                        grad_scale,
-                        skip,
-                        cl.table_size,
-                        cl.spec_kwargs,
-                        unmasked_interior=unmasked_interior,
-                        maxnreg=dev_plan.maxnreg,
-                    )
-                else:
-                    seeds_col = idx_t[_ROW_SEED.value].tolist()
-                    spy_updates = [
-                        _FusedUpdate(
-                            item[0],
-                            _local_quad(item[0], state_dict[item[0]]),
-                            tuple(hp_t[:, j].tolist()),
-                            int(seeds_col[j]),
-                            cl.divisible,
-                        )
-                        for j, item in enumerate(cl.items)
-                    ]
-                    _launch_fused(spy_updates, idx_t, hp_t, cl.num_programs, grad_scale, skip, cl.table_size)
+                _launch_fused_kernel(
+                    *launch_bases[base_idx],
+                    len(cl.items),
+                    idx_t,
+                    hp_t,
+                    cl.num_programs,
+                    grad_scale,
+                    skip,
+                    cl.table_size,
+                    cl.spec_kwargs,
+                    unmasked_interior=unmasked_interior,
+                    maxnreg=dev_plan.maxnreg,
+                )
                 base_idx += 1
 
         if cache.fused_params:
