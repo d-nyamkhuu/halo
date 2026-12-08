@@ -63,3 +63,7 @@ def test_rank_uniform_env_tracks_quack_gated_epilogue(monkeypatch):
     assert rank_uniform_settings()["HALO_QUACK_GATED_EPILOGUE"] is False
     monkeypatch.setenv("HALO_QUACK_GATED_EPILOGUE", "1")
     assert rank_uniform_settings()["HALO_QUACK_GATED_EPILOGUE"] is True
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

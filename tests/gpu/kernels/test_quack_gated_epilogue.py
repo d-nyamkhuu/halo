@@ -1,3 +1,4 @@
+#!/usr/bin/env python
 """GPU parity and lifecycle tests for QuACK frozen softcapped-SwiGLU epilogue fusion."""
 
 from __future__ import annotations
@@ -14,22 +15,22 @@ from halo.kernels.quack_gated_epilogue import (
     quack_frozen_softcapped_ffn,
 )
 from halo.kernels.quack_grouped_mm import quack_grouped_mm_2d3d
+from tests.common.harness import gpu_test_main, record_check
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
+CASES = (
+    (4.0, 25.0, 0),
+    (4.0, 25.0, 2),
+    (2.5, 10.0, 1),
+)
 
 
 def _rel_l2(ref: torch.Tensor, cand: torch.Tensor) -> float:
     return float((ref.float() - cand.float()).norm().item() / max(ref.float().norm().item(), 1e-8))
 
 
-@pytest.mark.parametrize(
-    ("gate_cap", "up_cap", "empty_tail"),
-    [
-        (4.0, 25.0, 0),
-        (4.0, 25.0, 2),
-        (2.5, 10.0, 1),
-    ],
-)
+@pytest.mark.parametrize(("gate_cap", "up_cap", "empty_tail"), CASES)
 def test_quack_frozen_softcapped_ffn_fwd_bwd_and_nograd_parity(gate_cap: float, up_cap: float, empty_tail: int):
     device = torch.device("cuda")
     E, M, H, I = 16, 256, 256, 128
@@ -77,3 +78,21 @@ def test_quack_frozen_softcapped_ffn_fwd_bwd_and_nograd_parity(gate_cap: float, 
     deinterleave_gate_up_inplace(w_gu_inter)
     assert torch.equal(w_gu_inter, w_gu)
     clear_quack_gated_epilogue_cache()
+
+
+@gpu_test_main(exact_world_size=1, prefix="quack_gated_epilogue", partial_state=False)
+def run(_ctx) -> dict:
+    checks: dict[str, bool] = {}
+    for gate_cap, up_cap, empty_tail in CASES:
+        record_check(
+            checks,
+            f"quack_frozen_softcapped_ffn[{gate_cap}-{up_cap}-tail{empty_tail}]",
+            lambda gc=gate_cap, uc=up_cap, et=empty_tail: test_quack_frozen_softcapped_ffn_fwd_bwd_and_nograd_parity(
+                gc, uc, et
+            ),
+        )
+    return {"checks": checks}
+
+
+if __name__ == "__main__":
+    run()

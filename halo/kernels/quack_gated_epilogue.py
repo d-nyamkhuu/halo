@@ -1,12 +1,7 @@
 """QuACK CuTe-DSL gated-activation epilogue fusion for frozen BF16 Inkling 2 MoE experts.
 
-Fuses Inkling 2's softcapped SwiGLU (``gate_cap * tanh(g / gate_cap) * sigmoid(g) * up_cap * tanh(u / up_cap)``)
-into the FC1 grouped GEMM epilogue (with ``store_d=False`` under ``no_grad`` checkpointing so ``preact`` is never
-written to HBM) and fuses its backward derivative into the FC2 dgrad epilogue (with ``outputs=()`` since frozen
-experts need no recomputed ``postact`` for ``wgrad``).
-
-Gated on exact ``(major, minor)`` capabilities ``(9, 0)``, ``(10, 0)``, ``(10, 3)``, and ``(12, 0)``, behind the
-``HALO_QUACK_GATED_EPILOGUE`` kill-switch, with a portable fallback to separate grouped GEMM + Triton ``fused_glu``.
+Fuses softcapped SwiGLU into FC1 forward (skipping ``preact`` under ``no_grad``) and its backward into FC2 dgrad,
+gated on exact ``(major, minor)`` capabilities behind ``HALO_QUACK_GATED_EPILOGUE`` with a portable fallback.
 """
 
 from __future__ import annotations
