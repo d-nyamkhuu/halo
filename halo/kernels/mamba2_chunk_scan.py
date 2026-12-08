@@ -5,6 +5,7 @@ and C; state passing is linear in the chunk count; packed documents stay isolate
 
 from __future__ import annotations
 
+import math
 from functools import cache
 
 import torch
@@ -13,7 +14,84 @@ import triton
 import triton.language as tl
 
 from halo.env import env_flag, env_non_negative_int
-from halo.kernels.fp32_matmul import bmm_fp32, gemm_dtype
+from halo.kernels.fp32_matmul import gemm_dtype
+from halo.log import report_backend
+
+_compiled_launch_cache: dict[tuple, tuple] = {}
+_layout_cache: dict[tuple, _Layout] = {}
+_none_doc_starts_cache: dict[tuple, torch.Tensor] = {}
+_doc_starts_memo: tuple[torch.Tensor, tuple, torch.Tensor] | None = None
+_I32_MAX = 0x7FFFFFFF
+
+
+def mamba_fast_host_enabled() -> bool:
+    """Resolved ``HALO_MAMBA_FAST_HOST`` flag (default on)."""
+    return env_flag("HALO_MAMBA_FAST_HOST", default=True)
+
+
+def _hook_active(hook) -> bool:
+    if hook is None:
+        return False
+    calls = getattr(hook, "calls", None)
+    return bool(calls) if calls is not None else True
+
+
+def _triton_hooks_active(kernel) -> bool:
+    if not isinstance(kernel, triton.runtime.JITFunction) or kernel.pre_run_hooks:
+        return True
+    rt = getattr(getattr(triton, "knobs", None), "runtime", None)
+    return rt is not None and (
+        bool(getattr(rt, "debug", False))
+        or bool(getattr(rt, "interpret", False))
+        or _hook_active(getattr(rt, "launch_enter_hook", None))
+        or _hook_active(getattr(rt, "launch_exit_hook", None))
+        or getattr(rt, "add_stages_inspection_hook", None) is not None
+        or getattr(rt, "jit_cache_hook", None) is not None
+        or getattr(rt, "jit_post_compile_hook", None) is not None
+    )
+
+
+def _direct_ready(
+    fast_host: bool, tensor: torch.Tensor, ptrs: tuple[int, ...], strides: tuple[int, ...]
+) -> tuple[int, int]:
+    """Return ``(dev_idx, raw_stream)`` when direct cached Triton dispatch is safe, else ``(-1, 0)``."""
+    if not (fast_host and tensor.is_cuda):
+        return -1, 0
+    for s in strides:
+        if s >= _I32_MAX:
+            return -1, 0
+    acc = 0
+    for p in ptrs:
+        acc |= p
+    if acc & 15:
+        return -1, 0
+    dev = torch.cuda.current_device()
+    if tensor.device.index is not None and tensor.device.index != dev:
+        return -1, 0
+    return dev, torch._C._cuda_getCurrentRawStream(dev)
+
+
+def _launch_triton(kernel, grid: tuple[int, int, int], stream: int, key: tuple | None, ce: tuple, *args) -> None:
+    """Dispatch a Triton kernel via its cached ``CompiledKernel.run`` handle when safe, skipping ``JITFunction.run``."""
+    if key is not None:
+        entry = _compiled_launch_cache.get(key)
+        if entry is not None:
+            run_fn, cu_fn, packed_meta, cached_ce, _ = entry
+            run_fn(grid[0], grid[1], grid[2], stream, cu_fn, packed_meta, None, None, None, *args, *cached_ce)
+            return
+        if not _triton_hooks_active(kernel):
+            compiled = kernel[grid](*args, *ce)
+            if compiled is not None and hasattr(compiled, "run") and hasattr(compiled, "packed_metadata"):
+                if len(_compiled_launch_cache) >= 512:
+                    _compiled_launch_cache.clear()
+                _compiled_launch_cache[key] = (
+                    compiled.run, compiled.function, compiled.packed_metadata, ce, compiled,
+                )  # fmt: skip
+                report_backend("mamba_scan_host", "launch_cache")
+            return
+        report_backend("mamba_scan_host", "jit_fallback", reason="triton_hooks")
+    kernel[grid](*args, *ce)
+
 
 # State elements per program: a head's state is head_dim x state_size (64 x 128 on Nemotron 3.5 Lightning).
 _STATE_BLOCK = 1024
@@ -419,23 +497,133 @@ def _chunk_scan_bwd_epilogue_kernel(
     tl.store(grad_d_ptr + pid * tl.num_programs(1) + block, tl.sum(tl.sum(grad_j * x_j, axis=1), axis=0))
 
 
+@triton.jit(
+    do_not_specialize=["seqlen", "n_chunks", "stride_dtb", "stride_dtt", "stride_dth"],
+    do_not_specialize_on_alignment=["dt_ptr", "a_ptr"],
+)
+def _scan_prep_a_dt_kernel(
+    dt_ptr, a_ptr, dt_out_ptr, a_dt_ptr, acs_diag_ptr,
+    seqlen, n_chunks, stride_dtb, stride_dtt, stride_dth,
+    HEADS: tl.constexpr, CHUNK: tl.constexpr, BLOCK_C: tl.constexpr,
+):  # fmt: skip
+    # Merge dt pad+permute, A*dt, and fp64 acs_diag cumsum; fp32 acs stays on torch.cumsum for exact upstream parity.
+    pid = tl.program_id(0).to(tl.int64)
+    chunk, bh = pid % n_chunks, pid // n_chunks
+    head, batch = bh % HEADS, bh // HEADS
+    i = tl.arange(0, BLOCK_C)
+    in_chunk = i < CHUNK
+    t_i = chunk * CHUNK + i
+    dt_i = tl.load(
+        dt_ptr + batch * stride_dtb + t_i * stride_dtt + head * stride_dth, mask=in_chunk & (t_i < seqlen), other=0.0
+    ).to(tl.float32)
+    head_row = pid * CHUNK + i
+    tl.store(dt_out_ptr + head_row, dt_i, mask=in_chunk)
+    a_dt = tl.load(a_ptr + head).to(tl.float32) * dt_i
+    tl.store(a_dt_ptr + head_row, a_dt, mask=in_chunk)
+    tl.store(acs_diag_ptr + head_row, tl.cumsum(a_dt.to(tl.float64), axis=0), mask=in_chunk)
+
+
+@triton.jit(do_not_specialize=["n_chunks"])
+def _state_scales_kernel(
+    dt_ptr, acs_ptr, first_ptr, local_exp_ptr, local_scale_ptr, start_scale_ptr, log_decay_ptr, n_chunks,
+    HEADS: tl.constexpr, CHUNK: tl.constexpr, BLOCK_C: tl.constexpr, WRITE_LOCAL_EXP: tl.constexpr,
+):  # fmt: skip
+    # Merge the 12 eager ops of _state_scales into one per-chunk launch for forward and backward.
+    pid = tl.program_id(0).to(tl.int64)
+    chunk, batch = pid % n_chunks, (pid // n_chunks) // HEADS
+    bc = batch * n_chunks + chunk
+    i = tl.arange(0, BLOCK_C)
+    in_chunk = i < CHUNK
+    head_row = pid * CHUNK + i
+    dt_i = tl.load(dt_ptr + head_row, mask=in_chunk, other=0.0)
+    acs = tl.load(acs_ptr + head_row, mask=in_chunk, other=0.0)
+    first_i = tl.load(first_ptr + bc * CHUNK + i, mask=in_chunk, other=-1)
+    first_last = tl.load(first_ptr + bc * CHUNK + (CHUNK - 1))
+    acs_last = tl.load(acs_ptr + pid * CHUNK + (CHUNK - 1))
+    local_exp = tl.exp(tl.where(i >= first_last, acs_last - acs, float("-inf")))
+    if WRITE_LOCAL_EXP:
+        tl.store(local_exp_ptr + head_row, local_exp, mask=in_chunk)
+    tl.store(local_scale_ptr + head_row, dt_i * local_exp, mask=in_chunk)
+    tl.store(start_scale_ptr + head_row, tl.exp(tl.where(first_i < 0, acs, float("-inf"))), mask=in_chunk)
+    tl.store(log_decay_ptr + pid, tl.where(first_last < 0, acs_last, float("-inf")))
+
+
+@triton.jit(do_not_specialize=["seqlen", "n_chunks"])
+def _scan_bwd_dt_a_kernel(
+    row_sum_ptr, col_sum_ptr, start_term_ptr, state_term_ptr, grad_log_decay_ptr, dt_c_ptr, grad_dt_c_ptr,
+    a_ptr, grad_d_ptr, grad_dt_out_ptr, grad_ad_part_ptr, seqlen, n_chunks,
+    HEADS: tl.constexpr, CHUNK: tl.constexpr, BLOCK_C: tl.constexpr, ROW_BLOCKS: tl.constexpr,
+    STATE_BLOCKS: tl.constexpr,
+):  # fmt: skip
+    # Merge grad_acs assembly, fp64 reverse cumsum, grad_dt un-permute, and per-chunk grad_A/grad_D partials.
+    pid = tl.program_id(0).to(tl.int64)
+    total_progs = tl.num_programs(0).to(tl.int64)
+    chunk, bh = pid % n_chunks, pid // n_chunks
+    head, batch = bh % HEADS, bh // HEADS
+    bc = batch * n_chunks + chunk
+    i = tl.arange(0, BLOCK_C)
+    in_chunk = i < CHUNK
+    head_row = pid * CHUNK + i
+
+    rsum = tl.load(row_sum_ptr + pid * ROW_BLOCKS * CHUNK + i, mask=in_chunk, other=0.0)
+    csum = tl.load(col_sum_ptr + pid * ROW_BLOCKS * CHUNK + i, mask=in_chunk, other=0.0)
+    for rb in range(1, ROW_BLOCKS):
+        rb_off = (pid * ROW_BLOCKS + rb) * CHUNK + i
+        rsum += tl.load(row_sum_ptr + rb_off, mask=in_chunk, other=0.0)
+        csum += tl.load(col_sum_ptr + rb_off, mask=in_chunk, other=0.0)
+
+    start_t = tl.load(start_term_ptr + head_row, mask=in_chunk, other=0.0).to(tl.float64)
+    state_t = tl.load(state_term_ptr + head_row, mask=in_chunk, other=0.0).to(tl.float64)
+    state_masked = tl.where(i < CHUNK - 1, state_t, 0.0)
+    state_sum = tl.sum(state_masked, axis=0)
+    glast = tl.load(grad_log_decay_ptr + pid * STATE_BLOCKS).to(tl.float64)
+    for sb in range(1, STATE_BLOCKS):
+        glast += tl.load(grad_log_decay_ptr + pid * STATE_BLOCKS + sb).to(tl.float64)
+
+    grad_acs = tl.where(
+        in_chunk, rsum - csum + start_t - state_masked + tl.where(i == CHUNK - 1, state_sum + glast, 0.0), 0.0
+    )
+    grad_a_dt = tl.cumsum(grad_acs, axis=0, reverse=True).to(tl.float32)
+
+    dt_i = tl.load(dt_c_ptr + head_row, mask=in_chunk, other=0.0)
+    gdt_total = tl.load(grad_dt_c_ptr + head_row, mask=in_chunk, other=0.0) + grad_a_dt * tl.load(a_ptr + head).to(
+        tl.float32
+    )
+    t_i = chunk * CHUNK + i
+    tl.store(
+        grad_dt_out_ptr + ((batch * seqlen + t_i) * HEADS + head),
+        gdt_total.to(grad_dt_out_ptr.dtype.element_ty),
+        mask=in_chunk & (t_i < seqlen),
+    )
+    tl.store(grad_ad_part_ptr + pid, tl.sum(tl.where(in_chunk, grad_a_dt * dt_i, 0.0), axis=0))
+    gd_base = (bc * HEADS + head) * ROW_BLOCKS
+    gd_chunk = tl.load(grad_d_ptr + gd_base)
+    for rb in range(1, ROW_BLOCKS):
+        gd_chunk += tl.load(grad_d_ptr + gd_base + rb)
+    tl.store(grad_ad_part_ptr + total_progs + pid, gd_chunk)
+
+
 def _pass_states_forward(
     local: torch.Tensor,
     log_decay: torch.Tensor,
     initial: torch.Tensor | None,
     *,
     start_bmm: torch.Tensor | None = None,
+    stream: int = 0,
+    cache_key: tuple | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     batch, chunks, heads = local.shape[:3]
-    dim = local[0, 0, 0].numel()
+    dim = math.prod(local.shape[3:])
     start = torch.empty_like(local)
     write_bmm = start_bmm is not None
     final = torch.empty((batch, heads, *local.shape[3:]), dtype=local.dtype, device=local.device)
     if initial is not None:
         initial = initial.to(local.dtype).contiguous()
-    _state_passing_fwd_kernel[(triton.cdiv(dim, _STATE_BLOCK), batch, heads)](
+    _launch_triton(
+        _state_passing_fwd_kernel, (triton.cdiv(dim, _STATE_BLOCK), batch, heads), stream, cache_key,
+        (initial is not None, write_bmm, _STATE_BLOCK),
         local, log_decay, local if initial is None else initial, start, start if start_bmm is None else start_bmm,
-        final, chunks, heads, dim, HAS_INITIAL=initial is not None, WRITE_BMM=write_bmm, BLOCK=_STATE_BLOCK,
+        final, chunks, heads, dim,
     )  # fmt: skip
     return start, final
 
@@ -448,10 +636,13 @@ def _pass_states_backward(
     *,
     grad_local_dtype: torch.dtype | None = None,
     start_bmm: torch.Tensor | None = None,
+    reduce_log_decay: bool = True,
+    stream: int = 0,
+    cache_key: tuple | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The gradients of the local states, the log decays, and the start state."""
     batch, chunks, heads = start.shape[:3]
-    dim = start[0, 0, 0].numel()
+    dim = math.prod(start.shape[3:])
     blocks = triton.cdiv(dim, _STATE_BLOCK)
     grad_local = torch.empty(
         start.shape, dtype=start.dtype if grad_local_dtype is None else grad_local_dtype, device=start.device
@@ -459,15 +650,15 @@ def _pass_states_backward(
     write_start_bmm = start_bmm is not None
     grad_log_decay = torch.empty((batch, heads, chunks, blocks), dtype=start.dtype, device=start.device)
     grad_initial = torch.empty((batch, heads, *start.shape[3:]), dtype=start.dtype, device=start.device)
-    _state_passing_bwd_kernel[(blocks, batch, heads)](
-        start, log_decay,
-        start if grad_start is None else grad_start.contiguous(),
-        start if grad_final is None else grad_final.contiguous(),
-        grad_local, start if start_bmm is None else start_bmm, grad_log_decay, grad_initial, chunks, heads, dim,
-        HAS_GRAD_START=grad_start is not None, HAS_GRAD_FINAL=grad_final is not None,
-        WRITE_START_BMM=write_start_bmm, BLOCK=_STATE_BLOCK,
+    gs = start if grad_start is None else grad_start.contiguous()
+    gf = start if grad_final is None else grad_final.contiguous()
+    _launch_triton(
+        _state_passing_bwd_kernel, (blocks, batch, heads), stream, cache_key,
+        (grad_start is not None, grad_final is not None, write_start_bmm, _STATE_BLOCK),
+        start, log_decay, gs, gf, grad_local, start if start_bmm is None else start_bmm, grad_log_decay, grad_initial,
+        chunks, heads, dim,
     )  # fmt: skip
-    return grad_local, grad_log_decay.sum(-1), grad_initial
+    return grad_local, grad_log_decay.sum(-1) if reduce_log_decay else grad_log_decay, grad_initial
 
 
 class _Layout:
@@ -480,67 +671,78 @@ class _Layout:
         self.chunk = chunk_size
         self.n_chunks = triton.cdiv(self.seqlen, chunk_size)
         self.total_chunks = self.batch * self.n_chunks
+        self.n_group_chunks = self.total_chunks * self.groups
+        self.total_head_chunks = self.total_chunks * self.heads
+        self.group_width = self.group_heads * self.head_dim
         self.row_block = min(_ROW_BLOCK, max(16, triton.next_power_of_2(chunk_size)))
         self.row_blocks = triton.cdiv(chunk_size, self.row_block)
+        self.block_c = max(16, triton.next_power_of_2(chunk_size))
         self.block_p = max(16, triton.next_power_of_2(self.head_dim))
         self.block_n = max(16, triton.next_power_of_2(self.state))
+        self.state_dim = self.head_dim * self.state
+        self.state_blocks = triton.cdiv(self.state_dim, _STATE_BLOCK)
         self.bmm_dtype = gemm_dtype(x) if x.dtype == b.dtype == c.dtype else torch.float32
+        self.is_half_bmm = self.bmm_dtype != torch.float32
         chunk_score_bytes = self.heads * chunk_size * chunk_size * 4
         tile_bytes = diag_tile_bytes(x)
         self.diag_tile_bytes = tile_bytes
         self.tile_chunks = max(1, min(self.total_chunks, tile_bytes // max(1, chunk_score_bytes)))
-        self.diag_constexprs = {
-            "HEADS": self.heads,
-            "CHUNK": chunk_size,
-            "GROUP_HEADS": self.group_heads,
-            "BLOCK_R": self.row_block,
-        }
-        self.pack_constexprs = {
-            **self.diag_constexprs,
-            "HEAD_DIM": self.head_dim,
-            "BLOCK_P": self.block_p,
-            "EXACT_P": self.head_dim == self.block_p,
-        }
-        self.group_constexprs = {
-            "GROUPS": self.groups,
-            "STATE": self.state,
-            "CHUNK": chunk_size,
-            "BLOCK_R": self.row_block,
-            "BLOCK_N": self.block_n,
-            "EXACT_N": self.state == self.block_n,
-        }
+        exact_p, exact_n = self.head_dim == self.block_p, self.state == self.block_n
+        self.diag_ce = (self.heads, chunk_size, self.group_heads, self.row_block)
+        self.diag_bwd_ce = ((*self.diag_ce, False), (*self.diag_ce, True))
+        self.pack_ce_f = (self.heads, self.head_dim, chunk_size, self.group_heads, False, False, self.row_block, self.block_p, exact_p)  # fmt: skip
+        self.pack_ce_t = (self.heads, self.head_dim, chunk_size, self.group_heads, True, True, self.row_block, self.block_p, exact_p)  # fmt: skip
+        self.fwd_ce = (self.heads, self.head_dim, chunk_size, self.group_heads, self.row_block, self.block_p, exact_p)
+        self.group_ce = (self.groups, self.state, chunk_size, self.row_block, self.block_n, exact_n)
+        self.prep_ce = (self.heads, chunk_size, self.block_c)
+        self.scales_ce = ((*self.prep_ce, False), (*self.prep_ce, True))
+        self.bwd_dt_a_ce = (self.heads, chunk_size, self.block_c, self.row_blocks, self.state_blocks)
+        self.grid_group = (self.n_group_chunks, self.row_blocks, 1)
+        self.grid_head_rows = (self.total_head_chunks, self.row_blocks, 1)
+        self.grid_prep = (self.total_head_chunks, 1, 1)
 
-    def x_strides(self, x: torch.Tensor) -> tuple[int, ...]:
-        return (self.seqlen, self.n_chunks, x.stride(0), x.stride(1), x.stride(2))
-
-    def group_chunks(self, tensor: torch.Tensor) -> torch.Tensor:
+    def group_chunks(self, tensor: torch.Tensor, stream: int = 0, key: tuple | None = None) -> torch.Tensor:
         """``[batch, seqlen, groups, state]`` as contiguous ``[batch * chunks * groups, chunk, state]``."""
-        out = torch.empty(
-            (self.total_chunks * self.groups, self.chunk, self.state), dtype=self.bmm_dtype, device=tensor.device
-        )
-        _pack_group_kernel[(self.total_chunks * self.groups, self.row_blocks)](
-            tensor,
-            out,
-            self.seqlen,
-            self.n_chunks,
-            tensor.stride(0),
-            tensor.stride(1),
-            tensor.stride(2),
-            **self.group_constexprs,
-        )
+        out = torch.empty((self.n_group_chunks, self.chunk, self.state), dtype=self.bmm_dtype, device=tensor.device)
+        _launch_triton(
+            _pack_group_kernel, self.grid_group, stream, key, self.group_ce,
+            tensor, out, self.seqlen, self.n_chunks, tensor.stride(0), tensor.stride(1), tensor.stride(2),
+        )  # fmt: skip
         return out
 
-    def unchunk_group(self, tensor: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    def unchunk_group(
+        self, tensor: torch.Tensor, out_dtype: torch.dtype, stream: int = 0, key: tuple | None = None
+    ) -> torch.Tensor:
         """``[batch * chunks * groups, chunk, state]`` back to contiguous ``[batch, seqlen, groups, state]``."""
         out = torch.empty((self.batch, self.seqlen, self.groups, self.state), dtype=out_dtype, device=tensor.device)
-        _unpack_group_kernel[(self.total_chunks * self.groups, self.row_blocks)](
-            tensor, out, self.seqlen, self.n_chunks, **self.group_constexprs
+        _launch_triton(
+            _unpack_group_kernel, self.grid_group, stream, key, self.group_ce, tensor, out, self.seqlen, self.n_chunks
         )
         return out
 
 
-def _bmm_out(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
-    if gemm_dtype(a) != torch.float32:
+def _get_layout(x: torch.Tensor, b: torch.Tensor, c: torch.Tensor, chunk_size: int) -> _Layout:
+    dev = (torch.cuda.current_device() if x.device.index is None else x.device.index) if x.is_cuda else -1
+    bmm_dtype = gemm_dtype(x) if x.dtype == b.dtype == c.dtype else torch.float32
+    key = (dev, *x.shape, b.shape[2], b.shape[3], chunk_size, bmm_dtype, diag_tile_bytes(x), _ROW_BLOCK, _STATE_BLOCK)
+    layout = _layout_cache.get(key)
+    if layout is None:
+        if len(_layout_cache) >= 64:
+            _layout_cache.clear()
+        layout = _Layout(x, b, c, chunk_size)
+        _layout_cache[key] = layout
+    return layout
+
+
+def _bmm(is_half: bool, a: torch.Tensor, b: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
+    if is_half:
+        return torch.bmm(a, b, out_dtype=torch.float32) if out is None else torch.baddbmm(out, a, b, out_dtype=torch.float32, out=out)  # fmt: skip
+    product = torch.bmm(a, b)
+    return product if out is None else out.add_(product)
+
+
+def _bmm_out(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, is_half: bool | None = None) -> None:
+    if (gemm_dtype(a) != torch.float32) if is_half is None else is_half:
         torch.bmm(a, b, out_dtype=torch.float32, out=out)
     else:
         torch.bmm(a, b, out=out)
@@ -551,25 +753,21 @@ def _masked_exp(keep: torch.Tensor, exponent: torch.Tensor) -> torch.Tensor:
     return torch.exp(torch.where(keep, exponent, float("-inf")))
 
 
-def _pack_x(layout: _Layout, x: torch.Tensor, scale: torch.Tensor | None, *, group_major: bool) -> torch.Tensor:
+def _pack_x(
+    layout: _Layout, x: torch.Tensor, scale: torch.Tensor | None, *, group_major: bool, stream: int = 0, key: tuple | None = None
+) -> torch.Tensor:  # fmt: skip
     shape = (
-        (layout.total_chunks * layout.groups, layout.chunk, layout.group_heads * layout.head_dim)
+        (layout.n_group_chunks, layout.chunk, layout.group_width)
         if group_major
         else (layout.total_chunks, layout.heads, layout.chunk, layout.head_dim)
     )
     out = torch.empty(shape, dtype=layout.bmm_dtype, device=x.device)
-    _pack_x_kernel[(layout.total_chunks * layout.heads, layout.row_blocks)](
-        x, out if scale is None else scale, out, *layout.x_strides(x),
-        HAS_SCALE=scale is not None, GROUP_MAJOR=group_major, **layout.pack_constexprs,
+    ce = layout.pack_ce_t if (scale is not None and group_major) else layout.pack_ce_f
+    _launch_triton(
+        _pack_x_kernel, layout.grid_head_rows, stream, key, ce,
+        x, out if scale is None else scale, out, layout.seqlen, layout.n_chunks, x.stride(0), x.stride(1), x.stride(2),
     )  # fmt: skip
     return out
-
-
-def _chunk_outer(layout: _Layout, x: torch.Tensor, y_g: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    x_g = _pack_x(layout, x, scale, group_major=True)
-    return bmm_fp32(x_g.transpose(1, 2), y_g).view(
-        layout.batch, layout.n_chunks, layout.heads, layout.head_dim, layout.state
-    )
 
 
 def _state_scales(dt, acs, first) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -588,99 +786,188 @@ def _state_scales(dt, acs, first) -> tuple[torch.Tensor, torch.Tensor, torch.Ten
 
 class _ChunkScan(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, dt, acs, acs_diag, b, c, d, initial, first, chunk_size):
-        layout = _Layout(x, b, c, chunk_size)
+    def forward(ctx, x, dt, a, acs, acs_diag, b, c, d, initial, first, chunk_size, fast_host):
+        layout = _get_layout(x, b, c, chunk_size) if fast_host else _Layout(x, b, c, chunk_size)
         d32 = d.float().contiguous()
-        b_g = layout.group_chunks(b)
-        c_g = layout.group_chunks(c)
-        cb = bmm_fp32(c_g, b_g.transpose(1, 2)).view(
+        ptrs = (x.data_ptr(), b.data_ptr(), c.data_ptr(), d32.data_ptr(), first.data_ptr(), 0 if initial is None else initial.data_ptr())  # fmt: skip
+        dev, stream = _direct_ready(fast_host, x, ptrs, (x.stride(0), b.stride(0), c.stride(0), dt.stride(0)))
+        ok = dev >= 0
+        x_s12 = (x.stride(1), x.stride(2))
+
+        b_g = layout.group_chunks(b, stream, ("pg", dev, b.dtype, layout.bmm_dtype, layout.group_ce) if ok else None)
+        c_g = layout.group_chunks(c, stream, ("pg", dev, c.dtype, layout.bmm_dtype, layout.group_ce) if ok else None)
+        cb = _bmm(layout.is_half_bmm, c_g, b_g.transpose(1, 2)).view(
             layout.batch, layout.n_chunks, layout.groups, layout.chunk, layout.chunk
         )
-        _, local_scale, start_scale, log_decay = _state_scales(dt, acs, first)
-        local = _chunk_outer(layout, x, b_g, local_scale)
-        del b_g, local_scale
+
+        if fast_host:
+            a32 = a.float().contiguous()
+            dt_shape = (layout.batch, layout.heads, layout.n_chunks, layout.chunk)
+            dt_c = torch.empty(dt_shape, dtype=torch.float32, device=x.device)
+            a_dt = torch.empty(dt_shape, dtype=torch.float32, device=x.device)
+            acs_diag = torch.empty(dt_shape, dtype=torch.float64, device=x.device)
+            _launch_triton(
+                _scan_prep_a_dt_kernel, layout.grid_prep, stream,
+                ("prep", dev, dt.dtype, layout.prep_ce) if ok else None, layout.prep_ce,
+                dt, a32, dt_c, a_dt, acs_diag, layout.seqlen, layout.n_chunks, dt.stride(0), dt.stride(1), dt.stride(2),
+            )  # fmt: skip
+            acs = torch.cumsum(a_dt, dim=-1)
+            del a_dt
+            local_scale = torch.empty(dt_shape, dtype=torch.float32, device=x.device)
+            start_scale = torch.empty(dt_shape, dtype=torch.float32, device=x.device)
+            log_decay = torch.empty(
+                (layout.batch, layout.heads, layout.n_chunks), dtype=torch.float32, device=x.device
+            )
+            scales_ce = layout.scales_ce[0]
+            _launch_triton(
+                _state_scales_kernel, layout.grid_prep, stream,
+                ("ss", dev, scales_ce) if ok else None, scales_ce,
+                dt_c, acs, first, local_scale, local_scale, start_scale, log_decay, layout.n_chunks,
+            )  # fmt: skip
+            dt_dtype, a_dtype = dt.dtype, a.dtype
+        else:
+            a32, dt_c, dt_dtype, a_dtype = None, dt, None, None
+            _, local_scale, start_scale, log_decay = _state_scales(dt_c, acs, first)
+
+        x_g = _pack_x(
+            layout, x, local_scale, group_major=True, stream=stream,
+            key=("px", dev, x.dtype, layout.bmm_dtype, x_s12, layout.pack_ce_t) if ok else None,
+        )  # fmt: skip
+        local = _bmm(layout.is_half_bmm, x_g.transpose(1, 2), b_g).view(
+            layout.batch, layout.n_chunks, layout.heads, layout.head_dim, layout.state
+        )
+        del b_g, x_g, local_scale
         cast_bmm = layout.bmm_dtype != local.dtype
         start_bmm = torch.empty(local.shape, dtype=layout.bmm_dtype, device=local.device) if cast_bmm else None
-        start, final = _pass_states_forward(local, log_decay, initial, start_bmm=start_bmm)
+        spf_key = ("spf", dev, local.dtype, layout.bmm_dtype, initial is not None, cast_bmm, layout.heads, layout.state_dim, _STATE_BLOCK) if ok else None  # fmt: skip
+        start, final = _pass_states_forward(local, log_decay, initial, start_bmm=start_bmm, stream=stream, cache_key=spf_key)  # fmt: skip
         del local, log_decay
 
         start_src = start if start_bmm is None else start_bmm
-        start_g = start_src.view(
-            layout.total_chunks * layout.groups, layout.group_heads * layout.head_dim, layout.state
-        )
-        y_off = bmm_fp32(c_g, start_g.transpose(1, 2))
+        start_g = start_src.view(layout.n_group_chunks, layout.group_width, layout.state)
+        y_off = _bmm(layout.is_half_bmm, c_g, start_g.transpose(1, 2))
         del c_g, start_bmm, start_src, start_g
 
-        x_pad = _pack_x(layout, x, None, group_major=False)
+        x_pad = _pack_x(
+            layout, x, None, group_major=False, stream=stream,
+            key=("px", dev, x.dtype, layout.bmm_dtype, x_s12, layout.pack_ce_f) if ok else None,
+        )  # fmt: skip
         y_diag = torch.empty(x_pad.shape, dtype=torch.float32, device=x.device)
         m_buf = torch.empty(
             (layout.tile_chunks, layout.heads, layout.chunk, layout.chunk), dtype=layout.bmm_dtype, device=x.device
         )
+        dwf_key = ("dwf", dev, layout.bmm_dtype, layout.diag_ce) if ok else None
         for c0 in range(0, layout.total_chunks, layout.tile_chunks):
             tc = min(layout.tile_chunks, layout.total_chunks - c0)
             m_tile = m_buf[:tc]
-            _diag_weights_fwd_kernel[(tc * layout.heads, layout.row_blocks, layout.row_blocks)](
-                cb, dt, acs_diag, first, m_tile, layout.n_chunks, tc, c0, **layout.diag_constexprs
-            )
+            _launch_triton(
+                _diag_weights_fwd_kernel, (tc * layout.heads, layout.row_blocks, layout.row_blocks), stream, dwf_key,
+                layout.diag_ce, cb, dt_c, acs_diag, first, m_tile, layout.n_chunks, tc, c0,
+            )  # fmt: skip
             _bmm_out(
                 m_tile.view(tc * layout.heads, layout.chunk, layout.chunk),
                 x_pad[c0 : c0 + tc].view(tc * layout.heads, layout.chunk, layout.head_dim),
                 y_diag[c0 : c0 + tc].view(tc * layout.heads, layout.chunk, layout.head_dim),
+                is_half=layout.is_half_bmm,
             )
         del m_buf, x_pad
 
         out = torch.empty(
             (layout.batch, layout.seqlen, layout.heads, layout.head_dim), dtype=torch.float32, device=x.device
         )
-        _chunk_scan_fwd_kernel[(layout.total_chunks * layout.heads, layout.row_blocks)](
-            x, y_diag, y_off, start_scale, d32, out, *layout.x_strides(x), **layout.pack_constexprs
-        )
-        ctx.save_for_backward(x, b, c, dt, acs, acs_diag, first, d32, cb, start)
+        _launch_triton(
+            _chunk_scan_fwd_kernel, layout.grid_head_rows, stream,
+            ("csf", dev, x.dtype, x_s12, layout.fwd_ce) if ok else None, layout.fwd_ce,
+            x, y_diag, y_off, start_scale, d32, out, layout.seqlen, layout.n_chunks, x.stride(0), x.stride(1), x.stride(2),
+        )  # fmt: skip
+        saved = (x, b, c, dt_c, a32, acs, acs_diag, first, d32, cb, start) if fast_host else (x, b, c, dt_c, acs, acs_diag, first, d32, cb, start)  # fmt: skip
+        ctx.save_for_backward(*saved)
         ctx.layout = layout
-        ctx.input_dtypes = (b.dtype, d.dtype, None if initial is None else initial.dtype)
+        ctx.fast_host = fast_host
+        ctx.input_dtypes = (b.dtype, d.dtype, None if initial is None else initial.dtype, dt_dtype, a_dtype)
         ctx.set_materialize_grads(False)
         return out, final
 
     @staticmethod
     def backward(ctx, grad_out, grad_final):
-        x, b, c, dt, acs, acs_diag, first, d32, cb, start = ctx.saved_tensors
+        fast_host = ctx.fast_host
+        if fast_host:
+            x, b, c, dt, a32, acs, acs_diag, first, d32, cb, start = ctx.saved_tensors
+        else:
+            x, b, c, dt, acs, acs_diag, first, d32, cb, start = ctx.saved_tensors
+            a32 = None
         layout = ctx.layout
-        b_dtype, d_dtype, initial_dtype = ctx.input_dtypes
-        grad_out = torch.zeros(x.shape, dtype=x.dtype, device=x.device) if grad_out is None else grad_out
-        grad_out = grad_out.contiguous()
+        b_dtype, d_dtype, initial_dtype, dt_dtype, a_dtype = ctx.input_dtypes
+        grad_out = torch.zeros(x.shape, dtype=x.dtype, device=x.device) if grad_out is None else grad_out.contiguous()
 
-        b_g = layout.group_chunks(b)
-        c_g = layout.group_chunks(c)
-        local_exp, local_scale, start_scale, log_decay = _state_scales(dt, acs, first)
-        g_scaled = _pack_x(layout, grad_out, start_scale, group_major=True)
-        grad_start = bmm_fp32(g_scaled.transpose(1, 2), c_g).view(
+        ptrs = (
+            x.data_ptr(), b.data_ptr(), c.data_ptr(), grad_out.data_ptr(), d32.data_ptr(), first.data_ptr(),
+            0 if a32 is None else a32.data_ptr(), 0 if grad_final is None else grad_final.data_ptr(),
+        )  # fmt: skip
+        dev, stream = _direct_ready(fast_host, x, ptrs, (x.stride(0), b.stride(0), c.stride(0), grad_out.stride(0)))
+        ok = dev >= 0
+        x_s12, g_s12 = (x.stride(1), x.stride(2)), (grad_out.stride(1), grad_out.stride(2))
+
+        b_g = layout.group_chunks(b, stream, ("pg", dev, b.dtype, layout.bmm_dtype, layout.group_ce) if ok else None)
+        c_g = layout.group_chunks(c, stream, ("pg", dev, c.dtype, layout.bmm_dtype, layout.group_ce) if ok else None)
+        if fast_host:
+            local_exp = torch.empty_like(dt)
+            local_scale = torch.empty_like(dt)
+            start_scale = torch.empty_like(dt)
+            log_decay = torch.empty(
+                (layout.batch, layout.heads, layout.n_chunks), dtype=torch.float32, device=x.device
+            )
+            scales_ce = layout.scales_ce[1]
+            _launch_triton(
+                _state_scales_kernel, layout.grid_prep, stream,
+                ("ss", dev, scales_ce) if ok else None, scales_ce,
+                dt, acs, first, local_exp, local_scale, start_scale, log_decay, layout.n_chunks,
+            )  # fmt: skip
+        else:
+            local_exp, local_scale, start_scale, log_decay = _state_scales(dt, acs, first)
+
+        g_scaled = _pack_x(
+            layout, grad_out, start_scale, group_major=True, stream=stream,
+            key=("px", dev, grad_out.dtype, layout.bmm_dtype, g_s12, layout.pack_ce_t) if ok else None,
+        )  # fmt: skip
+        grad_start = _bmm(layout.is_half_bmm, g_scaled.transpose(1, 2), c_g).view(
             layout.batch, layout.n_chunks, layout.heads, layout.head_dim, layout.state
         )
         cast_bmm = layout.bmm_dtype != start.dtype
         start_bmm = torch.empty(start.shape, dtype=layout.bmm_dtype, device=start.device) if cast_bmm else None
-        grad_local_bmm, grad_last, grad_initial = _pass_states_backward(
-            start, log_decay, grad_start, grad_final, grad_local_dtype=layout.bmm_dtype, start_bmm=start_bmm
-        )
+        spb_key = ("spb", dev, start.dtype, layout.bmm_dtype, grad_final is not None, None if grad_final is None else grad_final.dtype, cast_bmm, layout.heads, layout.state_dim, _STATE_BLOCK) if ok else None  # fmt: skip
+        grad_local_bmm, grad_last_or_parts, grad_initial = _pass_states_backward(
+            start, log_decay, grad_start, grad_final, grad_local_dtype=layout.bmm_dtype, start_bmm=start_bmm,
+            reduce_log_decay=not fast_host, stream=stream, cache_key=spb_key,
+        )  # fmt: skip
         del grad_start, log_decay
 
-        n_group_chunks = layout.total_chunks * layout.groups
-        group_width = layout.group_heads * layout.head_dim
+        n_group_chunks, group_width = layout.n_group_chunks, layout.group_width
         start_src = start if start_bmm is None else start_bmm
         start_g = start_src.view(n_group_chunks, group_width, layout.state)
         grad_local_g = grad_local_bmm.view(n_group_chunks, group_width, layout.state)
 
-        grad_c_g = bmm_fp32(g_scaled, start_g)
+        grad_c_g = _bmm(layout.is_half_bmm, g_scaled, start_g)
         del g_scaled
-        x_scaled = _pack_x(layout, x, local_scale, group_major=True)
-        grad_b_g = bmm_fp32(x_scaled, grad_local_g)
+        x_scaled = _pack_x(
+            layout, x, local_scale, group_major=True, stream=stream,
+            key=("px", dev, x.dtype, layout.bmm_dtype, x_s12, layout.pack_ce_t) if ok else None,
+        )  # fmt: skip
+        grad_b_g = _bmm(layout.is_half_bmm, x_scaled, grad_local_g)
         del x_scaled, local_scale
 
-        y_off_raw = bmm_fp32(c_g, start_g.transpose(1, 2))
-        du_state_raw = bmm_fp32(b_g, grad_local_g.transpose(1, 2))
+        y_off_raw = _bmm(layout.is_half_bmm, c_g, start_g.transpose(1, 2))
+        du_state_raw = _bmm(layout.is_half_bmm, b_g, grad_local_g.transpose(1, 2))
         del grad_local_bmm, grad_local_g, start_bmm, start_src, start_g
 
-        x_pad = _pack_x(layout, x, None, group_major=False)
-        g_pad = _pack_x(layout, grad_out, None, group_major=False)
+        x_pad = _pack_x(
+            layout, x, None, group_major=False, stream=stream,
+            key=("px", dev, x.dtype, layout.bmm_dtype, x_s12, layout.pack_ce_f) if ok else None,
+        )  # fmt: skip
+        g_pad = _pack_x(
+            layout, grad_out, None, group_major=False, stream=stream,
+            key=("px", dev, grad_out.dtype, layout.bmm_dtype, g_s12, layout.pack_ce_f) if ok else None,
+        )  # fmt: skip
         du_diag = torch.empty(g_pad.shape, dtype=torch.float32, device=x.device)
         grad_cb = torch.empty(cb.shape, dtype=layout.bmm_dtype, device=x.device)
         sums = (layout.batch, layout.heads, layout.n_chunks, layout.row_blocks, layout.chunk)
@@ -693,67 +980,107 @@ class _ChunkScan(torch.autograd.Function):
         )
         m_bwd_buf = (
             gx_buf
-            if layout.bmm_dtype == torch.float32
+            if not layout.is_half_bmm
             else torch.empty(
                 (layout.tile_chunks, layout.heads, layout.chunk, layout.chunk), dtype=layout.bmm_dtype, device=x.device
             )
         )
+        diag_bwd_ce = layout.diag_bwd_ce[no_memset]
+        dbs_key = ("dbs", dev, layout.bmm_dtype, diag_bwd_ce) if ok else None
         for c0 in range(0, layout.total_chunks, layout.tile_chunks):
             tc = min(layout.tile_chunks, layout.total_chunks - c0)
-            gx_tile = gx_buf[:tc]
-            m_bwd_tile = m_bwd_buf[:tc]
+            gx_tile, m_bwd_tile = gx_buf[:tc], m_bwd_buf[:tc]
             g_slice = g_pad[c0 : c0 + tc].view(tc * layout.heads, layout.chunk, layout.head_dim)
             x_slice = x_pad[c0 : c0 + tc].view(tc * layout.heads, layout.chunk, layout.head_dim)
-            _bmm_out(g_slice, x_slice.transpose(1, 2), gx_tile.view(tc * layout.heads, layout.chunk, layout.chunk))
-            _diag_bwd_scores_kernel[(tc * layout.groups, layout.row_blocks, layout.row_blocks)](
-                gx_tile, m_bwd_tile, cb, dt, acs_diag, first, grad_cb, row_sum, col_sum, layout.n_chunks, tc, c0,
-                NO_MEMSET=no_memset, **layout.diag_constexprs,
+            _bmm_out(g_slice, x_slice.transpose(1, 2), gx_tile.view(tc * layout.heads, layout.chunk, layout.chunk), is_half=layout.is_half_bmm)  # fmt: skip
+            _launch_triton(
+                _diag_bwd_scores_kernel, (tc * layout.groups, layout.row_blocks, layout.row_blocks), stream, dbs_key,
+                diag_bwd_ce, gx_tile, m_bwd_tile, cb, dt, acs_diag, first, grad_cb, row_sum, col_sum, layout.n_chunks, tc, c0,
             )  # fmt: skip
             _bmm_out(
-                m_bwd_tile.view(tc * layout.heads, layout.chunk, layout.chunk).transpose(1, 2),
-                g_slice,
-                du_diag[c0 : c0 + tc].view(tc * layout.heads, layout.chunk, layout.head_dim),
-            )
+                m_bwd_tile.view(tc * layout.heads, layout.chunk, layout.chunk).transpose(1, 2), g_slice,
+                du_diag[c0 : c0 + tc].view(tc * layout.heads, layout.chunk, layout.head_dim), is_half=layout.is_half_bmm,
+            )  # fmt: skip
         del gx_buf, m_bwd_buf, x_pad, g_pad
 
-        rows = (layout.total_chunks * layout.heads, layout.row_blocks)
         grad_x = torch.empty(x.shape, dtype=x.dtype, device=x.device)
         grad_dt = torch.empty_like(dt)
         state_term = torch.empty_like(dt)
         start_term = torch.empty_like(dt)
-        grad_d = torch.empty(rows, dtype=torch.float32, device=x.device)
-        _chunk_scan_bwd_epilogue_kernel[rows](
+        grad_d = torch.empty((layout.total_head_chunks, layout.row_blocks), dtype=torch.float32, device=x.device)
+        _launch_triton(
+            _chunk_scan_bwd_epilogue_kernel, layout.grid_head_rows, stream,
+            ("csbe", dev, x.dtype, grad_out.dtype, x_s12, layout.fwd_ce) if ok else None, layout.fwd_ce,
             x, grad_out, du_diag, du_state_raw, y_off_raw, dt, local_exp, start_scale, d32, grad_x, grad_dt,
-            state_term, start_term, grad_d, *layout.x_strides(x), **layout.pack_constexprs,
+            state_term, start_term, grad_d, layout.seqlen, layout.n_chunks, x.stride(0), x.stride(1), x.stride(2),
         )  # fmt: skip
         del du_diag, du_state_raw, y_off_raw, local_exp, start_scale
 
         grad_cb_g = grad_cb.view(n_group_chunks, layout.chunk, layout.chunk)
-        bmm_fp32(grad_cb_g, b_g, out=grad_c_g)
-        bmm_fp32(grad_cb_g.transpose(1, 2), c_g, out=grad_b_g)
-        grad_c = layout.unchunk_group(grad_c_g, b_dtype)
-        grad_b = layout.unchunk_group(grad_b_g, b_dtype)
+        _bmm(layout.is_half_bmm, grad_cb_g, b_g, out=grad_c_g)
+        _bmm(layout.is_half_bmm, grad_cb_g.transpose(1, 2), c_g, out=grad_b_g)
+        ug_key = ("ug", dev, b_dtype, layout.group_ce) if ok else None
+        grad_c = layout.unchunk_group(grad_c_g, b_dtype, stream, ug_key)
+        grad_b = layout.unchunk_group(grad_b_g, b_dtype, stream, ug_key)
+
+        grad_initial = None if initial_dtype is None else grad_initial.to(initial_dtype)
+        if fast_host:
+            grad_dt_out = torch.empty((layout.batch, layout.seqlen, layout.heads), dtype=dt_dtype, device=x.device)
+            grad_ad_part = torch.empty(
+                (2, layout.batch, layout.heads, layout.n_chunks), dtype=torch.float32, device=x.device
+            )
+            _launch_triton(
+                _scan_bwd_dt_a_kernel, layout.grid_prep, stream,
+                ("bda", dev, dt_dtype, layout.bwd_dt_a_ce) if ok else None, layout.bwd_dt_a_ce,
+                row_sum, col_sum, start_term, state_term, grad_last_or_parts, dt, grad_dt, a32, grad_d,
+                grad_dt_out, grad_ad_part, layout.seqlen, layout.n_chunks,
+            )  # fmt: skip
+            grad_ad = grad_ad_part.sum((1, 3))
+            grad_a = grad_ad[0] if a_dtype == torch.float32 else grad_ad[0].to(a_dtype)
+            grad_d_out = grad_ad[1] if d_dtype == torch.float32 else grad_ad[1].to(d_dtype)
+            return grad_x, grad_dt_out, grad_a, None, None, grad_b, grad_c, grad_d_out, grad_initial, None, None, None
 
         state_term[..., -1] = 0.0
         grad_acs = row_sum.double().sum(3) - col_sum.double().sum(3) + start_term.double() - state_term.double()
-        grad_acs[..., -1] += state_term.double().sum(-1) + grad_last.double()
+        grad_acs[..., -1] += state_term.double().sum(-1) + grad_last_or_parts.double()
         grad_d = grad_d.view(layout.batch, layout.n_chunks, layout.heads, -1).sum((0, 1, 3)).to(d_dtype)
-        grad_initial = None if initial_dtype is None else grad_initial.to(initial_dtype)
-        return grad_x, grad_dt, None, grad_acs, grad_b, grad_c, grad_d, grad_initial, None, None
+        return grad_x, grad_dt, None, None, grad_acs, grad_b, grad_c, grad_d, grad_initial, None, None, None
 
 
 def _chunk_document_starts(
-    starts: torch.Tensor | None, batch: int, chunks: int, chunk_size: int, device
+    starts: torch.Tensor | None, batch: int, chunks: int, chunk_size: int, device, *, use_cache: bool = True
 ) -> torch.Tensor:
     """int32 ``[batch, chunks, chunk_size]``: where each position's document opens, as an offset into the position's
     chunk, or -1 where it opened in an earlier chunk. Without markers a row is one document that continues the start
     state, so every entry is -1. Built on the device: no host read."""
+    global _doc_starts_memo
+    cache_ok = use_cache and not torch.is_inference_mode_enabled()
     if starts is None:
-        return torch.full((batch, chunks, chunk_size), -1, dtype=torch.int32, device=device)
-    length = starts.shape[1]
-    starts = torch.cat([starts, starts[:, -1:].expand(-1, chunks * chunk_size - length)], dim=1)
+        if not cache_ok:
+            return torch.full((batch, chunks, chunk_size), -1, dtype=torch.int32, device=device)
+        key = (device, batch, chunks, chunk_size)
+        if (cached := _none_doc_starts_cache.get(key)) is not None:
+            return cached
+        first = torch.full((batch, chunks, chunk_size), -1, dtype=torch.int32, device=device)
+        if len(_none_doc_starts_cache) >= 8:
+            _none_doc_starts_cache.clear()
+        _none_doc_starts_cache[key] = first
+        return first
+    key = None
+    if cache_ok and not starts.is_inference():
+        key = (
+            starts.device, starts.untyped_storage().data_ptr(), starts.storage_offset(),
+            tuple(starts.shape), starts.stride(), starts._version, chunks, chunk_size,
+        )  # fmt: skip
+        if _doc_starts_memo is not None and _doc_starts_memo[1] == key:
+            return _doc_starts_memo[2]
+    pad = chunks * chunk_size - starts.shape[1]
+    padded = starts if pad == 0 else torch.cat([starts, starts[:, -1:].expand(-1, pad)], dim=1)
     chunk_starts = torch.arange(0, chunks * chunk_size, chunk_size, device=device)[:, None]
-    return (starts.view(batch, chunks, chunk_size) - chunk_starts).clamp_min(-1).to(torch.int32)
+    first = (padded.reshape(batch, chunks, chunk_size) - chunk_starts).clamp_min(-1).to(torch.int32)
+    if key is not None:
+        _doc_starts_memo = (starts, key, first)
+    return first
 
 
 # Eager under torch.compile, as the kernels are already fused.
@@ -784,7 +1111,10 @@ def mamba2_chunk_scan(
     x, B, C = (tensor if tensor.stride(-1) == 1 else tensor.contiguous() for tensor in (x, B, C))
     batch, length, heads, _ = x.shape
     chunks = triton.cdiv(length, chunk_size)
-    first = _chunk_document_starts(document_starts, batch, chunks, chunk_size, x.device)
+    fast_host = mamba_fast_host_enabled()
+    first = _chunk_document_starts(document_starts, batch, chunks, chunk_size, x.device, use_cache=fast_host)
+    if fast_host:
+        return _ChunkScan.apply(x, dt, A, None, None, B, C, D, initial_states, first, chunk_size, True)
     dt = F.pad(dt.float(), (0, 0, 0, chunks * chunk_size - length)).view(batch, chunks, chunk_size, heads)
     dt = dt.permute(0, 3, 1, 2)
     a_dt = A.float()[:, None, None] * dt
@@ -792,8 +1122,8 @@ def mamba2_chunk_scan(
     # fp64 cumsum for intra-chunk acs_i - acs_j and its reverse-cumsum gradient avoids fp32 cancellation.
     acs_diag = torch.cumsum(a_dt.double(), dim=-1)
     return _ChunkScan.apply(
-        x, dt.contiguous(), acs.contiguous(), acs_diag.contiguous(), B, C, D, initial_states, first, chunk_size
-    )
+        x, dt.contiguous(), None, acs.contiguous(), acs_diag.contiguous(), B, C, D, initial_states, first, chunk_size, False
+    )  # fmt: skip
 
 
 def warm_chunk_scan_kernels(

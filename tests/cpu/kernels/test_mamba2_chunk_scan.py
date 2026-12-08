@@ -179,5 +179,61 @@ def test_mamba_diag_tile_mb_override_scales_tile_chunks(monkeypatch):
     scan_mod._adaptive_diag_tile_bytes.cache_clear()
 
 
+def test_fast_host_kill_switch_matches_the_torch_construction():
+    assert _probe("scan_findings", 'os.environ["HALO_MAMBA_FAST_HOST"] = "0"\n') == []
+
+
+def test_chunk_document_starts_memoizes_and_handles_inference_and_strided():
+    device = torch.device("cpu")
+    scan_mod._none_doc_starts_cache.clear()
+    with torch.inference_mode():
+        inf_none = scan_mod._chunk_document_starts(None, 2, 4, 8, device, use_cache=True)
+        assert inf_none.is_inference()
+    assert not scan_mod._none_doc_starts_cache
+    a = scan_mod._chunk_document_starts(None, 2, 4, 8, device, use_cache=True)
+    b = scan_mod._chunk_document_starts(None, 2, 4, 8, device, use_cache=True)
+    assert a is b and not a.is_inference()
+
+    starts = torch.tensor([[0, 0, 2, 2, 2, 5, 5, 5]], dtype=torch.int64)
+    with torch.inference_mode():
+        inf_starts = scan_mod._chunk_document_starts(starts, 1, 1, 8, device, use_cache=True)
+        assert inf_starts.is_inference()
+    c1 = scan_mod._chunk_document_starts(starts, 1, 1, 8, device, use_cache=True)
+    c2 = scan_mod._chunk_document_starts(starts, 1, 1, 8, device, use_cache=True)
+    assert c1 is c2 and not c1.is_inference()
+    starts[0, 5] = 4
+    c3 = scan_mod._chunk_document_starts(starts, 1, 1, 8, device, use_cache=True)
+    assert c3 is not c1 and c3[0, 0, 5].item() == 4
+    # Non-contiguous starts with pad == 0 must not fail on .view().
+    wide = torch.zeros((2, 16), dtype=torch.int64)
+    noncontig = wide[:, :8]
+    assert not noncontig.is_contiguous()
+    out = scan_mod._chunk_document_starts(noncontig, 2, 1, 8, device, use_cache=True)
+    assert out.shape == (2, 1, 8)
+
+
+def test_launch_cache_dispatch_and_hook_detection():
+    assert not scan_mod._hook_active(None)
+    assert not scan_mod._hook_active(SimpleNamespace(calls=[]))
+    assert scan_mod._hook_active(SimpleNamespace(calls=[object()]))
+    assert scan_mod._hook_active(object())
+
+    py_calls = []
+    compiled = SimpleNamespace(run=lambda *a: py_calls.append(a), function=88, packed_metadata=(4, 1, 0))
+    key = ("_test_py",)
+    try:
+        scan_mod._compiled_launch_cache[key] = (
+            compiled.run,
+            compiled.function,
+            compiled.packed_metadata,
+            (32,),
+            compiled,
+        )
+        scan_mod._launch_triton(None, (4, 1, 1), 55, key, (32,), "arg1")
+    finally:
+        scan_mod._compiled_launch_cache.pop(key, None)
+    assert len(py_calls) == 1 and py_calls[0][:5] == (4, 1, 1, 55, 88) and py_calls[0][-2:] == ("arg1", 32)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -4,15 +4,18 @@ here: documents equal themselves alone, each GC mode equals no GC, the scan kern
 recompute stays under its per-token memory bar."""
 
 import functools
+import os
 import statistics
 import time
 from unittest.mock import patch
 
 import torch
+import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 from transformers import NemotronHConfig
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
+from halo.kernels import mamba2_chunk_scan as scan_mod
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from tests.common.harness import gpu_test_main, record_check
@@ -201,6 +204,103 @@ def test_the_recompute_stays_under_its_bar(device: torch.device, tokens: int) ->
     assert per_token <= _RECOMPUTE_MB_PER_TOKEN, f"{per_token} MB/token"
 
 
+_CACHE_ORDER_TOL = 2e-5
+
+
+def _run_cache_order_case(device: torch.device, spec: tuple) -> tuple[torch.Tensor, ...]:
+    batch, seqlen, dtype, packed, unaligned_starts, use_initial, unaligned_init, use_grad_final = spec
+    heads, head_dim, groups, state, chunk_size = 64, 64, 8, 128, 128
+    g = torch.Generator(device=device).manual_seed(_SEED + seqlen * 7 + batch)
+    inner, gw = heads * head_dim, groups * state
+    conv = (torch.randn(batch, seqlen, inner + 2 * gw, generator=g, device=device, dtype=dtype) * 0.2).requires_grad_(
+        True
+    )
+    x, b, c = conv.split((inner, gw, gw), dim=-1)
+    dt = F.softplus(
+        torch.randn(batch, seqlen, heads, generator=g, device=device, dtype=torch.float32) - 1.0
+    ).requires_grad_(True)
+    a = (-torch.linspace(0.5, 4.0, heads, device=device, dtype=torch.float32)).requires_grad_(True)
+    d = torch.linspace(0.5, 1.5, heads, device=device, dtype=torch.float32).requires_grad_(True)
+    starts = None
+    if packed:
+        base_starts = (torch.arange(seqlen, device=device, dtype=torch.int64) // max(1, seqlen // 4)) * max(
+            1, seqlen // 4
+        )
+        if unaligned_starts:
+            buf = torch.zeros(batch, seqlen + 1, device=device, dtype=torch.int64)
+            buf[:, 1:] = base_starts
+            starts = buf[:, 1:]
+        else:
+            buf = torch.zeros(batch, seqlen + 4, device=device, dtype=torch.int64)
+            buf[:, :seqlen] = base_starts
+            starts = buf[:, :seqlen]
+    initial = None
+    if use_initial:
+        if unaligned_init:
+            ibuf = (
+                torch.randn(batch * heads * head_dim * state + 1, generator=g, device=device, dtype=torch.float32)
+                * 0.1
+            )
+            initial = ibuf[1:].view(batch, heads, head_dim, state).detach().requires_grad_(True)
+        else:
+            initial = (
+                torch.randn(batch, heads, head_dim, state, generator=g, device=device, dtype=torch.float32) * 0.1
+            ).requires_grad_(True)
+    out, final = scan_mod.mamba2_chunk_scan(
+        x.view(batch, seqlen, heads, head_dim),
+        dt,
+        a,
+        b.view(batch, seqlen, groups, state),
+        c.view(batch, seqlen, groups, state),
+        d,
+        chunk_size,
+        initial_states=initial,
+        document_starts=starts,
+    )
+    g_out = torch.randn(out.shape, generator=g, device=device, dtype=torch.float32)
+    loss = (out * g_out).sum()
+    if use_grad_final:
+        g_fin = torch.randn(final.shape, generator=g, device=device, dtype=torch.float32)
+        loss = loss + (final * g_fin).sum()
+    wrt = [conv, dt, a, d] + ([initial] if initial is not None else [])
+    grads = torch.autograd.grad(loss, wrt)
+    return (out.detach(), final.detach(), *(t.detach() for t in grads))
+
+
+def test_launch_cache_is_order_independent(device: torch.device) -> None:
+    """Fast-host launch cache gives order-independent outputs matching ``HALO_MAMBA_FAST_HOST=0`` across lengths,
+    packing, alignment, and ``initial`` / ``grad_final`` combinations."""
+    cases = (
+        ("t1_unpacked", (1, 1, torch.bfloat16, False, False, False, False, False)),
+        ("t100_packed_unaligned_starts", (1, 100, torch.bfloat16, True, True, False, False, False)),
+        ("t1000x2_packed_noncontig_pad", (2, 1000, torch.bfloat16, True, False, False, False, False)),
+        ("t256_bf16_init_aligned", (1, 256, torch.bfloat16, False, False, True, False, True)),
+        ("t256_fp32_init_unaligned", (1, 256, torch.float32, False, False, True, True, True)),
+    )
+    with patch.dict(os.environ, {"HALO_MAMBA_FAST_HOST": "0"}):
+        refs = {name: _run_cache_order_case(device, spec) for name, spec in cases}
+    scan_mod._compiled_launch_cache.clear()
+    with patch.dict(os.environ, {"HALO_MAMBA_FAST_HOST": "1"}):
+        # Exercise inference_mode before training backward to ensure cached doc-starts are never inference tensors.
+        with torch.inference_mode():
+            x0 = torch.randn(1, 256, 64, 64, device=device, dtype=torch.bfloat16)
+            dt0 = torch.ones(1, 256, 64, device=device, dtype=torch.float32)
+            a0 = -torch.ones(64, device=device, dtype=torch.float32)
+            bc0 = torch.randn(1, 256, 8, 128, device=device, dtype=torch.bfloat16)
+            scan_mod.mamba2_chunk_scan(x0, dt0, a0, bc0, bc0, torch.ones(64, device=device), 128)
+        fwd = {name: _run_cache_order_case(device, spec) for name, spec in cases}
+        assert len(scan_mod._compiled_launch_cache) > 0, "launch cache remained empty"
+        rev = {name: _run_cache_order_case(device, spec) for name, spec in reversed(cases)}
+    for name, ref_tensors in refs.items():
+        for idx, (ref, got_f, got_r) in enumerate(zip(ref_tensors, fwd[name], rev[name], strict=True)):
+            assert torch.equal(got_f, got_r), f"{name}[{idx}] differed between forward and reverse arrival order"
+            if ref.abs().max().item() == 0.0:
+                assert got_f.abs().max().item() == 0.0, f"{name}[{idx}] non-zero against zero reference"
+            else:
+                err = fro_rel_err(got_f, ref)
+                assert err <= _CACHE_ORDER_TOL, f"{name}[{idx}] fro_rel_err={err:.2e} > {_CACHE_ORDER_TOL}"
+
+
 def _layer_milliseconds(device: torch.device, lengths: tuple[int, ...] | None) -> float:
     """One layer's reentrant forward and backward, median over a few passes after the first."""
     block = _block(device)
@@ -253,6 +353,7 @@ def run(ctx):
             f"the_recompute_stays_under_its_bar[{tokens}]",
             functools.partial(test_the_recompute_stays_under_its_bar, device, tokens),
         )
+    record_check(checks, "launch_cache_is_order_independent", lambda: test_launch_cache_is_order_independent(device))
     metrics = {"layer_ms[whole_row]": _layer_milliseconds(device, None)}
     metrics.update({f"layer_ms[{name}]": _layer_milliseconds(device, lengths) for name, lengths in _DOCUMENTS.items()})
     return {"checks": checks, "metrics": metrics}
