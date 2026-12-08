@@ -115,6 +115,28 @@ def _tensor_max_abs(a: torch.Tensor | None, b: torch.Tensor | None) -> float:
     return float((a.float() - b.float()).abs().max().item())
 
 
+def _bwd_matches_within_stock_noise(
+    got: torch.Tensor,
+    ref1: torch.Tensor,
+    ref2: torch.Tensor,
+) -> tuple[bool, float, float]:
+    """Compare replay vs stock grad; require exact bitwise when stock is deterministic, else bound by stock noise."""
+    replay_diff = _tensor_max_abs(got, ref1)
+    stock_diff = _tensor_max_abs(ref1, ref2)
+    if _tensors_bitwise_equal(got, ref1):
+        return True, 0.0, stock_diff
+    if stock_diff == 0.0:
+        return False, replay_diff, 0.0
+    ok = (
+        got.shape == ref1.shape
+        and got.dtype == ref1.dtype
+        and replay_diff <= max(2.0 * stock_diff, 1e-5)
+        and replay_diff <= 1e-2
+        and bool(torch.allclose(got, ref1, rtol=1e-2, atol=1e-2))
+    )
+    return ok, replay_diff, stock_diff
+
+
 @dataclass(frozen=True)
 class _BufSpec:
     shape: tuple[int, ...]
@@ -535,14 +557,26 @@ class _FastFA4Func(torch.autograd.Function):
                     ):
                         _verified_bwd_keys.add(bwd_key)
                     else:
-                        logger.warning(
-                            "FA4 fast dispatch backward self-check mismatch "
-                            f"(dq={_tensor_max_abs(dq, ref_dq):.3e}, "
-                            f"dk={_tensor_max_abs(dk, ref_dk):.3e}, "
-                            f"dv={_tensor_max_abs(dv, ref_dv):.3e}); demoting key to stock path"
-                        )
-                        _fa4_bwd_cache[bwd_key] = _UNSUPPORTED
-                        dq, dk, dv = ref_dq, ref_dk, ref_dv
+                        ref2_res = _cold_bwd()
+                        ref2_dq, ref2_dk, ref2_dv = ref2_res[0], ref2_res[1], ref2_res[2]
+                        ok_q, dq_d, sq_d = _bwd_matches_within_stock_noise(dq, ref_dq, ref2_dq)
+                        ok_k, dk_d, sk_d = _bwd_matches_within_stock_noise(dk, ref_dk, ref2_dk)
+                        ok_v, dv_d, sv_d = _bwd_matches_within_stock_noise(dv, ref_dv, ref2_dv)
+                        if ok_q and ok_k and ok_v:
+                            _verified_bwd_keys.add(bwd_key)
+                            logger.info(
+                                "FA4 fast dispatch backward self-check verified within stock nondeterminism "
+                                f"(replay dq/dk/dv={dq_d:.3e}/{dk_d:.3e}/{dv_d:.3e}, "
+                                f"stock_repeat={sq_d:.3e}/{sk_d:.3e}/{sv_d:.3e})"
+                            )
+                        else:
+                            logger.warning(
+                                "FA4 fast dispatch backward self-check mismatch "
+                                f"(replay dq/dk/dv={dq_d:.3e}/{dk_d:.3e}/{dv_d:.3e}, "
+                                f"stock_repeat={sq_d:.3e}/{sk_d:.3e}/{sv_d:.3e}); demoting key to stock path"
+                            )
+                            _fa4_bwd_cache[bwd_key] = _UNSUPPORTED
+                            dq, dk, dv = ref_dq, ref_dk, ref_dv
                 return (dq, dk, dv, None, *((None,) * 13))
             if plan is not _UNSUPPORTED:
                 res, state, alloc_rec = _run_with_capture(interface_mod, _cold_bwd)
