@@ -5,9 +5,13 @@ Kernels walk sentinel-padded ``inv_map`` instead of materializing ``[recv_N, top
 slots, token-less rows and empty dispatch.
 """
 
+import os
+
 import torch
 
-from halo.kernels import moe_permute
+from halo.kernels import gptoss_glu, moe_permute
+from halo.kernels.fused_glu import gptoss_glu_eager
+from halo.kernels.gptoss_glu import fused_interleaved_bias_gptoss_glu
 from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map, gather_reduce_rows
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err, max_abs_rel_err
@@ -171,6 +175,140 @@ def test_one_compile_serves_every_row_count():
     assert len(kernel.device_caches[torch.cuda.current_device()][0]) == warm, "a row count compiled a new binary"
 
 
+def test_balanced_unpermute_bwd_with_skew_bias_and_zero_recompile():
+    """Skew-balanced unpermute backward matches fp64 + legacy kill-switch with empty experts and compiles once."""
+    generator = torch.Generator(device="cuda").manual_seed(17)
+    counts = [0, 3, 977, 15, 0, 581, 478, 12, 0, 676, 25, 194, 140, 137, 858, 0]
+    n_sorted = sum(counts)
+    n_tokens, top_k, hidden = n_sorted // 4, 4, 2880
+    token_idx, inv_map = _routing(n_tokens, top_k, n_sorted, generator)
+    eids = torch.cat([torch.full((c,), i, device="cuda", dtype=torch.long) for i, c in enumerate(counts)])
+    offs = torch.tensor(counts, device="cuda", dtype=torch.int32).cumsum(0).to(torch.int32)
+
+    for bias_dtype in (torch.bfloat16, torch.float32):
+        eo = torch.randn(n_sorted, hidden, generator=generator, device="cuda", dtype=torch.bfloat16)
+        w = torch.rand(n_sorted, generator=generator, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(len(counts), hidden, generator=generator, device="cuda", dtype=bias_dtype)
+        grad = torch.randn(n_tokens, hidden + 64, generator=generator, device="cuda", dtype=torch.bfloat16)[:, :hidden]
+
+        outs = {}
+        for flag in ("1", "0"):
+            prev = os.environ.get("HALO_UNPERMUTE_BWD_BALANCED")
+            os.environ["HALO_UNPERMUTE_BWD_BALANCED"] = flag
+            try:
+                eo_i = eo.clone().requires_grad_(True)
+                w_i = w.clone().requires_grad_(True)
+                b_i = b.clone().requires_grad_(True)
+                y = MoEWeightedUnpermute.apply(eo_i, w_i, token_idx, inv_map, b_i, eids, offs)
+                y.backward(grad)
+                outs[flag] = (eo_i.grad, w_i.grad, b_i.grad)
+            finally:
+                if prev is None:
+                    os.environ.pop("HALO_UNPERMUTE_BWD_BALANCED", None)
+                else:
+                    os.environ["HALO_UNPERMUTE_BWD_BALANCED"] = prev
+
+        assert torch.equal(outs["1"][0], outs["0"][0]), "grad_expert must be bitwise identical"
+        assert fro_rel_err(outs["1"][1], outs["0"][1]) < 1e-2
+        assert fro_rel_err(outs["1"][2], outs["0"][2]) < 1e-2
+
+    # Single-compile check across n_sorted, num_experts, and grad_out row stride.
+    kernel = moe_permute._weighted_unpermute_bwd_balanced_kernel
+    kernel.device_caches.clear()
+
+    def run_shape(n_tok: int, n_exp: int, row_stride: int) -> None:
+        ns = n_tok * 4
+        t_idx, im = _routing(n_tok, 4, ns, generator)
+        c_list = [ns // n_exp] * n_exp
+        c_list[-1] += ns - sum(c_list)
+        e_ids = torch.cat([torch.full((c,), i, device="cuda", dtype=torch.long) for i, c in enumerate(c_list)])
+        o_t = torch.tensor(c_list, device="cuda", dtype=torch.int32).cumsum(0).to(torch.int32)
+        eo_s = torch.randn(ns, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        w_s = torch.rand(ns, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        b_s = torch.randn(n_exp, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        g_s = torch.randn(n_tok, row_stride, device="cuda", dtype=torch.bfloat16)[:, :512]
+        MoEWeightedUnpermute.apply(eo_s, w_s, t_idx, im, b_s, e_ids, o_t).backward(g_s)
+
+    run_shape(4, 1, 512)
+    warm = len(kernel.device_caches[torch.cuda.current_device()][0])
+    for n_tok, n_exp, stride in ((1, 1, 512), (17, 4, 576), (64, 16, 640)):
+        run_shape(n_tok, n_exp, stride)
+    assert len(kernel.device_caches[torch.cuda.current_device()][0]) == warm, (
+        "balanced unpermute compiled a new binary"
+    )
+
+
+def test_balanced_gptoss_glu_with_skew_and_zero_recompile():
+    """Skew-balanced GPT-OSS bias-GLU matches eager & legacy kill-switch and compiles once across shapes."""
+    generator = torch.Generator(device="cuda").manual_seed(23)
+    counts = [0, 17, 512, 0, 293, 1, 0, 177]
+    n_rows, width = sum(counts), 300
+    eids = torch.cat([torch.full((c,), i, device="cuda", dtype=torch.long) for i, c in enumerate(counts)])
+    offs = torch.tensor(counts, device="cuda", dtype=torch.int32).cumsum(0).to(torch.int32)
+    gu = torch.randn(n_rows, 2 * width, generator=generator, device="cuda", dtype=torch.bfloat16)
+    dout = torch.randn(n_rows, width, generator=generator, device="cuda", dtype=torch.bfloat16)
+
+    for bias_dtype in (torch.bfloat16, torch.float32, None):
+        b = (
+            torch.randn(len(counts), 2 * width, generator=generator, device="cuda", dtype=bias_dtype)
+            if bias_dtype is not None
+            else None
+        )
+        outs = {}
+        for flag in ("1", "0"):
+            prev = os.environ.get("HALO_GPTOSS_GLU_BALANCED")
+            os.environ["HALO_GPTOSS_GLU_BALANCED"] = flag
+            try:
+                gu_i = gu.clone().requires_grad_(True)
+                b_i = b.clone().requires_grad_(True) if b is not None else None
+                y = fused_interleaved_bias_gptoss_glu(gu_i, b_i, eids, offs, alpha=1.702, limit=7.0)
+                y.backward(dout)
+                outs[flag] = (y.detach(), gu_i.grad, b_i.grad if b_i is not None else None)
+            finally:
+                if prev is None:
+                    os.environ.pop("HALO_GPTOSS_GLU_BALANCED", None)
+                else:
+                    os.environ["HALO_GPTOSS_GLU_BALANCED"] = prev
+
+        assert torch.equal(outs["1"][0], outs["0"][0]), "GLU fwd output must be bitwise identical"
+        assert torch.equal(outs["1"][1], outs["0"][1]), "GLU d_gate_up must be bitwise identical"
+        if b is not None:
+            assert fro_rel_err(outs["1"][2], outs["0"][2]) < 1e-2
+
+        # Eager reference check (bf16 tolerance)
+        proj = gu.float() if b is None else (gu + b.index_select(0, eids).to(gu.dtype)).float()
+        y_ref = gptoss_glu_eager(proj[..., ::2], proj[..., 1::2], 1.702, 7.0)
+        assert fro_rel_err(outs["1"][0], y_ref) < 2e-2
+
+    for k in (
+        gptoss_glu._interleaved_bias_glu_fwd_balanced_kernel,
+        gptoss_glu._interleaved_bias_glu_bwd_balanced_kernel,
+    ):
+        k.device_caches.clear()
+
+    def run_glu(nr: int, ne: int) -> None:
+        c_list = [nr // ne] * ne
+        c_list[-1] += nr - sum(c_list)
+        e_ids = torch.cat([torch.full((c,), i, device="cuda", dtype=torch.long) for i, c in enumerate(c_list)])
+        o_t = torch.tensor(c_list, device="cuda", dtype=torch.int32).cumsum(0).to(torch.int32)
+        x = torch.randn(nr, 1024, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        b_t = torch.randn(ne, 1024, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        y = fused_interleaved_bias_gptoss_glu(x, b_t, e_ids, o_t, 1.702, 7.0)
+        y.backward(torch.randn_like(y))
+
+    run_glu(16, 1)
+    wf = len(gptoss_glu._interleaved_bias_glu_fwd_balanced_kernel.device_caches[torch.cuda.current_device()][0])
+    wb = len(gptoss_glu._interleaved_bias_glu_bwd_balanced_kernel.device_caches[torch.cuda.current_device()][0])
+    for nr, ne in ((1, 1), (37, 4), (513, 16)):
+        run_glu(nr, ne)
+    assert (
+        len(gptoss_glu._interleaved_bias_glu_fwd_balanced_kernel.device_caches[torch.cuda.current_device()][0]) == wf
+    )
+    assert (
+        len(gptoss_glu._interleaved_bias_glu_bwd_balanced_kernel.device_caches[torch.cuda.current_device()][0]) == wb
+    )
+
+
 @gpu_test_main(exact_world_size=1, prefix="moe_permute", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -196,6 +334,16 @@ def run(ctx) -> dict:
         checks,
         "one_backward_compile_serves_every_gradient_row_stride",
         test_one_backward_compile_serves_every_gradient_row_stride,
+    )
+    record_check(
+        checks,
+        "balanced_unpermute_bwd_with_skew_bias_and_zero_recompile",
+        test_balanced_unpermute_bwd_with_skew_bias_and_zero_recompile,
+    )
+    record_check(
+        checks,
+        "balanced_gptoss_glu_with_skew_and_zero_recompile",
+        test_balanced_gptoss_glu_with_skew_and_zero_recompile,
     )
     return {"checks": checks}
 

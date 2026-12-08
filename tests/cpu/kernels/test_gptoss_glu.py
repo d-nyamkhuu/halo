@@ -6,9 +6,23 @@ from __future__ import annotations
 import pytest
 import torch
 
+import halo.hardware as hw
 from halo.kernels.fused_glu import gptoss_glu_eager
-from halo.kernels.gptoss_glu import fused_interleaved_bias_gptoss_glu
-from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map, padded_gather_reduce
+from halo.kernels.gptoss_glu import (
+    _GLU_BALANCED_FALLBACK,
+    _glu_balanced_config,
+    fused_interleaved_bias_gptoss_glu,
+    gptoss_glu_balanced_enabled,
+)
+from halo.kernels.moe_permute import (
+    _UNPERMUTE_BWD_BALANCED_FALLBACK,
+    MoEWeightedUnpermute,
+    _unpermute_bwd_balanced_config,
+    balanced_row_tiling,
+    build_inv_map,
+    padded_gather_reduce,
+    unpermute_bwd_balanced_enabled,
+)
 
 
 def _sorted_ids_and_offs(counts: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -72,6 +86,52 @@ def test_weighted_unpermute_with_bias_matches_eager():
     torch.testing.assert_close(expert_out.grad, eo_ref.grad, atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(weights.grad, w_ref.grad, atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(bias.grad, b_ref.grad, atol=1e-6, rtol=1e-6)
+
+
+def test_balanced_kill_switches_and_arch_gates(monkeypatch):
+    monkeypatch.delenv("HALO_UNPERMUTE_BWD_BALANCED", raising=False)
+    monkeypatch.delenv("HALO_GPTOSS_GLU_BALANCED", raising=False)
+    assert unpermute_bwd_balanced_enabled() is True
+    assert gptoss_glu_balanced_enabled() is True
+
+    monkeypatch.setenv("HALO_UNPERMUTE_BWD_BALANCED", "0")
+    monkeypatch.setenv("HALO_GPTOSS_GLU_BALANCED", "0")
+    assert unpermute_bwd_balanced_enabled() is False
+    assert gptoss_glu_balanced_enabled() is False
+
+    # Exact (major, minor) dispatch + portable fallback for unknown architectures.
+    cuda_dev = torch.device("cuda", 0)
+    monkeypatch.setattr(hw, "device_capability", lambda _d=None: (9, 0))
+    assert _unpermute_bwd_balanced_config(cuda_dev) == (1024, 4, 8, False)
+    assert _glu_balanced_config(cuda_dev) == (1024, 8, 512, 4)
+
+    monkeypatch.setattr(hw, "device_capability", lambda _d=None: (10, 0))
+    assert _unpermute_bwd_balanced_config(cuda_dev) == (1024, 4, 8, False)
+    assert _glu_balanced_config(cuda_dev) == (1024, 8, 512, 4)
+
+    monkeypatch.setattr(hw, "device_capability", lambda _d=None: (12, 0))
+    assert _unpermute_bwd_balanced_config(cuda_dev) == (512, 4, 8, True)
+    assert _glu_balanced_config(cuda_dev) == (1024, 4, 512, 4)
+
+    monkeypatch.setattr(hw, "device_capability", lambda _d=None: (8, 0))
+    assert _unpermute_bwd_balanced_config(cuda_dev) == _UNPERMUTE_BWD_BALANCED_FALLBACK
+    assert _glu_balanced_config(cuda_dev) == _GLU_BALANCED_FALLBACK
+
+    assert _unpermute_bwd_balanced_config(torch.device("cpu")) == _UNPERMUTE_BWD_BALANCED_FALLBACK
+    assert _glu_balanced_config(torch.device("cpu")) == _GLU_BALANCED_FALLBACK
+
+
+def test_balanced_row_tiling_scales_with_sm_count(monkeypatch):
+    cuda_dev = torch.device("cuda", 0)
+    for sms in (68, 132, 148, 188):
+        monkeypatch.setattr(hw, "device_sm_count", lambda _d=None, _s=sms: _s)
+        for n_rows in (1, 16, 4096, 16384, 196608):
+            for per_col in (False, True):
+                n_tiles, chunk = balanced_row_tiling(n_rows, 3, cuda_dev, sm_mult=8, min_rows=16, per_col_tile=per_col)
+                assert n_tiles >= 1 and chunk >= 16
+                assert n_tiles * chunk >= n_rows
+                assert (n_tiles - 1) * chunk < n_rows
+    assert balanced_row_tiling(0, 3, cuda_dev) == (0, 1)
 
 
 if __name__ == "__main__":
