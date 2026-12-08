@@ -231,7 +231,7 @@ class _ConvStep(torch.autograd.Function):
         batch, length, channels = raw.shape
         t_blocks = triton.cdiv(length, _CONV_BWD_BLOCK_T)
         total_blocks = batch * t_blocks
-        dy_c = dy if dy.is_contiguous() else dy.contiguous()
+        dy_c = dy.contiguous()
         draw = torch.empty((batch, length, channels), device=raw.device, dtype=raw.dtype)
         dw_part = torch.empty((total_blocks, channels, 4), device=raw.device, dtype=torch.float32)
         dbias_part = (
@@ -262,12 +262,8 @@ class _ConvStep(torch.autograd.Function):
 
 def mamba_conv_scan_inputs(projected, inner, channels, weight, bias, dt_bias, limits, starts, mask):
     """Convolve each document and activate its time steps in one launch. The gate stays a projection view."""
-    if not projected.is_contiguous():
-        projected = projected.contiguous()
-    gate, raw, dt = projected.split((inner, channels, dt_bias.numel()), -1)
-    if not dt_bias.is_contiguous():
-        dt_bias = dt_bias.contiguous()
-    if mask is not None and not mask.is_contiguous():
-        mask = mask.contiguous()
-    convolved, steps = _ConvStep.apply(raw, dt, weight, bias, dt_bias, limits, starts, mask)
+    gate, raw, dt = projected.contiguous().split((inner, channels, dt_bias.numel()), -1)
+    convolved, steps = _ConvStep.apply(
+        raw, dt, weight, bias, dt_bias.contiguous(), limits, starts, None if mask is None else mask.contiguous()
+    )
     return gate, convolved, steps

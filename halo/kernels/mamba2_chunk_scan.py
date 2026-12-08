@@ -15,6 +15,7 @@ import triton.language as tl
 
 from halo.env import env_flag, env_non_negative_int
 from halo.kernels.fp32_matmul import gemm_dtype
+from halo.log import report_backend
 
 _compiled_launch_cache: dict[tuple, tuple] = {}
 _layout_cache: dict[tuple, _Layout] = {}
@@ -70,55 +71,25 @@ def _direct_ready(
     return dev, torch._C._cuda_getCurrentRawStream(dev)
 
 
-def _build_launch_entry(compiled, ce: tuple) -> tuple | None:
-    """Extract a direct C-launcher tuple when the Triton backend exposes one with no scratch/GSan, else ``compiled.run``."""
-    if compiled is None or not (hasattr(compiled, "run") and hasattr(compiled, "packed_metadata")):
-        return None
-    run_fn = compiled.run
-    c_launch = getattr(run_fn, "launch", None)
-    if (
-        callable(c_launch)
-        and getattr(run_fn, "global_scratch_size", 1) == 0
-        and getattr(run_fn, "profile_scratch_size", 1) == 0
-        and not getattr(run_fn, "gsan_enabled", False)
-        and not getattr(run_fn, "gsan_profile_enabled", False)
-        and hasattr(run_fn, "launch_cooperative_grid")
-        and hasattr(run_fn, "launch_pdl")
-        and hasattr(run_fn, "shared")
-        and hasattr(run_fn, "arg_annotations")
-        and hasattr(run_fn, "kernel_signature")
-    ):
-        num_warps, num_ctas, _ = compiled.packed_metadata
-        return (
-            True, c_launch, compiled.function, run_fn.launch_cooperative_grid, run_fn.launch_pdl,
-            (num_warps, num_ctas, run_fn.shared), run_fn.arg_annotations, run_fn.kernel_signature, ce, compiled,
-        )  # fmt: skip
-    return (False, run_fn, compiled.function, compiled.packed_metadata, ce, compiled)
-
-
 def _launch_triton(kernel, grid: tuple[int, int, int], stream: int, key: tuple | None, ce: tuple, *args) -> None:
-    """Dispatch a Triton kernel via its cached C launcher when safe, skipping ``JITFunction.run``."""
+    """Dispatch a Triton kernel via its cached ``CompiledKernel.run`` handle when safe, skipping ``JITFunction.run``."""
     if key is not None:
         entry = _compiled_launch_cache.get(key)
         if entry is not None:
-            if entry[0]:
-                _, c_launch, cu_fn, coop, pdl, c_meta, arg_ann, sig, cached_ce, _ = entry
-                c_launch(
-                    grid[0], grid[1], grid[2], stream, cu_fn, coop, pdl, c_meta,
-                    None, None, None, None, None, arg_ann, sig, (*args, *cached_ce),
-                )  # fmt: skip
-            else:
-                _, run_fn, cu_fn, packed_meta, cached_ce, _ = entry
-                run_fn(grid[0], grid[1], grid[2], stream, cu_fn, packed_meta, None, None, None, *args, *cached_ce)
+            run_fn, cu_fn, packed_meta, cached_ce, _ = entry
+            run_fn(grid[0], grid[1], grid[2], stream, cu_fn, packed_meta, None, None, None, *args, *cached_ce)
             return
         if not _triton_hooks_active(kernel):
             compiled = kernel[grid](*args, *ce)
-            entry = _build_launch_entry(compiled, ce)
-            if entry is not None:
+            if compiled is not None and hasattr(compiled, "run") and hasattr(compiled, "packed_metadata"):
                 if len(_compiled_launch_cache) >= 512:
                     _compiled_launch_cache.clear()
-                _compiled_launch_cache[key] = entry
+                _compiled_launch_cache[key] = (
+                    compiled.run, compiled.function, compiled.packed_metadata, ce, compiled,
+                )  # fmt: skip
+                report_backend("mamba_scan_host", "launch_cache")
             return
+        report_backend("mamba_scan_host", "jit_fallback", reason="triton_hooks")
     kernel[grid](*args, *ce)
 
 
@@ -647,10 +618,7 @@ def _pass_states_forward(
     write_bmm = start_bmm is not None
     final = torch.empty((batch, heads, *local.shape[3:]), dtype=local.dtype, device=local.device)
     if initial is not None:
-        if initial.dtype != local.dtype:
-            initial = initial.to(local.dtype)
-        if not initial.is_contiguous():
-            initial = initial.contiguous()
+        initial = initial.to(local.dtype).contiguous()
     _launch_triton(
         _state_passing_fwd_kernel, (triton.cdiv(dim, _STATE_BLOCK), batch, heads), stream, cache_key,
         (initial is not None, write_bmm, _STATE_BLOCK),
@@ -682,8 +650,8 @@ def _pass_states_backward(
     write_start_bmm = start_bmm is not None
     grad_log_decay = torch.empty((batch, heads, chunks, blocks), dtype=start.dtype, device=start.device)
     grad_initial = torch.empty((batch, heads, *start.shape[3:]), dtype=start.dtype, device=start.device)
-    gs = start if grad_start is None else (grad_start if grad_start.is_contiguous() else grad_start.contiguous())
-    gf = start if grad_final is None else (grad_final if grad_final.is_contiguous() else grad_final.contiguous())
+    gs = start if grad_start is None else grad_start.contiguous()
+    gf = start if grad_final is None else grad_final.contiguous()
     _launch_triton(
         _state_passing_bwd_kernel, (blocks, batch, heads), stream, cache_key,
         (grad_start is not None, grad_final is not None, write_start_bmm, _STATE_BLOCK),
@@ -820,7 +788,7 @@ class _ChunkScan(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, dt, a, acs, acs_diag, b, c, d, initial, first, chunk_size, fast_host):
         layout = _get_layout(x, b, c, chunk_size) if fast_host else _Layout(x, b, c, chunk_size)
-        d32 = d if (d.dtype == torch.float32 and d.is_contiguous()) else d.float().contiguous()
+        d32 = d.float().contiguous()
         ptrs = (x.data_ptr(), b.data_ptr(), c.data_ptr(), d32.data_ptr(), first.data_ptr(), 0 if initial is None else initial.data_ptr())  # fmt: skip
         dev, stream = _direct_ready(fast_host, x, ptrs, (x.stride(0), b.stride(0), c.stride(0), dt.stride(0)))
         ok = dev >= 0
@@ -833,7 +801,7 @@ class _ChunkScan(torch.autograd.Function):
         )
 
         if fast_host:
-            a32 = a if (a.dtype == torch.float32 and a.is_contiguous()) else a.float().contiguous()
+            a32 = a.float().contiguous()
             dt_shape = (layout.batch, layout.heads, layout.n_chunks, layout.chunk)
             dt_c = torch.empty(dt_shape, dtype=torch.float32, device=x.device)
             a_dt = torch.empty(dt_shape, dtype=torch.float32, device=x.device)
@@ -930,9 +898,7 @@ class _ChunkScan(torch.autograd.Function):
             a32 = None
         layout = ctx.layout
         b_dtype, d_dtype, initial_dtype, dt_dtype, a_dtype = ctx.input_dtypes
-        grad_out = torch.zeros(x.shape, dtype=x.dtype, device=x.device) if grad_out is None else grad_out
-        if not grad_out.is_contiguous():
-            grad_out = grad_out.contiguous()
+        grad_out = torch.zeros(x.shape, dtype=x.dtype, device=x.device) if grad_out is None else grad_out.contiguous()
 
         ptrs = (
             x.data_ptr(), b.data_ptr(), c.data_ptr(), grad_out.data_ptr(), d32.data_ptr(), first.data_ptr(),
@@ -1088,8 +1054,9 @@ def _chunk_document_starts(
     chunk, or -1 where it opened in an earlier chunk. Without markers a row is one document that continues the start
     state, so every entry is -1. Built on the device: no host read."""
     global _doc_starts_memo
+    cache_ok = use_cache and not torch.is_inference_mode_enabled()
     if starts is None:
-        if not use_cache:
+        if not cache_ok:
             return torch.full((batch, chunks, chunk_size), -1, dtype=torch.int32, device=device)
         key = (device, batch, chunks, chunk_size)
         if (cached := _none_doc_starts_cache.get(key)) is not None:
@@ -1100,7 +1067,7 @@ def _chunk_document_starts(
         _none_doc_starts_cache[key] = first
         return first
     key = None
-    if use_cache and not starts.is_inference():
+    if cache_ok and not starts.is_inference():
         key = (
             starts.device, starts.untyped_storage().data_ptr(), starts.storage_offset(),
             tuple(starts.shape), starts.stride(), starts._version, chunks, chunk_size,
@@ -1110,7 +1077,7 @@ def _chunk_document_starts(
     pad = chunks * chunk_size - starts.shape[1]
     padded = starts if pad == 0 else torch.cat([starts, starts[:, -1:].expand(-1, pad)], dim=1)
     chunk_starts = torch.arange(0, chunks * chunk_size, chunk_size, device=device)[:, None]
-    first = (padded.view(batch, chunks, chunk_size) - chunk_starts).clamp_min(-1).to(torch.int32)
+    first = (padded.reshape(batch, chunks, chunk_size) - chunk_starts).clamp_min(-1).to(torch.int32)
     if key is not None:
         _doc_starts_memo = (starts, key, first)
     return first
@@ -1141,12 +1108,7 @@ def mamba2_chunk_scan(
         raise ValueError(
             "mamba2_chunk_scan takes document starts or initial_states: a packed row's documents start from zero."
         )
-    if x.stride(-1) != 1:
-        x = x.contiguous()
-    if B.stride(-1) != 1:
-        B = B.contiguous()
-    if C.stride(-1) != 1:
-        C = C.contiguous()
+    x, B, C = (tensor if tensor.stride(-1) == 1 else tensor.contiguous() for tensor in (x, B, C))
     batch, length, heads, _ = x.shape
     chunks = triton.cdiv(length, chunk_size)
     fast_host = mamba_fast_host_enabled()
@@ -1160,19 +1122,8 @@ def mamba2_chunk_scan(
     # fp64 cumsum for intra-chunk acs_i - acs_j and its reverse-cumsum gradient avoids fp32 cancellation.
     acs_diag = torch.cumsum(a_dt.double(), dim=-1)
     return _ChunkScan.apply(
-        x,
-        dt.contiguous(),
-        None,
-        acs.contiguous(),
-        acs_diag.contiguous(),
-        B,
-        C,
-        D,
-        initial_states,
-        first,
-        chunk_size,
-        False,
-    )
+        x, dt.contiguous(), None, acs.contiguous(), acs_diag.contiguous(), B, C, D, initial_states, first, chunk_size, False
+    )  # fmt: skip
 
 
 def warm_chunk_scan_kernels(
