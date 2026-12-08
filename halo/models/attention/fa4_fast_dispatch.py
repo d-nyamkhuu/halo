@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import importlib.metadata
 import logging
+import math
 import os
 import threading
 from dataclasses import dataclass
@@ -15,15 +16,23 @@ from torch.overrides import TorchFunctionMode
 
 from halo.kernels.triton_fast_launch import fast_dispatch_enabled
 from halo.models.attention.fa4_entry_points import install_fa4_entry_point_wrapper
+from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
 _FA4_FAST_DISPATCH_ATTR = "_halo_fa4_fast_dispatch"
 _VERIFIED_FA4_DIST = "flash-attn-4"
 _VERIFIED_FA4_VERSIONS = frozenset({"4.0.0b37"})
-_MAX_PLAN_CACHE = 256
-# FA4 switches to dynamic tile-cumsum tables above this batch count; stay on the stock path past it.
+# Exact datacenter Blackwell capabilities verified or targeted for FA4 b37; excludes SM110/SM12x/SM90.
+_VERIFIED_CAPS = frozenset({(10, 0), (10, 3)})
+_MAX_PLAN_CACHE = 64
+# Conservative varlen batch cap (b37 switches to tile-cumsum tables past BIN_BATCH_SEARCH_THRESH = 256);
+# larger batches are GPU-bound and stay on the stock path.
 _MAX_VARLEN_BATCH = 16
+# Require 1 GiB free+slack headroom above self-check extra tensors so step-1 verification never OOMs at max batch.
+_SELF_CHECK_HEADROOM_BYTES = 1 << 30
+# Scale-aware ULP tolerance for nondeterministic SM100/SM103 GQA atomicAdd dK/dV backward (dQ/out/lse stay bitwise).
+_BWD_DKDV_MAX_ULPS = 8
 
 _ALLOWED_DENSE_KWARGS = frozenset(
     {
@@ -53,6 +62,7 @@ _fa4_fwd_cache: dict[tuple[Any, ...], Any] = {}
 _fa4_bwd_cache: dict[tuple[Any, ...], Any] = {}
 _verified_fwd_keys: set[tuple[Any, ...]] = set()
 _verified_bwd_keys: set[tuple[Any, ...]] = set()
+_self_check_skips: dict[str, int] = {"fwd": 0, "bwd": 0}
 _warned_version_mismatch: set[str | None] = set()
 
 
@@ -62,6 +72,8 @@ def clear_fa4_fast_dispatch_cache() -> None:
     _fa4_bwd_cache.clear()
     _verified_fwd_keys.clear()
     _verified_bwd_keys.clear()
+    _self_check_skips["fwd"] = 0
+    _self_check_skips["bwd"] = 0
     _warned_version_mismatch.clear()
 
 
@@ -72,28 +84,14 @@ def _installed_fa4_version() -> str | None:
         return None
 
 
+def _fa4_deterministic_env() -> bool:
+    return os.environ.get("FLASH_ATTENTION_DETERMINISTIC", "0") == "1"
+
+
 def _aligned_16(tensor: torch.Tensor, elem_align_mask: int) -> bool:
     """True when ``tensor`` meets FA4's 16-byte pointer and leading-stride ABI without copying."""
-    if (tensor.data_ptr() & 15) != 0:
-        return False
     strides = tensor.stride()
-    if strides[-1] != 1:
-        return False
-    ndim = len(strides)
-    if ndim == 4:
-        s0, s1, s2 = strides[0], strides[1], strides[2]
-        return (
-            (s0 == 0 or (s0 & elem_align_mask) == 0)
-            and (s1 == 0 or (s1 & elem_align_mask) == 0)
-            and (s2 == 0 or (s2 & elem_align_mask) == 0)
-        )
-    if ndim == 3:
-        s0, s1 = strides[0], strides[1]
-        return (s0 == 0 or (s0 & elem_align_mask) == 0) and (s1 == 0 or (s1 & elem_align_mask) == 0)
-    if ndim == 2:
-        s0 = strides[0]
-        return s0 == 0 or (s0 & elem_align_mask) == 0
-    return all(s == 0 or (s & elem_align_mask) == 0 for s in strides[:-1])
+    return (tensor.data_ptr() & 15) == 0 and strides[-1] == 1 and all((s & elem_align_mask) == 0 for s in strides[:-1])
 
 
 def _is_plain_const(val: Any) -> bool:
@@ -113,29 +111,40 @@ def _tensor_max_abs(a: torch.Tensor | None, b: torch.Tensor | None) -> float:
         return float("inf")
     if a.numel() == 0:
         return 0.0
-    return float((a.float() - b.float()).abs().max().item())
+    return float((a.float() - b.float()).abs().max())
 
 
-def _bwd_matches_within_stock_noise(
-    got: torch.Tensor,
-    ref1: torch.Tensor,
-    ref2: torch.Tensor,
-) -> tuple[bool, float, float]:
-    """Compare replay vs stock grad; require exact bitwise when stock is deterministic, else bound by stock noise."""
-    replay_diff = _tensor_max_abs(got, ref1)
-    stock_diff = _tensor_max_abs(ref1, ref2)
-    if _tensors_bitwise_equal(got, ref1):
-        return True, 0.0, stock_diff
-    if stock_diff == 0.0:
-        return False, replay_diff, 0.0
-    ok = (
-        got.shape == ref1.shape
-        and got.dtype == ref1.dtype
-        and replay_diff <= max(2.0 * stock_diff, 1e-5)
-        and replay_diff <= 1e-2
-        and bool(torch.allclose(got, ref1, rtol=1e-2, atol=1e-2))
-    )
-    return ok, replay_diff, stock_diff
+def _ulp_lowprec(ref: torch.Tensor) -> float:
+    if ref.numel() == 0:
+        return 0.0
+    max_val = float(ref.abs().max())
+    if max_val == 0.0:
+        return 0.0
+    if not math.isfinite(max_val):
+        return float("nan")
+    mantissa_bits = 7 if ref.dtype is torch.bfloat16 else 10
+    return 2.0 ** (math.floor(math.log2(max_val)) - mantissa_bits)
+
+
+def _dkdv_within_ulp(got: torch.Tensor, ref: torch.Tensor) -> tuple[bool, float, float]:
+    """Accept bitwise match or scale-aware <= ``_BWD_DKDV_MAX_ULPS`` ulps of ``max|ref|`` (rejects NaN/Inf)."""
+    if _tensors_bitwise_equal(got, ref):
+        return True, 0.0, 0.0
+    if got.shape != ref.shape or got.dtype != ref.dtype:
+        return False, float("inf"), 0.0
+    if not (bool(torch.isfinite(got).all()) and bool(torch.isfinite(ref).all())):
+        return False, float("inf"), 0.0
+    diff = float((got.float() - ref.float()).abs().max())
+    bound = _BWD_DKDV_MAX_ULPS * _ulp_lowprec(ref)
+    return diff <= bound, diff, bound
+
+
+def _has_self_check_headroom(device: torch.device, extra_bytes: int) -> bool:
+    if device.type != "cuda":
+        return True
+    free, _ = torch.cuda.mem_get_info(device)
+    slack = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    return free + slack >= extra_bytes + _SELF_CHECK_HEADROOM_BYTES
 
 
 @dataclass(frozen=True)
@@ -167,20 +176,14 @@ class _AllocRecorder(TorchFunctionMode):
         res = func(*args, **(kwargs or {}))
         if self.paused:
             return res
-        if func in _ALLOC_EMPTY_FUNCS:
+        zeroed = func in _ALLOC_ZERO_FUNCS
+        if zeroed or func in _ALLOC_EMPTY_FUNCS:
             if isinstance(res, torch.Tensor):
                 ptr = res.data_ptr()
                 if ptr in self.allocs:
                     self.unexpected_op = True
                 else:
-                    self.allocs[ptr] = (res.shape, res.stride(), res.dtype, False, res.is_contiguous())
-        elif func in _ALLOC_ZERO_FUNCS:
-            if isinstance(res, torch.Tensor):
-                ptr = res.data_ptr()
-                if ptr in self.allocs:
-                    self.unexpected_op = True
-                else:
-                    self.allocs[ptr] = (res.shape, res.stride(), res.dtype, True, res.is_contiguous())
+                    self.allocs[ptr] = (res.shape, res.stride(), res.dtype, zeroed, res.is_contiguous())
         elif func is torch.Tensor.detach or (func is torch.Tensor.contiguous and args and res is args[0]):
             pass
         elif isinstance(res, torch.Tensor) or (
@@ -204,7 +207,10 @@ class _RecordingCacheProxy:
         self._state.did_compile = True
         self._wrapped[key] = fn
 
-    def _wrap_fn(self, fn: Any) -> Any:
+    def __getitem__(self, key: Any) -> Any:
+        fn = self._wrapped[key]
+        if not callable(fn):
+            return fn
         state = self._state
 
         def _traced(*args, **kwargs):
@@ -219,16 +225,6 @@ class _RecordingCacheProxy:
                 state.alloc_rec.paused = prev
 
         return _traced
-
-    def __getitem__(self, key: Any) -> Any:
-        fn = self._wrapped[key]
-        return self._wrap_fn(fn) if callable(fn) else fn
-
-    def get(self, key: Any, default: Any = None) -> Any:
-        fn = self._wrapped.get(key)
-        if fn is None:
-            return default
-        return self._wrap_fn(fn) if callable(fn) else fn
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._wrapped, name)
@@ -267,14 +263,21 @@ def _compile_plan(
     outputs: tuple[torch.Tensor | None, ...],
     state: _CaptureState,
     alloc_rec: _AllocRecorder,
+    *,
+    cu_aliased: bool = False,
 ) -> _ReplayPlan | None:
     if state.has_kwargs or alloc_rec.unexpected_op or not state.calls:
         return None
 
     input_lookup: dict[tuple[int, tuple[int, ...], tuple[int, ...], torch.dtype], int] = {}
+    non_none = 0
     for idx, t in enumerate(inputs):
         if t is not None:
+            non_none += 1
             input_lookup[(t.data_ptr(), tuple(t.shape), tuple(t.stride()), t.dtype)] = idx
+    # Only the keyed cu_q is cu_k alias is expected; fail closed if any other two input slots collide.
+    if len(input_lookup) != non_none - (1 if cu_aliased else 0):
+        return None
 
     buf_specs: list[_BufSpec] = []
     ptr_to_buf: dict[tuple[int, tuple[int, ...], tuple[int, ...], torch.dtype], int] = {}
@@ -380,15 +383,17 @@ def _execute_plan(
 ) -> tuple[torch.Tensor | None, ...]:
     bufs: list[torch.Tensor] = []
     for spec in plan.buffers:
-        if spec.zeroed:
-            if spec.contiguous:
-                bufs.append(torch.zeros(spec.shape, dtype=spec.dtype, device=device))
-            else:
-                bufs.append(torch.empty_strided(spec.shape, spec.stride, dtype=spec.dtype, device=device).zero_())
-        elif spec.contiguous:
-            bufs.append(torch.empty(spec.shape, dtype=spec.dtype, device=device))
+        if spec.contiguous:
+            buf = (
+                torch.zeros(spec.shape, dtype=spec.dtype, device=device)
+                if spec.zeroed
+                else torch.empty(spec.shape, dtype=spec.dtype, device=device)
+            )
         else:
-            bufs.append(torch.empty_strided(spec.shape, spec.stride, dtype=spec.dtype, device=device))
+            buf = torch.empty_strided(spec.shape, spec.stride, dtype=spec.dtype, device=device)
+            if spec.zeroed:
+                buf.zero_()
+        bufs.append(buf)
 
     detached: dict[int, torch.Tensor] = {}
     for fn, arg_specs in plan.calls:
@@ -444,31 +449,42 @@ class _FastFA4Func(torch.autograd.Function):
         plan = _fa4_fwd_cache.get(fwd_key)
         inputs = (q, k, v, learnable_sink, cu_seqlens_q, cu_seqlens_k)
         if isinstance(plan, _ReplayPlan):
-            out, lse = _execute_plan(plan, inputs, q.device)
-            if fwd_key not in _verified_fwd_keys:
-                ref_res = _cold_fwd()
-                ref_out, ref_lse = ref_res[0], ref_res[1]
-                if _tensors_bitwise_equal(out, ref_out) and _tensors_bitwise_equal(lse, ref_lse):
-                    _verified_fwd_keys.add(fwd_key)
+            if fwd_key in _verified_fwd_keys:
+                out, lse = _execute_plan(plan, inputs, q.device)
+            else:
+                extra_bytes = q.numel() * q.element_size() + ((q.numel() // q.shape[-1]) * 4 if needs_lse else 0)
+                if not _has_self_check_headroom(q.device, extra_bytes):
+                    _self_check_skips["fwd"] += 1
+                    out, lse = _cold_fwd()[:2]
                 else:
-                    logger.warning(
-                        "FA4 fast dispatch forward self-check mismatch "
-                        f"(out_max_abs={_tensor_max_abs(out, ref_out):.3e}, "
-                        f"lse_max_abs={_tensor_max_abs(lse, ref_lse):.3e}); demoting key to stock path"
-                    )
-                    _fa4_fwd_cache[fwd_key] = _UNSUPPORTED
-                    out, lse = ref_out, ref_lse
-        elif plan is _UNSUPPORTED:
-            res = _cold_fwd()
-            out, lse = res[0], res[1]
+                    try:
+                        out, lse = _execute_plan(plan, inputs, q.device)
+                    except Exception as exc:
+                        logger.warning(
+                            f"FA4 fast dispatch forward replay raised {type(exc).__name__}: {exc}; demoting key"
+                        )
+                        _fa4_fwd_cache[fwd_key] = _UNSUPPORTED
+                        out, lse = _cold_fwd()[:2]
+                    else:
+                        ref_out, ref_lse = _cold_fwd()[:2]
+                        if _tensors_bitwise_equal(out, ref_out) and _tensors_bitwise_equal(lse, ref_lse):
+                            _verified_fwd_keys.add(fwd_key)
+                        else:
+                            logger.warning(
+                                "FA4 fast dispatch forward self-check mismatch "
+                                f"(out_max_abs={_tensor_max_abs(out, ref_out):.3e}, "
+                                f"lse_max_abs={_tensor_max_abs(lse, ref_lse):.3e}); demoting key to stock path"
+                            )
+                            _fa4_fwd_cache[fwd_key] = _UNSUPPORTED
+                            out, lse = ref_out, ref_lse
+        elif plan is _UNSUPPORTED or len(_fa4_fwd_cache) >= _MAX_PLAN_CACHE:
+            out, lse = _cold_fwd()[:2]
         else:
             res, state, alloc_rec = _run_with_capture(interface_mod, _cold_fwd)
-            out, lse = res[0], res[1]
+            out, lse = res[:2]
             if not state.did_compile:
-                captured = _compile_plan(inputs, (out, lse), state, alloc_rec)
-                if len(_fa4_fwd_cache) >= _MAX_PLAN_CACHE:
-                    _fa4_fwd_cache.clear()
-                    _verified_fwd_keys.clear()
+                cu_aliased = cu_seqlens_q is not None and cu_seqlens_q is cu_seqlens_k
+                captured = _compile_plan(inputs, (out, lse), state, alloc_rec, cu_aliased=cu_aliased)
                 _fa4_fwd_cache[fwd_key] = captured if captured is not None else _UNSUPPORTED
 
         ctx.save_for_backward(q, k, v, learnable_sink, out, lse, cu_seqlens_q, cu_seqlens_k)
@@ -531,67 +547,67 @@ class _FastFA4Func(torch.autograd.Function):
                 )
             )
             and not torch.compiler.is_compiling()
-            and not os.environ.get("FLASH_ATTENTION_DETERMINISTIC")
+            and not _fa4_deterministic_env()
         )
         if can_fast:
             bwd_key = (
                 ctx.bwd_base_key,
                 tuple(dout.stride()),
                 tuple(dlse.stride()) if dlse is not None else None,
-                os.environ.get("FLASH_ATTENTION_SM100_BACKEND"),
                 os.environ.get("FLASH_ATTENTION_BWD_PACK_GQA"),
                 os.environ.get("FLASH_ATTENTION_BWD_TILE_N"),
-                os.environ.get("FLASH_ATTENTION_BWD_HEAD_LOOP"),
-                os.environ.get("FLASH_ATTENTION_DISABLE_2CTA"),
+                os.environ.get("FLASH_ATTENTION_HD256_GENERIC_BWD"),
             )
             plan = _fa4_bwd_cache.get(bwd_key)
             inputs = (q, k, v, learnable_sink, out, dout, lse, dlse, cu_seqlens_q, cu_seqlens_k)
             if isinstance(plan, _ReplayPlan):
-                dq, dk, dv = _execute_plan(plan, inputs, q.device)
-                if bwd_key not in _verified_bwd_keys:
-                    ref_res = _cold_bwd()
-                    ref_dq, ref_dk, ref_dv = ref_res[0], ref_res[1], ref_res[2]
-                    if (
-                        _tensors_bitwise_equal(dq, ref_dq)
-                        and _tensors_bitwise_equal(dk, ref_dk)
-                        and _tensors_bitwise_equal(dv, ref_dv)
-                    ):
-                        _verified_bwd_keys.add(bwd_key)
+                if bwd_key in _verified_bwd_keys:
+                    dq, dk, dv = _execute_plan(plan, inputs, q.device)
+                else:
+                    extra_bytes = 2 * (q.numel() + k.numel() + v.numel()) * q.element_size()
+                    if not _has_self_check_headroom(q.device, extra_bytes):
+                        _self_check_skips["bwd"] += 1
+                        dq, dk, dv = _cold_bwd()[:3]
                     else:
-                        ref2_res = _cold_bwd()
-                        ref2_dq, ref2_dk, ref2_dv = ref2_res[0], ref2_res[1], ref2_res[2]
-                        ok_q, dq_d, sq_d = _bwd_matches_within_stock_noise(dq, ref_dq, ref2_dq)
-                        ok_k, dk_d, sk_d = _bwd_matches_within_stock_noise(dk, ref_dk, ref2_dk)
-                        ok_v, dv_d, sv_d = _bwd_matches_within_stock_noise(dv, ref_dv, ref2_dv)
-                        if ok_q and ok_k and ok_v:
-                            _verified_bwd_keys.add(bwd_key)
-                            logger.info(
-                                "FA4 fast dispatch backward self-check verified within stock nondeterminism "
-                                f"(replay dq/dk/dv={dq_d:.3e}/{dk_d:.3e}/{dv_d:.3e}, "
-                                f"stock_repeat={sq_d:.3e}/{sk_d:.3e}/{sv_d:.3e})"
-                            )
-                        else:
+                        try:
+                            dq, dk, dv = _execute_plan(plan, inputs, q.device)
+                        except Exception as exc:
                             logger.warning(
-                                "FA4 fast dispatch backward self-check mismatch "
-                                f"(replay dq/dk/dv={dq_d:.3e}/{dk_d:.3e}/{dv_d:.3e}, "
-                                f"stock_repeat={sq_d:.3e}/{sk_d:.3e}/{sv_d:.3e}); demoting key to stock path"
+                                f"FA4 fast dispatch backward replay raised {type(exc).__name__}: {exc}; demoting key"
                             )
                             _fa4_bwd_cache[bwd_key] = _UNSUPPORTED
-                            dq, dk, dv = ref_dq, ref_dk, ref_dv
+                            dq, dk, dv = _cold_bwd()[:3]
+                        else:
+                            ref_dq, ref_dk, ref_dv = _cold_bwd()[:3]
+                            ok_q = _tensors_bitwise_equal(dq, ref_dq)
+                            ok_k, dk_d, dk_b = _dkdv_within_ulp(dk, ref_dk)
+                            ok_v, dv_d, dv_b = _dkdv_within_ulp(dv, ref_dv)
+                            if ok_q and ok_k and ok_v:
+                                _verified_bwd_keys.add(bwd_key)
+                                if dk_d > 0.0 or dv_d > 0.0:
+                                    logger.info(
+                                        "FA4 fast dispatch backward self-check verified within ULP bound "
+                                        f"(dk={dk_d:.3e}<={dk_b:.3e}, dv={dv_d:.3e}<={dv_b:.3e})"
+                                    )
+                            else:
+                                logger.warning(
+                                    "FA4 fast dispatch backward self-check mismatch "
+                                    f"(dq_exact={ok_q} dq={_tensor_max_abs(dq, ref_dq):.3e}, "
+                                    f"dk={dk_d:.3e}/{dk_b:.3e}, dv={dv_d:.3e}/{dv_b:.3e}); demoting key to stock path"
+                                )
+                                _fa4_bwd_cache[bwd_key] = _UNSUPPORTED
+                                dq, dk, dv = ref_dq, ref_dk, ref_dv
                 return (dq, dk, dv, None, *((None,) * 13))
-            if plan is not _UNSUPPORTED:
+            if plan is not _UNSUPPORTED and len(_fa4_bwd_cache) < _MAX_PLAN_CACHE:
                 res, state, alloc_rec = _run_with_capture(interface_mod, _cold_bwd)
-                dq, dk, dv = res[0], res[1], res[2]
+                dq, dk, dv = res[:3]
                 if not state.did_compile:
-                    captured = _compile_plan(inputs, (dq, dk, dv), state, alloc_rec)
-                    if len(_fa4_bwd_cache) >= _MAX_PLAN_CACHE:
-                        _fa4_bwd_cache.clear()
-                        _verified_bwd_keys.clear()
+                    cu_aliased = cu_seqlens_q is not None and cu_seqlens_q is cu_seqlens_k
+                    captured = _compile_plan(inputs, (dq, dk, dv), state, alloc_rec, cu_aliased=cu_aliased)
                     _fa4_bwd_cache[bwd_key] = captured if captured is not None else _UNSUPPORTED
                 return (dq, dk, dv, None, *((None,) * 13))
 
-        res = _cold_bwd()
-        dq, dk, dv = res[0], res[1], res[2]
+        dq, dk, dv = _cold_bwd()[:3]
         return (dq, dk, dv, None, *((None,) * 13))
 
 
@@ -628,7 +644,7 @@ def _with_fast_dispatch(fn: Any, varlen: bool) -> Any:
             or k is v
             or not (_aligned_16(q, 7) and _aligned_16(k, 7) and _aligned_16(v, 7))
             or torch.compiler.is_compiling()
-            or os.environ.get("FLASH_ATTENTION_DETERMINISTIC")
+            or _fa4_deterministic_env()
         ):
             return fn(q, k, v, *args, **kwargs)
 
@@ -705,7 +721,7 @@ def _with_fast_dispatch(fn: Any, varlen: bool) -> Any:
             os.environ.get("FLASH_ATTENTION_ARCH"),
             os.environ.get("FLASH_ATTENTION_NUM_SMS"),
         )
-        fwd_key = (base_key, needs_lse, os.environ.get("FLASH_ATTENTION_SM100_BACKEND"))
+        fwd_key = (base_key, needs_lse)
         return _FastFA4Func.apply(
             q,
             k,
@@ -730,15 +746,18 @@ def _with_fast_dispatch(fn: Any, varlen: bool) -> Any:
 
 
 def install_fa4_fast_dispatch() -> bool:
-    """Install cached TVM-FFI fast dispatch on FA4's dense and varlen entry points (idempotent, version-pinned)."""
+    """Install cached TVM-FFI fast dispatch on FA4's entry points (SM100/SM103 only, version-pinned, idempotent)."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in _VERIFIED_CAPS:
+        return False
     version = _installed_fa4_version()
     if version not in _VERIFIED_FA4_VERSIONS:
         if version not in _warned_version_mismatch:
             _warned_version_mismatch.add(version)
-            logger.info(
-                f"Skipping FA4 fast dispatch: installed {_VERIFIED_FA4_DIST}={version!r} "
-                f"is not in verified versions {sorted(_VERIFIED_FA4_VERSIONS)}"
-            )
+            if is_global_main_process():
+                logger.warning(
+                    f"Skipping FA4 fast dispatch: installed {_VERIFIED_FA4_DIST}={version!r} "
+                    f"is not in verified versions {sorted(_VERIFIED_FA4_VERSIONS)}"
+                )
         return False
     return install_fa4_entry_point_wrapper(
         _FA4_FAST_DISPATCH_ATTR,
