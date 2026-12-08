@@ -29,6 +29,14 @@ def _norm_num_warps(block_h: int) -> int:
     return 8 if block_h >= 2048 else 4
 
 
+def _mix_rms_num_warps(block_h: int) -> int:
+    # Keep <=8 elements/thread at BLOCK_H=4096 (e.g. hidden_size=2304) so the fused mix+RMSNorm live state fits in
+    # registers without local-memory spilling across SM90/SM100/SM120.
+    if block_h >= 4096:
+        return 16
+    return 8 if block_h >= 2048 else 4
+
+
 def _flatten_rows(tensor: torch.Tensor, last_dim: int) -> torch.Tensor:
     """View ``tensor`` as ``[rows, last_dim]`` with unit last stride, zero-copy for uniform-row-stride views
     (such as ``messages.unbind(-2)`` at any batch size)."""
@@ -339,19 +347,29 @@ def _rms_norm_cast_bwd_kernel(
         cols = tl.arange(0, BLOCK_H)
         mask = cols < hidden_size
         w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        dw_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
-        for row in range(pid, num_rows, stride_pid):
+        if WRITE_W:
+            dw_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+            for row in range(pid, num_rows, stride_pid):
+                g = tl.load(grad_out_ptr + row * stride_g_row + cols, mask=mask, other=0.0).to(tl.float32)
+                x = tl.load(x_ptr + row * stride_x_row + cols, mask=mask, other=0.0).to(tl.float32)
+                rstd = tl.load(rstd_ptr + row).to(tl.float32)
+                dw_acc += g * (x * rstd)
+                if WRITE_X:
+                    gw = g * w
+                    c = (rstd * rstd * inv_h) * tl.sum(gw * x, axis=0)
+                    tl.store(dx_ptr + row * hidden_size + cols, rstd * (gw - c * x), mask=mask)
+            tl.store(dw_part_ptr + pid * hidden_size + cols, dw_acc, mask=mask)
+        else:
+            row = pid
+            if row >= num_rows:
+                return
             g = tl.load(grad_out_ptr + row * stride_g_row + cols, mask=mask, other=0.0).to(tl.float32)
             x = tl.load(x_ptr + row * stride_x_row + cols, mask=mask, other=0.0).to(tl.float32)
             rstd = tl.load(rstd_ptr + row).to(tl.float32)
-            if WRITE_W:
-                dw_acc += g * (x * rstd)
             if WRITE_X:
                 gw = g * w
                 c = (rstd * rstd * inv_h) * tl.sum(gw * x, axis=0)
                 tl.store(dx_ptr + row * hidden_size + cols, rstd * (gw - c * x), mask=mask)
-        if WRITE_W:
-            tl.store(dw_part_ptr + pid * hidden_size + cols, dw_acc, mask=mask)
     else:
         for row in range(pid, num_rows, stride_pid):
             g_base = grad_out_ptr + row * stride_g_row
@@ -409,14 +427,16 @@ def _message_gate_packed_rms_fwd_kernel(
     if SINGLE_TILE:
         cols = tl.arange(0, BLOCK_H)
         mask = cols < hidden_size
+        # Stage loads so h/fp die before loading m/mp, and load w only after the reduction (peak 3 vectors vs 6).
         h = tl.load(h_base + cols, mask=mask, other=0.0).to(tl.float32)
-        m = tl.load(m_base + cols, mask=mask, other=0.0).to(tl.float32)
         fp = tl.load(p_base + cols, mask=mask, other=0.0).to(tl.float32)
+        mix = (1.0 - _tanh(fp)) * h
+        m = tl.load(m_base + cols, mask=mask, other=0.0).to(tl.float32)
         mp = tl.load(p_base + hidden_size + cols, mask=mask, other=0.0).to(tl.float32)
-        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        mix = (1.0 - _tanh(fp)) * h + _tanh(mp) * m
+        mix = mix + _tanh(mp) * m
         rstd = tl.rsqrt(tl.sum(mix * mix, axis=0) / hidden_size + eps)
         tl.store(rstd_ptr + row, rstd)
+        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
         tl.store(o_base + cols, (mix * rstd) * w, mask=mask)
     else:
         sq = tl.full((), 0.0, dtype=tl.float32)
@@ -475,36 +495,57 @@ def _message_gate_packed_rms_bwd_kernel(
     if SINGLE_TILE:
         cols = tl.arange(0, BLOCK_H)
         mask = cols < hidden_size
-        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        dw_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
-        for row in range(pid, num_rows, stride_pid):
-            go = tl.load(grad_out_ptr + row * stride_go_row + cols, mask=mask, other=0.0).to(tl.float32)
-            h = tl.load(hidden_ptr + row * stride_h_row + cols, mask=mask, other=0.0).to(tl.float32)
-            m = tl.load(message_ptr + row * stride_m_row + cols, mask=mask, other=0.0).to(tl.float32)
-            p_base = packed_ptr + row * stride_p_row
-            fp = tl.load(p_base + cols, mask=mask, other=0.0).to(tl.float32)
-            mp = tl.load(p_base + hidden_size + cols, mask=mask, other=0.0).to(tl.float32)
-            rstd = tl.load(rstd_ptr + row).to(tl.float32)
-
-            fg = _tanh(fp)
-            mg = _tanh(mp)
-            mix = (1.0 - fg) * h + mg * m
-            if WRITE_W:
-                dw_acc += go * (mix * rstd)
-            if WRITE_H or WRITE_M or WRITE_P:
-                gw = go * w
-                c = (rstd * rstd * inv_h) * tl.sum(gw * mix, axis=0)
-                g_mix = rstd * (gw - c * mix)
-                if WRITE_H:
-                    tl.store(grad_hidden_ptr + row * hidden_size + cols, g_mix * (1.0 - fg), mask=mask)
-                if WRITE_M:
-                    tl.store(grad_message_ptr + row * hidden_size + cols, g_mix * mg, mask=mask)
-                if WRITE_P:
-                    gp_base = grad_packed_ptr + row * (2 * hidden_size)
-                    tl.store(gp_base + cols, (-g_mix * h) * (1.0 - fg * fg), mask=mask)
-                    tl.store(gp_base + hidden_size + cols, (g_mix * m) * (1.0 - mg * mg), mask=mask)
         if WRITE_W:
+            w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            dw_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+            for row in range(pid, num_rows, stride_pid):
+                go = tl.load(grad_out_ptr + row * stride_go_row + cols, mask=mask, other=0.0).to(tl.float32)
+                h = tl.load(hidden_ptr + row * stride_h_row + cols, mask=mask, other=0.0).to(tl.float32)
+                m = tl.load(message_ptr + row * stride_m_row + cols, mask=mask, other=0.0).to(tl.float32)
+                p_base = packed_ptr + row * stride_p_row
+                fg = _tanh(tl.load(p_base + cols, mask=mask, other=0.0).to(tl.float32))
+                mg = _tanh(tl.load(p_base + hidden_size + cols, mask=mask, other=0.0).to(tl.float32))
+                rstd = tl.load(rstd_ptr + row).to(tl.float32)
+                mix = (1.0 - fg) * h + mg * m
+                dw_acc += go * (mix * rstd)
+                if WRITE_H or WRITE_M or WRITE_P:
+                    gw = go * w
+                    c = (rstd * rstd * inv_h) * tl.sum(gw * mix, axis=0)
+                    g_mix = rstd * (gw - c * mix)
+                    if WRITE_H:
+                        tl.store(grad_hidden_ptr + row * hidden_size + cols, g_mix * (1.0 - fg), mask=mask)
+                    if WRITE_M:
+                        tl.store(grad_message_ptr + row * hidden_size + cols, g_mix * mg, mask=mask)
+                    if WRITE_P:
+                        gp_base = grad_packed_ptr + row * (2 * hidden_size)
+                        tl.store(gp_base + cols, (-g_mix * h) * (1.0 - fg * fg), mask=mask)
+                        tl.store(gp_base + hidden_size + cols, (g_mix * m) * (1.0 - mg * mg), mask=mask)
             tl.store(dw_part_ptr + pid * hidden_size + cols, dw_acc, mask=mask)
+        else:
+            row = pid
+            if row >= num_rows:
+                return
+            # Fold go*w immediately and drop go/w/fp/mp early so the 1-row frozen-norm fast path stays register-resident.
+            gw = tl.load(grad_out_ptr + row * stride_go_row + cols, mask=mask, other=0.0).to(tl.float32) * tl.load(
+                w_ptr + cols, mask=mask, other=0.0
+            ).to(tl.float32)
+            p_base = packed_ptr + row * stride_p_row
+            h = tl.load(hidden_ptr + row * stride_h_row + cols, mask=mask, other=0.0).to(tl.float32)
+            fg = _tanh(tl.load(p_base + cols, mask=mask, other=0.0).to(tl.float32))
+            m = tl.load(message_ptr + row * stride_m_row + cols, mask=mask, other=0.0).to(tl.float32)
+            mg = _tanh(tl.load(p_base + hidden_size + cols, mask=mask, other=0.0).to(tl.float32))
+            rstd = tl.load(rstd_ptr + row).to(tl.float32)
+            mix = (1.0 - fg) * h + mg * m
+            c = (rstd * rstd * inv_h) * tl.sum(gw * mix, axis=0)
+            g_mix = rstd * (gw - c * mix)
+            if WRITE_H:
+                tl.store(grad_hidden_ptr + row * hidden_size + cols, g_mix * (1.0 - fg), mask=mask)
+            if WRITE_M:
+                tl.store(grad_message_ptr + row * hidden_size + cols, g_mix * mg, mask=mask)
+            if WRITE_P:
+                gp_base = grad_packed_ptr + row * (2 * hidden_size)
+                tl.store(gp_base + cols, (-g_mix * h) * (1.0 - fg * fg), mask=mask)
+                tl.store(gp_base + hidden_size + cols, (g_mix * m) * (1.0 - mg * mg), mask=mask)
     else:
         for row in range(pid, num_rows, stride_pid):
             go_base = grad_out_ptr + row * stride_go_row
@@ -751,7 +792,7 @@ class _FusedRMSNormCast(torch.autograd.Function):
                 WRITE_W=need_w,
                 BLOCK_H=block_h,
                 SINGLE_TILE=hidden_size <= block_h,
-                num_warps=_norm_num_warps(block_h),
+                num_warps=_mix_rms_num_warps(block_h),
             )
         dw = dw_part.sum(0).to(w.dtype) if dw_part is not None else (torch.zeros_like(w) if need_w else None)
         return dx.view(ctx.orig_shape) if dx is not None else None, dw, None, None
@@ -794,7 +835,7 @@ class _FusedPackedMessageGateMixRMSNorm(torch.autograd.Function):
                 eps,
                 BLOCK_H=block_h,
                 SINGLE_TILE=hidden_size <= block_h,
-                num_warps=_norm_num_warps(block_h),
+                num_warps=_mix_rms_num_warps(block_h),
             )
         ctx.save_for_backward(h_flat, m_flat, p_flat, w, rstd)
         ctx.orig_shape = hidden.shape
@@ -843,7 +884,7 @@ class _FusedPackedMessageGateMixRMSNorm(torch.autograd.Function):
                 WRITE_W=need_w,
                 BLOCK_H=block_h,
                 SINGLE_TILE=hidden_size <= block_h,
-                num_warps=_norm_num_warps(block_h),
+                num_warps=_mix_rms_num_warps(block_h),
             )
         dw = dw_part.sum(0).to(w.dtype) if dw_part is not None else (torch.zeros_like(w) if need_w else None)
         return (

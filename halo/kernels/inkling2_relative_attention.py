@@ -329,25 +329,6 @@ def _rel_attn_bwd_dq_dbias_kernel(
                 mask=in_rel,
             )
 
-    if NEEDS_DBIAS:
-        # Zero only unwritten distances d > offs_m - nobias_hi (non-empty only near seq/doc starts), avoiding zeros_like.
-        min_written_d = tl.maximum(q_start - nobias_hi + 1, 0)
-        if min_written_d < extent:
-            max_d_per_row = offs_m - nobias_hi
-            for d0 in range((min_written_d // BLOCK_N) * BLOCK_N, extent, BLOCK_N):
-                offs_d_rel = d0 + offs_n_rel
-                zero_mask = (
-                    m_mask[:, None]
-                    & (offs_d_rel[None, :] >= 0)
-                    & (offs_d_rel[None, :] < extent)
-                    & (offs_d_rel[None, :] > max_d_per_row[:, None])
-                )
-                tl.store(
-                    dbias_row_ptr[:, None] + offs_d_rel[None, :],
-                    tl.zeros((BLOCK_M, BLOCK_N), dtype=dbias_ptr.dtype.element_ty),
-                    mask=zero_mask,
-                )
-
     dq_base = dq_ptr + bh.to(tl.int64) * L * HEAD_DIM
     tl.store(
         dq_base + offs_m[:, None] * HEAD_DIM + offs_d[None, :],
@@ -691,7 +672,7 @@ class _Inkling2RelativeAttentionFactored(Function):
         needs_dbias = needs_drel or needs_dproj
 
         dq = torch.empty_like(q) if (needs_dq or needs_dbias) else None
-        dbias = torch.empty_like(bias) if needs_dbias else bias
+        dbias = torch.zeros_like(bias) if needs_dbias else bias
 
         if needs_dq or needs_dbias:
             _rel_attn_bwd_dq_dbias_kernel[(triton.cdiv(L, bm), B * H)](

@@ -592,7 +592,7 @@ class _BlockResidualReadout(torch.autograd.Function):
         hidden = partial.shape[-1]
         num_blocks = block_states.shape[-2]
         num_states = num_blocks + 1
-        q_2d = queries.view(-1, hidden) if queries.is_contiguous() else queries.contiguous().view(-1, hidden)
+        q_2d = queries.float().contiguous().view(-1, hidden)
         num_queries = q_2d.shape[0]
         b_flat, p_flat = _flatten_states(block_states, partial)
         num_tokens = p_flat.shape[0]
@@ -803,17 +803,14 @@ def warm_block_residual_kernels(
             num_blocks = max(2, block_n - 1)
             for b_dtype in dtypes:
                 for p_dtype in dtypes:
-                    for q_dtype in dict.fromkeys((b_dtype, torch.float32)):
-                        for train_q in (False, True):
-                            blocks = torch.zeros(
-                                (1, 2, num_blocks, hidden_size), device=device, dtype=b_dtype, requires_grad=True
-                            )
-                            partial = torch.zeros(
-                                (1, 2, hidden_size), device=device, dtype=p_dtype, requires_grad=True
-                            )
-                            queries = torch.zeros(
-                                (num_queries, hidden_size), device=device, dtype=q_dtype, requires_grad=train_q
-                            )
-                            out = block_residual_readout(blocks, partial, queries, eps=1e-6)
-                            inputs = (blocks, partial, queries) if train_q else (blocks, partial)
-                            torch.autograd.grad(out.sum(), inputs)
+                    for train_q in (False, True):
+                        blocks = torch.zeros(
+                            (1, 2, num_blocks, hidden_size), device=device, dtype=b_dtype, requires_grad=True
+                        )
+                        partial = torch.zeros((1, 2, hidden_size), device=device, dtype=p_dtype, requires_grad=True)
+                        queries = torch.zeros(
+                            (num_queries, hidden_size), device=device, dtype=torch.float32, requires_grad=train_q
+                        )
+                        out = block_residual_readout(blocks, partial, queries, eps=1e-6)
+                        inputs = (blocks, partial, queries) if train_q else (blocks, partial)
+                        torch.autograd.grad(out.sum(), inputs)

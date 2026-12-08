@@ -18,16 +18,6 @@ from halo.log import report_backend
 from halo.models.gradient_checkpointing import patch_layer_forward
 
 _PATCHED_ATTR = "_halo_fused_lora_linear"
-_zero_scalar_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
-
-
-def _zero_scalar(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-    key = (device, dtype)
-    zero = _zero_scalar_cache.get(key)
-    if zero is None:
-        zero = torch.zeros((1, 1), device=device, dtype=dtype)
-        _zero_scalar_cache[key] = zero
-    return zero
 
 
 def fused_lora_linear_enabled() -> bool:
@@ -123,24 +113,11 @@ def _mm_to_weight_dtype(lhs: torch.Tensor, rhs: torch.Tensor, weight_dtype: torc
     return out if out.dtype == weight_dtype else out.to(weight_dtype)
 
 
-def _scaled_mm(lhs: torch.Tensor, rhs: torch.Tensor, out_dtype: torch.dtype, scaling: float) -> torch.Tensor:
-    """``scaling * (lhs @ rhs)`` folding ``scaling`` into cuBLAS ``addmm(..., beta=0.0, alpha=scaling)`` on CUDA."""
-    if scaling == 1.0:
-        return _mm_to_weight_dtype(lhs, rhs, out_dtype)
-    if lhs.is_cuda:
-        zero = _zero_scalar(lhs.device, out_dtype).expand(lhs.shape[0], rhs.shape[1])
-        if out_dtype == lhs.dtype:
-            return torch.addmm(zero, lhs, rhs, beta=0.0, alpha=scaling)
-        if out_dtype == torch.float32 and lhs.dtype in (torch.bfloat16, torch.float16):
-            return torch.addmm(zero, lhs, rhs, beta=0.0, alpha=scaling, out_dtype=torch.float32)
-    return _mm_to_weight_dtype(lhs, rhs, out_dtype).mul_(scaling)
-
-
 class _FusedLoraLinear(torch.autograd.Function):
     """Single-node ``x @ base.T + scaling * (x @ A.T @ B.T)`` for frozen no-bias base linears without active dropout.
 
-    Folds ``grad_x_base + grad_x_lora`` into a single ``addmm_`` epilogue and folds ``scaling`` into cuBLAS ``alpha``,
-    eliminating per-projection ``aten::add_``, ``aten::mul_``, and ``MmBackward0`` nodes."""
+    Folds ``grad_x_base + scaling * grad_x_lora`` into a single ``addmm_`` epilogue while keeping fast beta-zero
+    cuBLAS ``mm`` kernels for ``grad_h``, ``grad_a_w``, and ``grad_b_w``."""
 
     @staticmethod
     def forward(
@@ -189,20 +166,28 @@ class _FusedLoraLinear(torch.autograd.Function):
         if dy_2d.stride(-1) != 1:
             dy_2d = dy_2d.contiguous()
 
-        grad_b_w = _scaled_mm(dy_2d.t(), h, b_dtype, scaling) if ctx.needs_input_grad[3] else None
+        grad_b_w = None
+        if ctx.needs_input_grad[3]:
+            grad_b_w = _mm_to_weight_dtype(dy_2d.t(), h, b_dtype)
+            if scaling != 1.0:
+                grad_b_w.mul_(scaling)
 
         grad_h = None
         if ctx.needs_input_grad[0] or ctx.needs_input_grad[2]:
             b_w = b_weight if b_weight.dtype == compute_dtype else b_weight.to(compute_dtype)
-            grad_h = _scaled_mm(dy_2d, b_w, compute_dtype, scaling)
+            grad_h = torch.mm(dy_2d, b_w)
 
-        grad_a_w = _mm_to_weight_dtype(grad_h.t(), x_2d, a_dtype) if ctx.needs_input_grad[2] else None
+        grad_a_w = None
+        if ctx.needs_input_grad[2]:
+            grad_a_w = _mm_to_weight_dtype(grad_h.t(), x_2d, a_dtype)
+            if scaling != 1.0:
+                grad_a_w.mul_(scaling)
 
         grad_x = None
         if ctx.needs_input_grad[0]:
             a_w = a_weight if a_weight.dtype == compute_dtype else a_weight.to(compute_dtype)
             grad_x = torch.mm(dy_2d, base_weight)
-            grad_x.addmm_(grad_h, a_w, beta=1.0, alpha=1.0)
+            grad_x.addmm_(grad_h, a_w, beta=1.0, alpha=scaling)
             grad_x = grad_x.view(ctx.x_shape)
 
         return grad_x, None, grad_a_w, grad_b_w, None
@@ -266,12 +251,18 @@ class _FusedLoraDelta(torch.autograd.Function):
         if dy_2d.stride(-1) != 1:
             dy_2d = dy_2d.contiguous()
 
-        grad_b_w = _scaled_mm(dy_2d.t(), h, b_dtype, scaling) if ctx.needs_input_grad[3] else None
+        grad_b_w = None
+        if ctx.needs_input_grad[3]:
+            grad_b_w = _mm_to_weight_dtype(dy_2d.t(), h, b_dtype)
+            if scaling != 1.0:
+                grad_b_w.mul_(scaling)
 
         grad_h = None
         if ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
             b_w = b_weight if b_weight.dtype == compute_dtype else b_weight.to(compute_dtype)
-            grad_h = _scaled_mm(dy_2d, b_w, compute_dtype, scaling)
+            grad_h = torch.mm(dy_2d, b_w)
+            if scaling != 1.0:
+                grad_h.mul_(scaling)
 
         grad_a_w = _mm_to_weight_dtype(grad_h.t(), x_2d, a_dtype) if ctx.needs_input_grad[2] else None
 
