@@ -28,8 +28,8 @@ from halo.log import report_backend
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_ON_CAPS = frozenset({(9, 0), (10, 0), (10, 3), (12, 0)})
-_SUPPORTED_CAPS = frozenset({(9, 0), (10, 0), (10, 3), (12, 0), (12, 1)})
+_DEFAULT_ON_CAPS = frozenset({(9, 0), (10, 0), (10, 3)})
+_SUPPORTED_CAPS = frozenset({(9, 0), (10, 0), (10, 3)})
 
 # Shape-invariant cached GemmEpiPlan table:
 # (kind, gate_cap, up_cap, dev_idx, dtype, b_row_major, sched) -> (plan, run_gemm_epi_plan, uses_semaphore)
@@ -64,7 +64,7 @@ def quack_gated_epilogue_available() -> bool:
 
 
 def quack_gated_epilogue_enabled(device_index: int | None = None) -> bool:
-    """Resolved ``HALO_QUACK_GATED_EPILOGUE`` flag (default on for SM90, SM100/103, SM120)."""
+    """Resolved ``HALO_QUACK_GATED_EPILOGUE`` flag (default on for SM90 and SM100/103)."""
     default = device_capability(device_index) in _DEFAULT_ON_CAPS if torch.cuda.is_available() else True
     return env_flag("HALO_QUACK_GATED_EPILOGUE", default=default)
 

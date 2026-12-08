@@ -67,7 +67,7 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
             self.has_frozen_banks
             or not self._stores_fused_glu
             or (self._expert_adapters_enabled and bool(self._expert_lora_attrs))
-            or (self.lowp is not None and self.lowp.enabled)
+            or (self._lowp is not None and self._lowp.enabled)
             or (self.ep_config.experts_fsdp_managed and self.ep_config.stage_world_size > 1)
             or output_dtype != torch.bfloat16
         ):
@@ -147,7 +147,8 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
             return
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=dtype):
             self._grouped_expert_ffn(tokens, offs, expert_ids, dtype)
-            if needs_sm90_dynamic_warmup(device.index, ep_size=self.ep_size):
+            dev_idx = torch.cuda.current_device() if device.index is None else device.index
+            if needs_sm90_dynamic_warmup(dev_idx, ep_size=self.ep_size):
                 with env_pinned("HALO_QUACK_SM90_DYNAMIC", "1"):
                     self._grouped_expert_ffn(tokens, offs, expert_ids, dtype)
 
