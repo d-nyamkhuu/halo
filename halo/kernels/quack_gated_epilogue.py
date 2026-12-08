@@ -18,7 +18,7 @@ from typing import Any
 import torch
 
 from halo.env import env_flag
-from halo.kernels.device_properties import device_capability
+from halo.hardware import device_capability
 from halo.kernels.quack_grouped_mm import (
     PATCH_STATE_UNUSABLE,
     _acquire_zeroed_tile_semaphore,
