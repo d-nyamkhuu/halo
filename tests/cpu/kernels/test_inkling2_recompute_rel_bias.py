@@ -67,5 +67,39 @@ def test_split_dkv_budget_scales_with_vram():
         rel_attn.device_total_memory.cache_clear()
 
 
+def test_tma_tiles_and_kill_switch(monkeypatch):
+    monkeypatch.delenv("HALO_INKLING2_TRITON_ATTN_TMA", raising=False)
+    assert rel_attn.inkling2_triton_attn_tma_enabled() is True
+    monkeypatch.setenv("HALO_INKLING2_TRITON_ATTN_TMA", "0")
+    assert rel_attn.inkling2_triton_attn_tma_enabled() is False
+    monkeypatch.setenv("HALO_INKLING2_TRITON_ATTN_TMA", "1")
+    assert rel_attn.inkling2_triton_attn_tma_enabled() is True
+
+    try:
+        for cap, smem, exp_fwd, exp_dq, exp_dkv_split, exp_dkv_grp in (
+            ((9, 0), 228 * 1024, (64, 64, 8, 3, 1), (64, 64, 8, 3), (64, 64, 8, 3), (64, 64, 8, 2)),
+            ((9, 0), 99 * 1024, (64, 64, 8, 2, 1), (64, 64, 8, 2), (64, 64, 8, 2), (64, 64, 8, 2)),
+            ((10, 0), 228 * 1024, (64, 64, 8, 2, 2), (64, 64, 8, 3), (32, 64, 8, 2), (32, 64, 8, 2)),
+            ((10, 3), 228 * 1024, (64, 64, 8, 2, 2), (64, 64, 8, 3), (32, 64, 8, 2), (32, 64, 8, 2)),
+            ((12, 0), 99 * 1024, (64, 64, 8, 2, 1), (64, 64, 8, 2), (64, 64, 8, 2), (64, 64, 8, 2)),
+            ((12, 1), 99 * 1024, (64, 64, 8, 2, 1), (64, 64, 8, 2), (64, 64, 8, 2), (64, 64, 8, 2)),
+            ((13, 0), 99 * 1024, (64, 32, 8, 2, 1), (64, 32, 4, 2), (32, 64, 8, 2), (32, 64, 8, 2)),
+        ):
+            rel_attn.device_capability.cache_clear()
+            rel_attn.device_smem_optin_bytes.cache_clear()
+            props = SimpleNamespace(shared_memory_per_block_optin=smem, shared_memory_per_block=48 * 1024)
+            with (
+                patch.object(torch.cuda, "get_device_capability", return_value=cap),
+                patch.object(torch.cuda, "get_device_properties", return_value=props),
+            ):
+                assert rel_attn._fwd_tma_tiles(128, 0) == exp_fwd
+                assert rel_attn._bwd_dq_tma_tiles(128, 0) == exp_dq
+                assert rel_attn._bwd_dkv_tma_tiles(128, 0, True) == exp_dkv_split
+                assert rel_attn._bwd_dkv_tma_tiles(128, 0, False) == exp_dkv_grp
+    finally:
+        rel_attn.device_capability.cache_clear()
+        rel_attn.device_smem_optin_bytes.cache_clear()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
