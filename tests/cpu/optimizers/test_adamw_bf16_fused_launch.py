@@ -391,7 +391,9 @@ def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capabili
     monkeypatch.setattr(
         adamw_bf16,
         "_launch_fused",
-        lambda updates, index, _, __, scale, ___, table_size: launches.append((updates[:], index, scale, table_size)),
+        lambda updates, index, _, __, scale, ___, table_size, **____: launches.append(
+            (updates[:], index, scale, table_size)
+        ),
     )
     monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
     # Two full launches of the aligned key go out mid-step and leave it empty; the odd-sized key ends partial.
@@ -653,7 +655,7 @@ def test_fp32_params_take_their_own_fused_launch(monkeypatch, capability):
     monkeypatch.setattr(
         adamw_bf16,
         "_launch_fused",
-        lambda updates, *_: launches.append([update.tensors[0].dtype for update in updates]),
+        lambda updates, *_, **__: launches.append([update.tensors[0].dtype for update in updates]),
     )
     monkeypatch.setattr(
         adamw_bf16, "_eager_adam_fp32_step", lambda *_, **__: pytest.fail("an fp32 CUDA param took the eager step")
