@@ -3,7 +3,7 @@ step. Policies replay the same forward, so losses and gradients match full check
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import torch
@@ -18,6 +18,9 @@ CHECKPOINTING_OFF = 0
 # Device share a prediction may fill. Dropless EP routing moves the hot rank's receive count from step to
 # step, so an EP group plans with more headroom than its measured step showed.
 DENSE_BUDGET_FRACTION = 0.85
+DENSE_PER_LAYER_BUDGET_FRACTION = 0.90
+# Keep at least 16 GiB raw headroom on dense runs so physical margin stays >=10 GiB even under >=7% prediction drift.
+DENSE_MIN_FREE_BYTES = 16 * 2**30
 EP_BUDGET_FRACTION = 0.75
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
@@ -29,6 +32,11 @@ def auto_gc_plan_enabled() -> bool:
     return env_flag("HALO_AUTO_GC_PLAN", True)
 
 
+def auto_gc_per_layer_enabled() -> bool:
+    """Whether per-layer activation sizing, dense headroom scaling and EP>2 deterministic fractional GC are enabled."""
+    return env_flag("HALO_AUTO_GC_PER_LAYER", True)
+
+
 def auto_gc_fractional_setting() -> bool | None:
     """Resolved ``HALO_AUTO_GC_FRACTIONAL`` override for rank-uniform checks, or ``None`` when using the default."""
     raw = env_str("HALO_AUTO_GC_FRACTIONAL")
@@ -38,15 +46,18 @@ def auto_gc_fractional_setting() -> bool | None:
 
 
 def auto_gc_fractional_enabled(ep_group_size: int) -> bool:
-    """Whether fractional checkpoint relaxation is enabled for ``ep_group_size`` (default on for ``<= 2``)."""
-    return env_flag("HALO_AUTO_GC_FRACTIONAL", ep_group_size <= 2)
+    """Whether fractional checkpoint relaxation is enabled for ``ep_group_size`` (default on for all EP sizes under
+    per-layer planning, or ``<= 2`` under legacy ``HALO_AUTO_GC_PER_LAYER=0``)."""
+    default = True if auto_gc_per_layer_enabled() else ep_group_size <= 2
+    return env_flag("HALO_AUTO_GC_FRACTIONAL", default)
 
 
 @dataclass(frozen=True)
 class StepMemory:
     """Bytes. ``head_phase_peak`` is the peak before the first backward recompute, ``backward_peak`` before the
-    optimizer step; ``layer_recompute_bytes`` is what one layer's recompute leaves allocated (its uncheckpointed saved
-    set) and ``non_torch_bytes`` the memory outside the allocator (CUDA context, DeepEP and NCCL buffers)."""
+    optimizer step; ``layer_recompute_bytes`` is the max single-call recompute delta, ``layer_recompute_bytes_per_layer``
+    is each physical layer's total recompute delta across its passes in one microbatch, and ``non_torch_bytes`` the
+    memory outside the allocator (CUDA context, DeepEP and NCCL buffers)."""
 
     peak: int
     head_phase_peak: int
@@ -55,6 +66,7 @@ class StepMemory:
     layer_input_bytes: int
     reserved_peak: int
     non_torch_bytes: int
+    layer_recompute_bytes_per_layer: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -74,6 +86,7 @@ class PlanContext:
     ep_group_size: int
     looped_layers: bool
     layer_passes: tuple[int, ...] = ()
+    layer_is_moe: tuple[bool, ...] = ()
     fingerprint: dict[str, Any] = field(default_factory=dict)
 
 
@@ -145,25 +158,39 @@ def checkpointed_layer_count(num_layers: int, every_n_layers: int) -> int:
     return -(-num_layers // every_n_layers)
 
 
-def _unchecked_pass_count(num_layers: int, every_n_layers: int, layer_passes: tuple[int, ...] = ()) -> int:
-    if len(layer_passes) == num_layers:
-        return sum(
-            passes
-            for index, passes in enumerate(layer_passes)
-            if every_n_layers == CHECKPOINTING_OFF or index % every_n_layers != 0
+def _layer_extra_bytes(step: StepMemory, num_layers: int, layer_passes: tuple[int, ...] = ()) -> tuple[int, ...]:
+    """Extra activation bytes kept when each physical layer ``i`` is uncheckpointed."""
+    passes = layer_passes if len(layer_passes) == num_layers else (1,) * num_layers
+    if auto_gc_per_layer_enabled() and len(step.layer_recompute_bytes_per_layer) == num_layers:
+        return tuple(
+            max(0, step.layer_recompute_bytes_per_layer[i] - passes[i] * step.layer_input_bytes)
+            for i in range(num_layers)
         )
-    return num_layers - checkpointed_layer_count(num_layers, every_n_layers)
+    per_pass = max(0, step.layer_recompute_bytes - step.layer_input_bytes)
+    return tuple(passes[i] * per_pass for i in range(num_layers))
 
 
 def predict_peak(step: StepMemory, num_layers: int, every_n_layers: int, layer_passes: tuple[int, ...] = ()) -> int:
-    """A layer that stops being checkpointed holds ``layer_recompute_bytes - layer_input_bytes`` more per pass through
-    the forward and the backward, and with no layer checkpointed the backward loses its recompute; the optimizer phase,
-    after the activations are freed, is the same under every policy."""
+    """A layer that stops being checkpointed holds its recompute delta minus checkpoint inputs through the forward and
+    the backward, and with no layer checkpointed the backward loses its recompute; the optimizer phase, after the
+    activations are freed, is the same under every policy."""
     checkpointed = checkpointed_layer_count(num_layers, every_n_layers)
-    unchecked_passes = _unchecked_pass_count(num_layers, every_n_layers, layer_passes)
-    extra = unchecked_passes * max(0, step.layer_recompute_bytes - step.layer_input_bytes)
+    extras = _layer_extra_bytes(step, num_layers, layer_passes)
+    extra = sum(extras[i] for i in range(num_layers) if every_n_layers == CHECKPOINTING_OFF or i % every_n_layers != 0)
     head_phase = step.head_phase_peak + extra
-    backward = step.backward_peak + extra - (step.layer_recompute_bytes if checkpointed == 0 else 0)
+    recompute_drop = 0
+    if checkpointed == 0:
+        if auto_gc_per_layer_enabled() and len(step.layer_recompute_bytes_per_layer) == num_layers:
+            passes = layer_passes if len(layer_passes) == num_layers else (1,) * num_layers
+            per_pass_recompute = [
+                step.layer_recompute_bytes_per_layer[i] // max(passes[i], 1)
+                for i in range(num_layers)
+                if step.layer_recompute_bytes_per_layer[i] > 0
+            ]
+            recompute_drop = min(per_pass_recompute) if per_pass_recompute else step.layer_recompute_bytes
+        else:
+            recompute_drop = step.layer_recompute_bytes
+    backward = step.backward_peak + extra - recompute_drop
     return max(head_phase, backward, step.peak)
 
 
@@ -182,8 +209,18 @@ def candidate_policies(num_layers: int) -> list[int]:
 def plan_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: int) -> int:
     """The budget fraction net of the memory outside the allocator, scaled by the measured allocated-to-reserved ratio,
     since the device holds what the allocator reserves, fragmentation included."""
-    fraction = EP_BUDGET_FRACTION if ep_group_size > 1 else DENSE_BUDGET_FRACTION
-    device_share = int(total_device_bytes * fraction) - step.non_torch_bytes
+    if ep_group_size > 1:
+        target_bytes = int(total_device_bytes * EP_BUDGET_FRACTION)
+    elif auto_gc_per_layer_enabled():
+        # Scale up to 90% on large-HBM GPUs while reserving at least DENSE_MIN_FREE_BYTES (16 GiB) raw headroom,
+        # falling back to 85% on smaller GPUs where 15% < 16 GiB.
+        target_bytes = min(
+            int(total_device_bytes * DENSE_PER_LAYER_BUDGET_FRACTION),
+            max(int(total_device_bytes * DENSE_BUDGET_FRACTION), total_device_bytes - DENSE_MIN_FREE_BYTES),
+        )
+    else:
+        target_bytes = int(total_device_bytes * DENSE_BUDGET_FRACTION)
+    device_share = target_bytes - step.non_torch_bytes
     return device_share * step.peak // max(step.reserved_peak, step.peak)
 
 
@@ -234,61 +271,153 @@ def plan_layers(model: torch.nn.Module) -> list[GradientCheckpointingLayer]:
     return layers if all(isinstance(layer, GradientCheckpointingLayer) for layer in layers) else []
 
 
+def _spread_order(num_layers: int) -> list[int]:
+    order: list[int] = []
+    visited: set[int] = set()
+    step_size = max(1, num_layers // 2)
+    while len(order) < num_layers:
+        for idx in range(0, num_layers, step_size):
+            if idx not in visited:
+                visited.add(idx)
+                order.append(idx)
+        step_size = max(1, step_size // 2)
+    return order
+
+
+def _equalize_ep_moe_recompute(
+    step: StepMemory,
+    num_layers: int,
+    layer_is_moe: tuple[bool, ...],
+    ep_group_size: int,
+    layer_passes: tuple[int, ...] = (),
+) -> StepMemory:
+    """On EP > 1, charge every MoE layer at the max per-pass MoE cost so step-2 routing skew never biases selection."""
+    if (
+        ep_group_size <= 1
+        or len(step.layer_recompute_bytes_per_layer) != num_layers
+        or len(layer_is_moe) != num_layers
+    ):
+        return step
+    passes = layer_passes if len(layer_passes) == num_layers else (1,) * num_layers
+    moe_per_pass = [
+        -(-step.layer_recompute_bytes_per_layer[i] // max(passes[i], 1)) for i in range(num_layers) if layer_is_moe[i]
+    ]
+    if not moe_per_pass:
+        return step
+    max_moe = max(moe_per_pass)
+    adjusted = tuple(
+        max_moe * passes[i] if layer_is_moe[i] else step.layer_recompute_bytes_per_layer[i] for i in range(num_layers)
+    )
+    return replace(step, layer_recompute_bytes_per_layer=adjusted)
+
+
 def resolve_fractional_unchecked_layers(
     step: StepMemory,
     num_layers: int,
     budget_bytes: int,
     layer_passes: tuple[int, ...] = (),
+    *,
+    layer_is_moe: tuple[bool, ...] = (),
+    ep_group_size: int = 1,
 ) -> tuple[tuple[int, ...], int]:
-    """Select an evenly-spaced subset of layers to uncheckpoint when ``every_n_layers=2`` exceeds ``budget_bytes``.
+    """Select a subset of layers to uncheckpoint within ``budget_bytes``, keeping at least one layer checkpointed.
 
-    Respects per-layer ``layer_passes`` (e.g. Inkling-2-Mini looped layers) and always keeps at least one layer
-    checkpointed (all-off is already tested by :func:`resolve_policy`). Returns ``(unchecked_indices, predicted_peak)``."""
+    Under per-layer planning (``HALO_AUTO_GC_PER_LAYER=1``), excludes MoE layers at ``ep_group_size > 2`` and orders
+    deterministic layers and lower bytes-per-pass first. Returns ``(unchecked_indices, predicted_peak)``."""
     base_peak = max(step.head_phase_peak, step.backward_peak, step.peak)
-    per_pass = max(0, step.layer_recompute_bytes - step.layer_input_bytes)
     headroom = budget_bytes - base_peak
-    if num_layers <= 1 or per_pass <= 0 or headroom < per_pass:
+    if num_layers <= 1 or headroom <= 0:
         return (), base_peak
-    max_unchecked_passes = headroom // per_pass
     passes = layer_passes if len(layer_passes) == num_layers else (1,) * num_layers
-    # Uniform passes: pick k evenly spaced indices directly.
-    if len(set(passes)) == 1:
-        p = passes[0]
-        if p <= 0:
-            return (), base_peak
-        k = min(num_layers - 1, max_unchecked_passes // p)
+    per_layer = auto_gc_per_layer_enabled()
+    if per_layer:
+        step = _equalize_ep_moe_recompute(step, num_layers, layer_is_moe, ep_group_size, layer_passes)
+    extras = _layer_extra_bytes(step, num_layers, layer_passes)
+    has_moe_mask = per_layer and len(layer_is_moe) == num_layers
+    eligible = [
+        i
+        for i in range(num_layers)
+        if passes[i] > 0 and extras[i] > 0 and not (ep_group_size > 2 and has_moe_mask and layer_is_moe[i])
+    ]
+    if not eligible:
+        return (), base_peak
+
+    uniform_cost = len({extras[i] for i in eligible}) == 1 and len({passes[i] for i in eligible}) == 1
+    uniform_moe = not has_moe_mask or len({layer_is_moe[i] for i in eligible}) == 1
+    if uniform_cost and uniform_moe:
+        unit = extras[eligible[0]]
+        k = min(len(eligible), num_layers - 1, headroom // unit)
         if k <= 0:
             return (), base_peak
-        chosen = tuple((i * num_layers) // k for i in range(k))
-        used_passes = k * p
+        chosen = tuple(sorted(eligible[(j * len(eligible)) // k] for j in range(k)))
+        used_extra = k * unit
     else:
-        # Looped / non-uniform passes: traverse in bit-reversed / evenly-spread order, accepting any layer that fits.
-        # Build a deterministic low-discrepancy traversal (golden-ratio / halton-like) over [0, num_layers).
+        if per_layer:
+            ordered = sorted(
+                eligible,
+                key=lambda i: (layer_is_moe[i] if has_moe_mask else False, extras[i] / passes[i], extras[i], -i),
+            )
+        else:
+            eligible_set = set(eligible)
+            ordered = [idx for idx in _spread_order(num_layers) if idx in eligible_set]
         chosen_list: list[int] = []
-        used_passes = 0
-        # Spread selection across the full depth by stepping through fractional buckets.
-        visited: set[int] = set()
-        order: list[int] = []
-        step_size = max(1, num_layers // 2)
-        while len(order) < num_layers:
-            for idx in range(0, num_layers, step_size):
-                if idx not in visited:
-                    visited.add(idx)
-                    order.append(idx)
-            step_size = max(1, step_size // 2)
-        for idx in order:
-            p = passes[idx]
-            if p <= 0:
-                continue
-            if len(chosen_list) + 1 < num_layers and used_passes + p <= max_unchecked_passes:
+        used_extra = 0
+        for idx in ordered:
+            if len(chosen_list) + 1 < num_layers and used_extra + extras[idx] <= headroom:
                 chosen_list.append(idx)
-                used_passes += p
+                used_extra += extras[idx]
         if not chosen_list:
             return (), base_peak
         chosen = tuple(sorted(chosen_list))
-    extra = used_passes * per_pass
-    predicted = max(step.head_phase_peak + extra, step.backward_peak + extra, step.peak)
+    predicted = max(step.head_phase_peak + used_extra, step.backward_peak + used_extra, step.peak)
     return chosen, predicted
+
+
+def resolve_plan_policy(
+    step: StepMemory,
+    num_layers: int,
+    budget_bytes: int,
+    *,
+    floor_index: int = 0,
+    layer_passes: tuple[int, ...] = (),
+    layer_is_moe: tuple[bool, ...] = (),
+    ep_group_size: int = 1,
+) -> tuple[int, tuple[int, ...], int]:
+    """Resolve ``(every_n_layers, unchecked_layers, predicted_peak)`` including fractional relaxation.
+
+    Fractional selection never picks MoE layers at ``ep_group_size > 2``; integer ``every_0``/``every_n`` still may
+    when ``every_0`` fits or fractional relaxation yields no eligible layers."""
+    per_layer = auto_gc_per_layer_enabled()
+    if per_layer:
+        step = _equalize_ep_moe_recompute(step, num_layers, layer_is_moe, ep_group_size, layer_passes)
+    every_n, predicted = resolve_policy(step, num_layers, budget_bytes, floor_index, layer_passes)
+    has_mixed_moe = (
+        per_layer
+        and ep_group_size > 2
+        and len(layer_is_moe) == num_layers
+        and any(layer_is_moe)
+        and not all(layer_is_moe)
+    )
+    is_looped = per_layer and len(layer_passes) == num_layers and any(p > 1 for p in layer_passes)
+    if (
+        floor_index == 0
+        and auto_gc_fractional_enabled(ep_group_size)
+        and (every_n == 1 or ((has_mixed_moe or is_looped) and every_n != CHECKPOINTING_OFF))
+    ):
+        frac_layers, frac_predicted = resolve_fractional_unchecked_layers(
+            step, num_layers, budget_bytes, layer_passes, layer_is_moe=layer_is_moe, ep_group_size=ep_group_size
+        )
+        if frac_layers and (
+            every_n == 1
+            or has_mixed_moe
+            or (
+                is_looped
+                and sum(layer_passes[i] for i in frac_layers)
+                > sum(layer_passes[i] for i in range(num_layers) if i % every_n != 0)
+            )
+        ):
+            return 1, frac_layers, frac_predicted
+    return every_n, (), predicted
 
 
 def apply_checkpointing_policy(
