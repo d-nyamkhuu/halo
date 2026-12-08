@@ -11,7 +11,7 @@ from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGr
 from halo.env import env_pinned
 from halo.kernels.fp32_matmul import linear_fp32
 from halo.kernels.fused_glu import GluCombine, verify_glu_combine
-from halo.kernels.grouped_mm import attach_cu_seqlens
+from halo.kernels.moe_route_sort import attach_cu_seqlens
 from halo.kernels.quack_gated_epilogue import (
     can_run_quack_softcapped_ffn,
     deinterleave_gate_up_inplace,
