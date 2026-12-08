@@ -3,6 +3,9 @@ reduce through ``inv_map`` in fp32 instead of the bf16 CAS-loop ``index_add_`` t
 
 from __future__ import annotations
 
+import functools
+from typing import Any
+
 import torch
 import triton
 import triton.language as tl
@@ -37,10 +40,29 @@ def unpermute_bwd_balanced_enabled() -> bool:
     return env_flag("HALO_UNPERMUTE_BWD_BALANCED", default=True)
 
 
-_BALANCED_MIN_ROWS = 16
+_BALANCED_MIN_ROWS = 32
 _BALANCED_SM_MULT = 8
 _REDUCE_DBIAS_BLOCK_W = 256
-_REDUCE_GW_BLOCK_N = 512
+_REDUCE_DBIAS_KWARGS = {"num_warps": 4}
+_WARPS_KWARGS: dict[int, dict[str, int]] = {w: {"num_warps": w} for w in (2, 4, 8)}
+
+try:
+    from halo.kernels.triton_fast_launch import launch_triton_fast as _launch_balanced
+except ImportError:
+
+    def _launch_balanced(
+        jit_fn: Any,
+        grid: tuple[int, ...],
+        _cache_key: tuple[Any, ...],
+        args: tuple[Any, ...],
+        *,
+        device_index: int | None,
+        kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        """Fallback launcher when ``halo.kernels.triton_fast_launch`` is unavailable."""
+        del _cache_key, device_index
+        jit_fn[grid](*args, **(kwargs or {}))
+
 
 # Exact (major, minor) -> (block_h, num_warps, sm_mult, isolate_l2_col_waves) for balanced unpermute backward.
 _UNPERMUTE_BWD_BALANCED_CONFIGS: dict[tuple[int, int], tuple[int, int, int, bool]] = {
@@ -59,11 +81,16 @@ def _unpermute_bwd_balanced_config(device: torch.device | None) -> tuple[int, in
     return _UNPERMUTE_BWD_BALANCED_CONFIGS.get(_hardware.device_capability(device), _UNPERMUTE_BWD_BALANCED_FALLBACK)
 
 
+@functools.cache
+def _cached_device_l2_cache_bytes(device_index: int) -> int:
+    return int(getattr(torch.cuda.get_device_properties(device_index), "L2_cache_size", 0) or 0)
+
+
 def _device_l2_cache_bytes(device: torch.device | None) -> int:
     if device is None or device.type != "cuda":
         return 0
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    return int(getattr(torch.cuda.get_device_properties(idx), "L2_cache_size", 0) or 0)
+    return _cached_device_l2_cache_bytes(idx)
 
 
 def balanced_row_tiling(
@@ -320,36 +347,24 @@ def reduce_dbias_mid_tail(
     width = db_part.shape[1]
     out = torch.empty((num_experts, width), device=db_part.device, dtype=bias_dtype)
     if num_experts > 0 and width > 0:
-        _reduce_dbias_mid_tail_kernel[(num_experts, triton.cdiv(width, _REDUCE_DBIAS_BLOCK_W))](
-            db_part,
-            offs,
-            out,
-            num_experts,
-            width,
-            num_row_tiles,
-            chunk,
-            BLOCK_W=_REDUCE_DBIAS_BLOCK_W,
-            num_warps=4,
+        _launch_balanced(
+            _reduce_dbias_mid_tail_kernel,
+            (num_experts, triton.cdiv(width, _REDUCE_DBIAS_BLOCK_W)),
+            (db_part.dtype, offs.dtype, out.dtype, width),
+            (
+                db_part,
+                offs,
+                out,
+                num_experts,
+                width,
+                num_row_tiles,
+                chunk,
+                _REDUCE_DBIAS_BLOCK_W,
+            ),
+            device_index=db_part.device.index,
+            kwargs=_REDUCE_DBIAS_KWARGS,
         )
     return out
-
-
-@triton.jit(do_not_specialize=["n_sorted", "n_col_tiles"])
-def _reduce_grad_w_kernel(
-    part_ptr,
-    out_ptr,
-    n_sorted,
-    n_col_tiles,
-    BLOCK_N: tl.constexpr,
-):
-    r = tl.program_id(0).to(tl.int64) * BLOCK_N + tl.max_contiguous(tl.arange(0, BLOCK_N), BLOCK_N)
-    mask = r < n_sorted
-    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
-    c = tl.zeros((), dtype=tl.int64)
-    while c < n_col_tiles:
-        acc += tl.load(part_ptr + c * n_sorted + r, mask=mask, other=0.0)
-        c += 1
-    tl.store(out_ptr + r, acc.to(out_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit(
@@ -498,44 +513,60 @@ def _run_balanced_unpermute_bwd(
     exp_arg = expert_out if weight_grad else grad_expert
     bias_arg = bias if has_bias_bwd else grad_expert
     same_bias_dtype = has_bias_bwd and bias.dtype == expert_out.dtype
+    cache_key = (
+        grad_out.dtype,
+        exp_arg.dtype,
+        weights.dtype,
+        bias_arg.dtype,
+        offs.dtype,
+        sorted_token_idx.dtype,
+        hidden,
+        has_bias_bwd,
+        same_bias_dtype,
+        block_h,
+        num_warps,
+    )
+    launch_kwargs = _WARPS_KWARGS.get(num_warps) or {"num_warps": num_warps}
+    dev_idx = grad_out.device.index
+    grad_out_stride = grad_out.stride(0)
+    weight_grad_int = int(weight_grad)
     col_waves = [(c, 1) for c in range(n_col_tiles)] if use_l2_waves else [(0, n_col_tiles)]
     for col_off, col_w in col_waves:
-        _weighted_unpermute_bwd_balanced_kernel[(num_row_tiles, col_w)](
-            grad_out,
-            exp_arg,
-            weights,
-            bias_arg,
-            offs,
-            sorted_token_idx,
-            grad_expert,
-            grad_w_part,
-            db_part,
-            n_sorted,
-            num_experts,
-            hidden,
-            num_row_tiles,
-            chunk,
-            col_off,
-            grad_out.stride(0),
-            int(weight_grad),
-            HAS_BIAS=has_bias_bwd,
-            SAME_BIAS_DTYPE=same_bias_dtype,
-            NEED_BIAS_GRAD=True,
-            BLOCK_H=block_h,
-            num_warps=num_warps,
+        _launch_balanced(
+            _weighted_unpermute_bwd_balanced_kernel,
+            (num_row_tiles, col_w),
+            cache_key,
+            (
+                grad_out,
+                exp_arg,
+                weights,
+                bias_arg,
+                offs,
+                sorted_token_idx,
+                grad_expert,
+                grad_w_part,
+                db_part,
+                n_sorted,
+                num_experts,
+                hidden,
+                num_row_tiles,
+                chunk,
+                col_off,
+                grad_out_stride,
+                weight_grad_int,
+                has_bias_bwd,
+                same_bias_dtype,
+                True,
+                block_h,
+            ),
+            device_index=dev_idx,
+            kwargs=launch_kwargs,
         )
-    if weight_grad:
-        grad_weights = torch.empty((n_sorted,), device=grad_out.device, dtype=weights.dtype)
-        _reduce_grad_w_kernel[(triton.cdiv(n_sorted, _REDUCE_GW_BLOCK_N),)](
-            grad_w_part,
-            grad_weights,
-            n_sorted,
-            n_col_tiles,
-            BLOCK_N=_REDUCE_GW_BLOCK_N,
-            num_warps=4,
-        )
-    else:
-        grad_weights = None
+    grad_weights = (
+        (grad_w_part.squeeze(0) if n_col_tiles == 1 else grad_w_part.sum(dim=0)).to(weights.dtype)
+        if weight_grad
+        else None
+    )
     grad_bias = reduce_dbias_mid_tail(db_part, offs, num_row_tiles, chunk, bias_dtype)
     return grad_weights, grad_bias
 

@@ -27,7 +27,7 @@ _SPLIT_R_MAX_PROGRAMS = 1024
 _SPLIT_R_SMS_MULT = 8
 _SPLIT_R_CAP = 32
 
-_BALANCED_GLU_MIN_ROWS = 16
+_BALANCED_GLU_MIN_ROWS = 32
 _BALANCED_GLU_SM_MULT = 8
 
 # Exact (major, minor) -> (fwd_block_m, fwd_warps, bwd_block_m, bwd_warps).
@@ -544,24 +544,40 @@ class _BalancedInterleavedBiasGptOssGLU(torch.autograd.Function):
                 sm_mult=_BALANCED_GLU_SM_MULT,
                 min_rows=_BALANCED_GLU_MIN_ROWS,
             )
-            _interleaved_bias_glu_fwd_balanced_kernel[(num_row_tiles, n_col_tiles)](
-                gate_up,
-                bias_c if has_bias else gate_up,
-                offs_c,
-                out,
-                n_rows,
-                num_experts,
-                width,
-                chunk,
-                gate_up.stride(0),
-                bias_c.stride(0) if has_bias else 0,
-                out.stride(0),
-                alpha,
-                limit,
-                HAS_BIAS=has_bias,
-                SAME_BIAS_DTYPE=same_bias_dtype,
-                BLOCK_M=fwd_block_m,
-                num_warps=fwd_warps,
+            bias_arg = bias_c if has_bias else gate_up
+            _moe_permute._launch_balanced(
+                _interleaved_bias_glu_fwd_balanced_kernel,
+                (num_row_tiles, n_col_tiles),
+                (
+                    gate_up.dtype,
+                    bias_arg.dtype,
+                    offs_c.dtype,
+                    width,
+                    has_bias,
+                    same_bias_dtype,
+                    fwd_block_m,
+                    fwd_warps,
+                ),
+                (
+                    gate_up,
+                    bias_arg,
+                    offs_c,
+                    out,
+                    n_rows,
+                    num_experts,
+                    width,
+                    chunk,
+                    gate_up.stride(0),
+                    bias_c.stride(0) if has_bias else 0,
+                    out.stride(0),
+                    alpha,
+                    limit,
+                    has_bias,
+                    same_bias_dtype,
+                    fwd_block_m,
+                ),
+                device_index=gate_up.device.index,
+                kwargs=_moe_permute._WARPS_KWARGS.get(fwd_warps) or {"num_warps": fwd_warps},
             )
         ctx.save_for_backward(gate_up, bias_c, offs_c)
         ctx.alpha = alpha
@@ -596,30 +612,50 @@ class _BalancedInterleavedBiasGptOssGLU(torch.autograd.Function):
             if need_bias_grad
             else d_gate_up
         )
-        _interleaved_bias_glu_bwd_balanced_kernel[(num_row_tiles, n_col_tiles)](
-            gate_up,
-            bias if has_bias else gate_up,
-            offs,
-            grad_out,
-            d_gate_up,
-            db_buf,
-            n_rows,
-            num_experts,
-            width,
-            num_row_tiles,
-            chunk,
-            gate_up.stride(0),
-            bias.stride(0) if has_bias else 0,
-            grad_out.stride(0),
-            d_gate_up.stride(0),
-            db_buf.stride(0) if need_bias_grad else 0,
-            ctx.alpha,
-            ctx.limit,
-            HAS_BIAS=has_bias,
-            SAME_BIAS_DTYPE=has_bias and bias.dtype == gate_up.dtype,
-            NEED_BIAS_GRAD=need_bias_grad,
-            BLOCK_M=bwd_block_m,
-            num_warps=bwd_warps,
+        bias_arg = bias if has_bias else gate_up
+        same_bias_dtype = has_bias and bias.dtype == gate_up.dtype
+        _moe_permute._launch_balanced(
+            _interleaved_bias_glu_bwd_balanced_kernel,
+            (num_row_tiles, n_col_tiles),
+            (
+                gate_up.dtype,
+                bias_arg.dtype,
+                offs.dtype,
+                grad_out.dtype,
+                db_buf.dtype,
+                width,
+                has_bias,
+                same_bias_dtype,
+                need_bias_grad,
+                bwd_block_m,
+                bwd_warps,
+            ),
+            (
+                gate_up,
+                bias_arg,
+                offs,
+                grad_out,
+                d_gate_up,
+                db_buf,
+                n_rows,
+                num_experts,
+                width,
+                num_row_tiles,
+                chunk,
+                gate_up.stride(0),
+                bias.stride(0) if has_bias else 0,
+                grad_out.stride(0),
+                d_gate_up.stride(0),
+                db_buf.stride(0) if need_bias_grad else 0,
+                ctx.alpha,
+                ctx.limit,
+                has_bias,
+                same_bias_dtype,
+                need_bias_grad,
+                bwd_block_m,
+            ),
+            device_index=gate_up.device.index,
+            kwargs=_moe_permute._WARPS_KWARGS.get(bwd_warps) or {"num_warps": bwd_warps},
         )
         grad_bias = (
             _moe_permute.reduce_dbias_mid_tail(db_buf, offs, num_row_tiles, chunk, bias.dtype)
