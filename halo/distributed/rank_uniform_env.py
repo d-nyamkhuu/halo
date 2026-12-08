@@ -18,7 +18,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
 )
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
 from halo.env import env_flag, fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
-from halo.kernels import fp32_matmul, moe_permute, quack_grouped_mm
+from halo.kernels import fp32_matmul, moe_permute, quack_gated_epilogue, quack_grouped_mm
 from halo.kernels.fused_router import fused_router_enabled
 from halo.kernels.gradient_norm import fused_grad_norm_enabled
 from halo.kernels.inkling2_relative_attention import (
@@ -62,6 +62,9 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_QUACK_SM90_DYNAMIC": quack_grouped_mm.quack_sm90_dynamic_mode(),
         "HALO_QUACK_CLC_SCHEDULER": _resolve_owner_flag(
             quack_grouped_mm, "quack_clc_scheduler_enabled", "HALO_QUACK_CLC_SCHEDULER", True
+        ),
+        "HALO_QUACK_GATED_EPILOGUE": _resolve_owner_flag(
+            quack_gated_epilogue, "quack_gated_epilogue_enabled", "HALO_QUACK_GATED_EPILOGUE", True
         ),
         "HALO_FUSED_ROUTER": fused_router_enabled(),
         "HALO_FUSED_UNPERMUTE_BIAS_BWD": _resolve_owner_flag(
