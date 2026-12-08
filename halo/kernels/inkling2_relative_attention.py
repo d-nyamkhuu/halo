@@ -10,7 +10,12 @@ import triton.language as tl
 from torch.autograd import Function
 
 from halo.env import env_flag
-from halo.hardware import device_capability, device_smem_optin_bytes, device_total_memory
+from halo.hardware import device_capability, device_sm_count, device_smem_optin_bytes, device_total_memory
+
+try:
+    from triton.tools.tensor_descriptor import TensorDescriptor as _TensorDescriptor
+except Exception:  # pragma: no cover - older Triton fallback
+    _TensorDescriptor = None
 
 _LOG2E = tl.constexpr(1.4426950408889634)
 _SUPPORTED_HEAD_DIMS = (16, 32, 64, 128)
@@ -23,6 +28,11 @@ def _resolve_device_index(device: torch.device) -> int:
 def inkling2_triton_attn_enabled() -> bool:
     """Whether Inkling 2's fused Triton relative-bias FlashAttention kernel is enabled."""
     return env_flag("HALO_INKLING2_TRITON_ATTN", default=True)
+
+
+def inkling2_triton_attn_tma_enabled() -> bool:
+    """Whether the SM90/SM100/SM120 zero-spill TMA + transposed-dKV relative-attention kernels are enabled."""
+    return env_flag("HALO_INKLING2_TRITON_ATTN_TMA", default=True)
 
 
 @triton.jit(do_not_specialize=["L", "extent", "sb_b", "sb_m", "sb_h", "sf_b"])
@@ -474,6 +484,584 @@ def _rel_attn_bwd_dkv_kernel(
     )
 
 
+_RING_TILE = 64
+_D_REL_PROJ_STRIPES = 64
+
+
+def _ring_extent(extent: int) -> int:
+    """Collision-free ring width ``E_ring`` (multiple of 64, 128B-aligned for bf16/fp16) for ``BM=64, BN in (32, 64)``."""
+    return triton.cdiv(extent, _RING_TILE) * _RING_TILE + _RING_TILE
+
+
+@triton.jit(do_not_specialize=["L", "extent", "E_ring", "srs_b", "srs_m", "srs_h"])
+def _build_bias_ring_kernel(
+    rel_states_ptr,
+    rel_proj_ptr,
+    desc_bias_ring,
+    L,
+    extent,
+    E_ring,
+    srs_b,
+    srs_m,
+    srs_h,
+    H: tl.constexpr,
+    D_REL: tl.constexpr,
+    BM: tl.constexpr,
+    BC: tl.constexpr,
+):
+    """Project ``rel_states @ rel_proj`` directly into cyclic ring layout ``bias_ring[bh, m, n % E_ring]`` via
+    128B-aligned TMA stores so all attention kernels load/store relative bias via hardware TMA with zero scalar ops."""
+    q_tile = tl.program_id(0)
+    bh = tl.program_id(1)
+    b = bh // H
+    h = bh % H
+
+    q_start = q_tile * BM
+    offs_m = tl.arange(0, BM)
+    offs_c = tl.arange(0, BC)
+    offs_r = tl.arange(0, D_REL)
+    m_mask = (q_start + offs_m) < L
+
+    rs_base = rel_states_ptr + b.to(tl.int64) * srs_b + h.to(tl.int64) * srs_h + q_start.to(tl.int64) * srs_m
+    rs = tl.load(rs_base + offs_m[:, None] * srs_m + offs_r[None, :], mask=m_mask[:, None], other=0.0)
+
+    diff = offs_m[:, None] - offs_c[None, :]
+    use_hi = diff >= 0
+    idx_hi = tl.where(use_hi, diff, 0)
+    idx_lo = tl.where(use_hi, 0, diff + BC)
+
+    d_init = q_start % E_ring
+    d_hi_offs = d_init + offs_c
+    rp_hi = tl.load(
+        rel_proj_ptr + offs_r[:, None] * extent + d_hi_offs[None, :],
+        mask=d_hi_offs[None, :] < extent,
+        other=0.0,
+    )
+    B_hi = tl.dot(rs, rp_hi).to(rs.dtype)
+
+    for c0 in tl.range(0, E_ring, BC):
+        d_lo = (q_start - c0 - BC) % E_ring
+        d_lo = tl.where(d_lo < 0, d_lo + E_ring, d_lo)
+        d_lo_offs = d_lo + offs_c
+        rp_lo = tl.load(
+            rel_proj_ptr + offs_r[:, None] * extent + d_lo_offs[None, :],
+            mask=d_lo_offs[None, :] < extent,
+            other=0.0,
+        )
+        B_lo = tl.dot(rs, rp_lo).to(rs.dtype)
+        out = tl.where(use_hi, tl.gather(B_hi, idx_hi, axis=1), tl.gather(B_lo, idx_lo, axis=1))
+        desc_bias_ring.store([bh, q_start, c0], out.to(desc_bias_ring.dtype).reshape(1, BM, BC))
+        B_hi = B_lo
+
+
+@triton.jit(do_not_specialize=["L", "extent", "E_ring", "sf_b", "srs_b", "srs_m", "srs_h"])
+def _bwd_bias_ring_kernel(
+    desc_dbias_ring,
+    rel_states_ptr,
+    rel_proj_ptr,
+    first_ptr,
+    d_rel_states_ptr,
+    d_rel_proj_ptr,
+    L,
+    extent,
+    E_ring,
+    sf_b,
+    srs_b,
+    srs_m,
+    srs_h,
+    H: tl.constexpr,
+    D_REL: tl.constexpr,
+    N_STRIPES: tl.constexpr,
+    NEEDS_DREL: tl.constexpr,
+    NEEDS_DPROJ: tl.constexpr,
+    BM: tl.constexpr,
+    BC: tl.constexpr,
+):
+    """Single-pass TMA backward from ``dbias_ring[bh, m, n % E_ring]`` to ``(d_rel_states, d_rel_proj)``,
+    masking ``m - d >= first_q`` so ``dbias_ring`` never needs zero-initialization."""
+    q_tile = tl.program_id(0)
+    bh = tl.program_id(1)
+    b = bh // H
+    h = bh % H
+
+    q_start = q_tile * BM
+    offs_m = tl.arange(0, BM)
+    offs_c = tl.arange(0, BC)
+    offs_r = tl.arange(0, D_REL)
+    m_abs = q_start + offs_m
+    m_mask = m_abs < L
+
+    first_q = tl.load(first_ptr + b.to(tl.int64) * sf_b + m_abs, mask=m_mask, other=L)
+    rs_off = b.to(tl.int64) * srs_b + h.to(tl.int64) * srs_h + q_start.to(tl.int64) * srs_m
+    if NEEDS_DPROJ:
+        rs = tl.load(
+            rel_states_ptr + rs_off + offs_m[:, None] * srs_m + offs_r[None, :],
+            mask=m_mask[:, None],
+            other=0.0,
+        )
+
+    d_rs_acc = tl.zeros((BM, D_REL), dtype=tl.float32)
+    stripe = (bh + q_tile) % N_STRIPES
+    drp_base = d_rel_proj_ptr + stripe.to(tl.int64) * (D_REL * extent)
+
+    diff = offs_m[:, None] - offs_c[None, :]
+    use_hi = diff >= 0
+    idx_hi = tl.where(use_hi, diff, 0)
+    idx_lo = tl.where(use_hi, 0, diff + BC)
+
+    c_init = q_start % E_ring
+    T_hi = desc_dbias_ring.load([bh, q_start, c_init]).reshape(BM, BC)
+
+    for d0 in tl.range(0, extent, BC):
+        c_lo = (q_start - d0 - BC) % E_ring
+        c_lo = tl.where(c_lo < 0, c_lo + E_ring, c_lo)
+        T_lo = desc_dbias_ring.load([bh, q_start, c_lo]).reshape(BM, BC)
+        db_d = tl.where(use_hi, tl.gather(T_hi, idx_hi, axis=1), tl.gather(T_lo, idx_lo, axis=1))
+        T_hi = T_lo
+
+        d_offs = d0 + offs_c
+        n_abs = m_abs[:, None] - d_offs[None, :]
+        valid_d = (d_offs[None, :] < extent) & (n_abs >= first_q[:, None]) & (n_abs >= 0) & m_mask[:, None]
+        db_d = tl.where(valid_d, db_d, 0.0).to(rel_proj_ptr.dtype.element_ty)
+
+        if NEEDS_DREL:
+            rp = tl.load(
+                rel_proj_ptr + offs_r[:, None] * extent + d_offs[None, :],
+                mask=d_offs[None, :] < extent,
+                other=0.0,
+            )
+            d_rs_acc = tl.dot(db_d, tl.trans(rp), acc=d_rs_acc)
+        if NEEDS_DPROJ:
+            drp_chunk = tl.dot(tl.trans(rs), db_d)
+            tl.atomic_add(
+                drp_base + offs_r[:, None] * extent + d_offs[None, :],
+                drp_chunk,
+                mask=d_offs[None, :] < extent,
+            )
+
+    if NEEDS_DREL:
+        tl.store(
+            d_rel_states_ptr + rs_off + offs_m[:, None] * srs_m + offs_r[None, :],
+            d_rs_acc.to(d_rel_states_ptr.dtype.element_ty),
+            mask=m_mask[:, None],
+        )
+
+
+@triton.jit(do_not_specialize=["L", "extent", "E_ring", "sf_b"])
+def _rel_attn_fwd_tma_kernel(
+    desc_q,
+    desc_k,
+    desc_v,
+    desc_bias,
+    desc_o,
+    sink_ptr,
+    first_ptr,
+    valid_ptr,
+    lse_ptr,
+    scaling,
+    L,
+    extent,
+    E_ring,
+    sf_b,
+    H: tl.constexpr,
+    KV_H: tl.constexpr,
+    GQA_GROUPS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HAS_PADDING: tl.constexpr,
+    REVERSE_CAUSAL: tl.constexpr,
+    TWO_LOOPS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Zero-spill Ring-TMA forward pass loading Q, K, V, and cyclic ``bias_ring`` via hardware TMA descriptors."""
+    q_tile = (tl.num_programs(0) - 1 - tl.program_id(0)) if REVERSE_CAUSAL else tl.program_id(0)
+    bh = tl.program_id(1)
+    b = bh // H
+    h = bh % H
+    bkv = b * KV_H + (h // GQA_GROUPS)
+
+    q_start = q_tile * BLOCK_M
+    offs_m_rel = tl.arange(0, BLOCK_M)
+    offs_m = q_start + offs_m_rel
+    m_mask = offs_m < L
+
+    q = desc_q.load([bh, q_start, 0]).reshape(BLOCK_M, HEAD_DIM)
+    first_q = tl.load(first_ptr + b.to(tl.int64) * sf_b + offs_m, mask=m_mask, other=L)
+    sink = tl.load(sink_ptr + bh.to(tl.int64) * L + offs_m, mask=m_mask, other=0.0).to(tl.float32)
+
+    qk_scale_log2 = scaling * _LOG2E
+    m_i = sink * _LOG2E
+    l_i = tl.full((BLOCK_M,), 1.0, dtype=tl.float32)
+    acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+
+    kv_lo = tl.maximum((tl.min(first_q, axis=0) // BLOCK_N) * BLOCK_N, 0)
+    kv_hi = tl.minimum(q_start + BLOCK_M, L)
+    nobias_raw = (tl.maximum(q_start - extent + 1, 0) // BLOCK_N) * BLOCK_N
+    nobias_hi = tl.minimum(tl.maximum(nobias_raw, kv_lo), kv_hi)
+    offs_n_rel = tl.arange(0, BLOCK_N)
+
+    if TWO_LOOPS:
+        for kv0 in tl.range(kv_lo, nobias_hi, BLOCK_N):
+            offs_n = kv0 + offs_n_rel
+            n_mask = offs_n < L
+            k = desc_k.load([bkv, kv0, 0]).reshape(BLOCK_N, HEAD_DIM)
+            qk = tl.dot(q, tl.trans(k)) * qk_scale_log2
+            valid_pair = (offs_n[None, :] >= first_q[:, None]) & m_mask[:, None] & n_mask[None, :]
+            if HAS_PADDING:
+                valid_k = tl.load(valid_ptr + b.to(tl.int64) * sf_b + offs_n, mask=n_mask, other=0)
+                valid_pair = valid_pair & (valid_k[None, :] > 0)
+            qk = tl.where(valid_pair, qk, float("-inf"))
+            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+            alpha = tl.math.exp2(m_i - m_ij)
+            p = tl.math.exp2(qk - m_ij[:, None])
+            l_ij = tl.sum(p, axis=1)
+            v = desc_v.load([bkv, kv0, 0]).reshape(BLOCK_N, HEAD_DIM)
+            acc = acc * alpha[:, None]
+            acc = tl.dot(p.to(q.dtype), v, acc=acc)
+            l_i = l_i * alpha + l_ij
+            m_i = m_ij
+
+        for kv0 in tl.range(nobias_hi, kv_hi, BLOCK_N):
+            offs_n = kv0 + offs_n_rel
+            n_mask = offs_n < L
+            k = desc_k.load([bkv, kv0, 0]).reshape(BLOCK_N, HEAD_DIM)
+            qk = tl.dot(q, tl.trans(k)) * qk_scale_log2
+            c0 = kv0 % E_ring
+            b_val = desc_bias.load([bh, q_start, c0]).reshape(BLOCK_M, BLOCK_N).to(tl.float32)
+            dist = offs_m[:, None] - offs_n[None, :]
+            in_rel = (dist >= 0) & (dist < extent)
+            qk = qk + tl.where(in_rel, b_val, 0.0) * _LOG2E
+            valid_pair = (dist >= 0) & (offs_n[None, :] >= first_q[:, None]) & m_mask[:, None] & n_mask[None, :]
+            if HAS_PADDING:
+                valid_k = tl.load(valid_ptr + b.to(tl.int64) * sf_b + offs_n, mask=n_mask, other=0)
+                valid_pair = valid_pair & (valid_k[None, :] > 0)
+            qk = tl.where(valid_pair, qk, float("-inf"))
+            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+            alpha = tl.math.exp2(m_i - m_ij)
+            p = tl.math.exp2(qk - m_ij[:, None])
+            l_ij = tl.sum(p, axis=1)
+            v = desc_v.load([bkv, kv0, 0]).reshape(BLOCK_N, HEAD_DIM)
+            acc = acc * alpha[:, None]
+            acc = tl.dot(p.to(q.dtype), v, acc=acc)
+            l_i = l_i * alpha + l_ij
+            m_i = m_ij
+    else:
+        for kv0 in tl.range(kv_lo, kv_hi, BLOCK_N):
+            offs_n = kv0 + offs_n_rel
+            n_mask = offs_n < L
+            k = desc_k.load([bkv, kv0, 0]).reshape(BLOCK_N, HEAD_DIM)
+            qk = tl.dot(q, tl.trans(k)) * qk_scale_log2
+            valid_pair = (offs_n[None, :] >= first_q[:, None]) & m_mask[:, None] & n_mask[None, :]
+            if kv0 >= nobias_hi:
+                c0 = kv0 % E_ring
+                b_val = desc_bias.load([bh, q_start, c0]).reshape(BLOCK_M, BLOCK_N).to(tl.float32)
+                dist = offs_m[:, None] - offs_n[None, :]
+                in_rel = (dist >= 0) & (dist < extent)
+                qk = qk + tl.where(in_rel, b_val, 0.0) * _LOG2E
+                valid_pair = valid_pair & (dist >= 0)
+            if HAS_PADDING:
+                valid_k = tl.load(valid_ptr + b.to(tl.int64) * sf_b + offs_n, mask=n_mask, other=0)
+                valid_pair = valid_pair & (valid_k[None, :] > 0)
+            qk = tl.where(valid_pair, qk, float("-inf"))
+            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+            alpha = tl.math.exp2(m_i - m_ij)
+            p = tl.math.exp2(qk - m_ij[:, None])
+            l_ij = tl.sum(p, axis=1)
+            v = desc_v.load([bkv, kv0, 0]).reshape(BLOCK_N, HEAD_DIM)
+            acc = acc * alpha[:, None]
+            acc = tl.dot(p.to(q.dtype), v, acc=acc)
+            l_i = l_i * alpha + l_ij
+            m_i = m_ij
+
+    lse_log2 = m_i + tl.math.log2(l_i)
+    tl.store(lse_ptr + bh.to(tl.int64) * L + offs_m, lse_log2, mask=m_mask)
+    out = (acc / l_i[:, None]).to(desc_o.dtype)
+    desc_o.store([b, q_start, h * HEAD_DIM], out.reshape(1, BLOCK_M, HEAD_DIM))
+
+
+@triton.jit(do_not_specialize=["L", "extent", "E_ring", "sf_b"])
+def _rel_attn_bwd_dq_dbias_tma_kernel(
+    desc_q,
+    desc_k,
+    desc_v,
+    desc_do,
+    desc_bias,
+    desc_dq,
+    desc_dbias,
+    lse_ptr,
+    delta_ptr,
+    first_ptr,
+    valid_ptr,
+    scaling,
+    L,
+    extent,
+    E_ring,
+    sf_b,
+    H: tl.constexpr,
+    KV_H: tl.constexpr,
+    GQA_GROUPS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HAS_PADDING: tl.constexpr,
+    NEEDS_DBIAS: tl.constexpr,
+    REVERSE_CAUSAL: tl.constexpr,
+    TWO_LOOPS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Zero-spill Ring-TMA ``dQ`` + ``dbias_ring`` pass with hardware TMA loads and stores (zero scalar ``b16`` ops)."""
+    q_tile = (tl.num_programs(0) - 1 - tl.program_id(0)) if REVERSE_CAUSAL else tl.program_id(0)
+    bh = tl.program_id(1)
+    b = bh // H
+    h = bh % H
+    bkv = b * KV_H + (h // GQA_GROUPS)
+
+    q_start = q_tile * BLOCK_M
+    offs_m_rel = tl.arange(0, BLOCK_M)
+    offs_m = q_start + offs_m_rel
+    m_mask = offs_m < L
+
+    q = desc_q.load([bh, q_start, 0]).reshape(BLOCK_M, HEAD_DIM)
+    do = desc_do.load([b, q_start, h * HEAD_DIM]).reshape(BLOCK_M, HEAD_DIM)
+    lse = tl.load(lse_ptr + bh.to(tl.int64) * L + offs_m, mask=m_mask, other=0.0)
+    delta = tl.load(delta_ptr + bh.to(tl.int64) * L + offs_m, mask=m_mask, other=0.0)
+    first_q = tl.load(first_ptr + b.to(tl.int64) * sf_b + offs_m, mask=m_mask, other=L)
+
+    qk_scale_log2 = scaling * _LOG2E
+    dq = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+
+    kv_lo = tl.maximum((tl.min(first_q, axis=0) // BLOCK_N) * BLOCK_N, 0)
+    kv_hi = tl.minimum(q_start + BLOCK_M, L)
+    nobias_raw = (tl.maximum(q_start - extent + 1, 0) // BLOCK_N) * BLOCK_N
+    nobias_hi = tl.minimum(tl.maximum(nobias_raw, kv_lo), kv_hi)
+    offs_n_rel = tl.arange(0, BLOCK_N)
+
+    if TWO_LOOPS:
+        for kv0 in tl.range(kv_lo, nobias_hi, BLOCK_N):
+            offs_n = kv0 + offs_n_rel
+            n_mask = offs_n < L
+            k = desc_k.load([bkv, kv0, 0]).reshape(BLOCK_N, HEAD_DIM)
+            qk = tl.dot(q, tl.trans(k)) * qk_scale_log2
+            valid_pair = (offs_n[None, :] >= first_q[:, None]) & m_mask[:, None] & n_mask[None, :]
+            if HAS_PADDING:
+                valid_k = tl.load(valid_ptr + b.to(tl.int64) * sf_b + offs_n, mask=n_mask, other=0)
+                valid_pair = valid_pair & (valid_k[None, :] > 0)
+            p = tl.where(valid_pair, tl.math.exp2(qk - lse[:, None]), 0.0)
+            v = desc_v.load([bkv, kv0, 0]).reshape(BLOCK_N, HEAD_DIM)
+            dp = tl.dot(do, tl.trans(v))
+            ds = p * (dp - delta[:, None])
+            dq = tl.dot(ds.to(k.dtype), k, acc=dq)
+
+        for kv0 in tl.range(nobias_hi, kv_hi, BLOCK_N):
+            offs_n = kv0 + offs_n_rel
+            n_mask = offs_n < L
+            k = desc_k.load([bkv, kv0, 0]).reshape(BLOCK_N, HEAD_DIM)
+            qk = tl.dot(q, tl.trans(k)) * qk_scale_log2
+            c0 = kv0 % E_ring
+            b_val = desc_bias.load([bh, q_start, c0]).reshape(BLOCK_M, BLOCK_N).to(tl.float32)
+            dist = offs_m[:, None] - offs_n[None, :]
+            in_rel = (dist >= 0) & (dist < extent)
+            qk = qk + tl.where(in_rel, b_val, 0.0) * _LOG2E
+            valid_pair = (dist >= 0) & (offs_n[None, :] >= first_q[:, None]) & m_mask[:, None] & n_mask[None, :]
+            if HAS_PADDING:
+                valid_k = tl.load(valid_ptr + b.to(tl.int64) * sf_b + offs_n, mask=n_mask, other=0)
+                valid_pair = valid_pair & (valid_k[None, :] > 0)
+            p = tl.where(valid_pair, tl.math.exp2(qk - lse[:, None]), 0.0)
+            v = desc_v.load([bkv, kv0, 0]).reshape(BLOCK_N, HEAD_DIM)
+            dp = tl.dot(do, tl.trans(v))
+            ds = p * (dp - delta[:, None])
+            dq = tl.dot(ds.to(k.dtype), k, acc=dq)
+            if NEEDS_DBIAS:
+                desc_dbias.store([bh, q_start, c0], ds.to(desc_dbias.dtype).reshape(1, BLOCK_M, BLOCK_N))
+    else:
+        for kv0 in tl.range(kv_lo, kv_hi, BLOCK_N):
+            offs_n = kv0 + offs_n_rel
+            n_mask = offs_n < L
+            k = desc_k.load([bkv, kv0, 0]).reshape(BLOCK_N, HEAD_DIM)
+            qk = tl.dot(q, tl.trans(k)) * qk_scale_log2
+            valid_pair = (offs_n[None, :] >= first_q[:, None]) & m_mask[:, None] & n_mask[None, :]
+            if kv0 >= nobias_hi:
+                c0 = kv0 % E_ring
+                b_val = desc_bias.load([bh, q_start, c0]).reshape(BLOCK_M, BLOCK_N).to(tl.float32)
+                dist = offs_m[:, None] - offs_n[None, :]
+                in_rel = (dist >= 0) & (dist < extent)
+                qk = qk + tl.where(in_rel, b_val, 0.0) * _LOG2E
+                valid_pair = valid_pair & (dist >= 0)
+            if HAS_PADDING:
+                valid_k = tl.load(valid_ptr + b.to(tl.int64) * sf_b + offs_n, mask=n_mask, other=0)
+                valid_pair = valid_pair & (valid_k[None, :] > 0)
+            p = tl.where(valid_pair, tl.math.exp2(qk - lse[:, None]), 0.0)
+            v = desc_v.load([bkv, kv0, 0]).reshape(BLOCK_N, HEAD_DIM)
+            dp = tl.dot(do, tl.trans(v))
+            ds = p * (dp - delta[:, None])
+            dq = tl.dot(ds.to(k.dtype), k, acc=dq)
+            if NEEDS_DBIAS:  # noqa: SIM102
+                if kv0 >= nobias_hi:
+                    c0 = kv0 % E_ring
+                    desc_dbias.store([bh, q_start, c0], ds.to(desc_dbias.dtype).reshape(1, BLOCK_M, BLOCK_N))
+
+    desc_dq.store([bh, q_start, 0], (dq * scaling).to(desc_dq.dtype).reshape(1, BLOCK_M, HEAD_DIM))
+
+
+@triton.jit(do_not_specialize=["L", "extent", "E_ring", "window", "sf_b"])
+def _rel_attn_bwd_dkv_tma_kernel(
+    desc_q,
+    desc_k,
+    desc_v,
+    desc_do,
+    desc_bias,
+    desc_dk,
+    desc_dv,
+    lse_ptr,
+    delta_ptr,
+    first_ptr,
+    valid_ptr,
+    scaling,
+    L,
+    extent,
+    E_ring,
+    window,
+    sf_b,
+    H: tl.constexpr,
+    KV_H: tl.constexpr,
+    GQA_GROUPS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HAS_PADDING: tl.constexpr,
+    SPLIT_HEADS: tl.constexpr,
+    TWO_LOOPS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Transposed Ring-TMA ``dKV`` pass (``qkT = k @ q^T``, ``dpT = v @ do^T``) loading ``bias_ring`` at constant
+    ring column ``c0 = kv0 % E_ring`` via hardware TMA with pre-loop binary search on monotonic ``first``."""
+    kv_tile = tl.program_id(0)
+    bh_idx = tl.program_id(1)
+    if SPLIT_HEADS:
+        b = bh_idx // H
+        h_start = bh_idx % H
+        kv_h = h_start // GQA_GROUPS
+    else:
+        b = bh_idx // KV_H
+        kv_h = bh_idx % KV_H
+        h_start = kv_h * GQA_GROUPS
+    bkv = b * KV_H + kv_h
+
+    kv0 = kv_tile * BLOCK_N
+    c0 = kv0 % E_ring
+    offs_n = kv0 + tl.arange(0, BLOCK_N)
+    n_mask = offs_n < L
+
+    k = desc_k.load([bkv, kv0, 0]).reshape(BLOCK_N, HEAD_DIM)
+    v = desc_v.load([bkv, kv0, 0]).reshape(BLOCK_N, HEAD_DIM)
+
+    if HAS_PADDING:
+        valid_k = tl.load(valid_ptr + b.to(tl.int64) * sf_b + offs_n, mask=n_mask, other=0)
+    else:
+        valid_k = tl.full((BLOCK_N,), 1, dtype=tl.int32)
+
+    dk = tl.zeros((BLOCK_N, HEAD_DIM), dtype=tl.float32)
+    dv = tl.zeros((BLOCK_N, HEAD_DIM), dtype=tl.float32)
+
+    q_lo = (kv0 // BLOCK_M) * BLOCK_M
+    q_hi = tl.minimum(kv0 + BLOCK_N + window - 1, L) if window > 0 else L
+    kv_max = tl.minimum(kv0 + BLOCK_N - 1, L - 1)
+
+    first_base = first_ptr + b.to(tl.int64) * sf_b
+    lo_bs = q_lo
+    hi_bs = q_hi
+    for _ in tl.static_range(20):
+        mid = (lo_bs + hi_bs) >> 1
+        f_mid = tl.load(first_base + mid, mask=mid < L, other=L)
+        lo_bs = tl.where(f_mid <= kv_max, mid + 1, lo_bs)
+        hi_bs = tl.where(f_mid <= kv_max, hi_bs, mid)
+    q_hi = tl.minimum(lo_bs, q_hi)
+
+    qk_scale_log2 = scaling * _LOG2E
+    offs_m_rel = tl.arange(0, BLOCK_M)
+
+    bias_hi_raw = ((kv_max + extent + BLOCK_M - 1) // BLOCK_M) * BLOCK_M
+    bias_hi = tl.minimum(tl.maximum(bias_hi_raw, q_lo), q_hi)
+    num_g: tl.constexpr = 1 if SPLIT_HEADS else GQA_GROUPS
+
+    for g in range(num_g):
+        h = h_start + g
+        bh = b * H + h
+
+        if TWO_LOOPS:
+            for q0 in tl.range(q_lo, bias_hi, BLOCK_M):
+                offs_m = q0 + offs_m_rel
+                m_mask = offs_m < L
+                first_q = tl.load(first_base + offs_m, mask=m_mask, other=L)
+                q = desc_q.load([bh, q0, 0]).reshape(BLOCK_M, HEAD_DIM)
+                do = desc_do.load([b, q0, h * HEAD_DIM]).reshape(BLOCK_M, HEAD_DIM)
+                lse = tl.load(lse_ptr + bh.to(tl.int64) * L + offs_m, mask=m_mask, other=0.0)
+                delta = tl.load(delta_ptr + bh.to(tl.int64) * L + offs_m, mask=m_mask, other=0.0)
+
+                qkT = tl.dot(k, tl.trans(q)) * qk_scale_log2
+                b_val = desc_bias.load([bh, q0, c0]).reshape(BLOCK_M, BLOCK_N)
+                dist_T = offs_m[None, :] - offs_n[:, None]
+                in_rel_T = (dist_T >= 0) & (dist_T < extent)
+                qkT = qkT + tl.where(in_rel_T, tl.trans(b_val).to(tl.float32), 0.0) * _LOG2E
+
+                valid_T = (dist_T >= 0) & (offs_n[:, None] >= first_q[None, :]) & m_mask[None, :] & n_mask[:, None]
+                if HAS_PADDING:
+                    valid_T = valid_T & (valid_k[:, None] > 0)
+
+                pT = tl.where(valid_T, tl.math.exp2(qkT - lse[None, :]), 0.0)
+                dv = tl.dot(pT.to(do.dtype), do, acc=dv)
+                dpT = tl.dot(v, tl.trans(do))
+                dsT = pT * (dpT - delta[None, :])
+                dk = tl.dot(dsT.to(q.dtype), q, acc=dk)
+
+            for q0 in tl.range(bias_hi, q_hi, BLOCK_M):
+                offs_m = q0 + offs_m_rel
+                m_mask = offs_m < L
+                first_q = tl.load(first_base + offs_m, mask=m_mask, other=L)
+                q = desc_q.load([bh, q0, 0]).reshape(BLOCK_M, HEAD_DIM)
+                do = desc_do.load([b, q0, h * HEAD_DIM]).reshape(BLOCK_M, HEAD_DIM)
+                lse = tl.load(lse_ptr + bh.to(tl.int64) * L + offs_m, mask=m_mask, other=0.0)
+                delta = tl.load(delta_ptr + bh.to(tl.int64) * L + offs_m, mask=m_mask, other=0.0)
+
+                qkT = tl.dot(k, tl.trans(q)) * qk_scale_log2
+                valid_T = (offs_n[:, None] >= first_q[None, :]) & m_mask[None, :] & n_mask[:, None]
+                if HAS_PADDING:
+                    valid_T = valid_T & (valid_k[:, None] > 0)
+
+                pT = tl.where(valid_T, tl.math.exp2(qkT - lse[None, :]), 0.0)
+                dv = tl.dot(pT.to(do.dtype), do, acc=dv)
+                dpT = tl.dot(v, tl.trans(do))
+                dsT = pT * (dpT - delta[None, :])
+                dk = tl.dot(dsT.to(q.dtype), q, acc=dk)
+        else:
+            for q0 in tl.range(q_lo, q_hi, BLOCK_M):
+                offs_m = q0 + offs_m_rel
+                m_mask = offs_m < L
+                first_q = tl.load(first_base + offs_m, mask=m_mask, other=L)
+                q = desc_q.load([bh, q0, 0]).reshape(BLOCK_M, HEAD_DIM)
+                do = desc_do.load([b, q0, h * HEAD_DIM]).reshape(BLOCK_M, HEAD_DIM)
+                lse = tl.load(lse_ptr + bh.to(tl.int64) * L + offs_m, mask=m_mask, other=0.0)
+                delta = tl.load(delta_ptr + bh.to(tl.int64) * L + offs_m, mask=m_mask, other=0.0)
+
+                qkT = tl.dot(k, tl.trans(q)) * qk_scale_log2
+                valid_T = (offs_n[:, None] >= first_q[None, :]) & m_mask[None, :] & n_mask[:, None]
+                if q0 < bias_hi:
+                    b_val = desc_bias.load([bh, q0, c0]).reshape(BLOCK_M, BLOCK_N)
+                    dist_T = offs_m[None, :] - offs_n[:, None]
+                    in_rel_T = (dist_T >= 0) & (dist_T < extent)
+                    qkT = qkT + tl.where(in_rel_T, tl.trans(b_val).to(tl.float32), 0.0) * _LOG2E
+                    valid_T = valid_T & (dist_T >= 0)
+                if HAS_PADDING:
+                    valid_T = valid_T & (valid_k[:, None] > 0)
+
+                pT = tl.where(valid_T, tl.math.exp2(qkT - lse[None, :]), 0.0)
+                dv = tl.dot(pT.to(do.dtype), do, acc=dv)
+                dpT = tl.dot(v, tl.trans(do))
+                dsT = pT * (dpT - delta[None, :])
+                dk = tl.dot(dsT.to(q.dtype), q, acc=dk)
+
+    desc_dk.store([bh_idx, kv0, 0], (dk * scaling).to(desc_dk.dtype).reshape(1, BLOCK_N, HEAD_DIM))
+    desc_dv.store([bh_idx, kv0, 0], dv.to(desc_dv.dtype).reshape(1, BLOCK_N, HEAD_DIM))
+
+
 def supports_inkling2_relative_triton(query: torch.Tensor) -> bool:
     """Whether the custom Triton relative-bias FlashAttention kernel serves ``query``."""
     return (
@@ -482,6 +1070,89 @@ def supports_inkling2_relative_triton(query: torch.Tensor) -> bool:
         and query.dtype in (torch.bfloat16, torch.float16, torch.float32)
         and query.shape[-1] in _SUPPORTED_HEAD_DIMS
     )
+
+
+def _supports_tma_rel_attn(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    rel_states: torch.Tensor,
+    rel_proj: torch.Tensor,
+    device_index: int,
+    extra: torch.Tensor | None = None,
+) -> bool:
+    d_rel = rel_states.shape[-1]
+    if (
+        not inkling2_triton_attn_tma_enabled()
+        or _TensorDescriptor is None
+        or query.dtype not in (torch.bfloat16, torch.float16)
+        or rel_states.dtype != query.dtype
+        or rel_proj.dtype != query.dtype
+        or query.shape[-1] < 64
+        or d_rel < 16
+        or (d_rel & (d_rel - 1)) != 0
+        or rel_proj.shape[-1] <= 0
+        or device_capability(device_index) < (9, 0)
+    ):
+        return False
+    tensors = (query, key, value) if extra is None else (query, key, value, extra)
+    return all(t.data_ptr() % 16 == 0 for t in tensors)
+
+
+def _fwd_tma_tiles(head_dim: int, device_index: int) -> tuple[int, int, int, int, bool]:
+    """Return ``(BLOCK_M, BLOCK_N, num_warps, num_stages, two_loops)`` for zero-spill Ring-TMA forward."""
+    cap = device_capability(device_index)
+    smem = device_smem_optin_bytes(device_index)
+    if head_dim < 128:
+        return (64, 64, 4, 2, cap not in ((12, 0), (12, 1)))
+    if cap == (9, 0):
+        stages = 3 if smem >= 96 * 1024 else 2
+        return (64, 32, 4, stages, True)
+    if cap in ((10, 0), (10, 3)):
+        stages = 3 if smem >= 96 * 1024 else 2
+        return (64, 32, 4, stages, True)
+    if cap in ((12, 0), (12, 1)):
+        # SM120 (99 KiB SMEM): single pipelined loop compiles to 168 regs, 0/0B spills (36 KiB SMEM, 2 CTAs/SM).
+        return (64, 32, 4, 2, False)
+    return (64, 32, 4, 2, False)
+
+
+def _bwd_dq_tma_tiles(head_dim: int, device_index: int) -> tuple[int, int, int, int, bool]:
+    """Return ``(BLOCK_M, BLOCK_N, num_warps, num_stages, two_loops)`` for zero-spill Ring-TMA backward ``dQ``."""
+    cap = device_capability(device_index)
+    smem = device_smem_optin_bytes(device_index)
+    if head_dim < 128:
+        return (64, 64, 4, 2, cap not in ((12, 0), (12, 1)))
+    if cap == (9, 0):
+        stages = 3 if smem >= 112 * 1024 else 2
+        return (64, 32, 4, stages, True)
+    if cap in ((10, 0), (10, 3)):
+        stages = 3 if smem >= 112 * 1024 else 2
+        return (64, 32, 4, stages, True)
+    if cap in ((12, 0), (12, 1)):
+        return (64, 64, 8, 2, False)
+    return (64, 32, 4, 2, False)
+
+
+def _bwd_dkv_tma_tiles(head_dim: int, device_index: int, split_heads: bool) -> tuple[int, int, int, int, bool]:
+    """Return ``(BLOCK_M, BLOCK_N, num_warps, num_stages, two_loops)`` for zero-spill Ring-TMA backward ``dKV``."""
+    cap = device_capability(device_index)
+    smem = device_smem_optin_bytes(device_index)
+    if head_dim < 128:
+        return (64, 64, 4, 2, cap not in ((12, 0), (12, 1)))
+    if cap == (9, 0):
+        stages = 3 if smem >= 96 * 1024 else 2
+        return (32, 64, 4, stages, split_heads)
+    if cap in ((10, 0), (10, 3)):
+        return (32, 64, 8, 2, True)
+    if cap in ((12, 0), (12, 1)):
+        return (64, 64, 8, 2, False)
+    return (32, 64, 8, 2, False)
+
+
+def _make_3d_desc(t: torch.Tensor, shape: list[int], block_shape: list[int]):
+    d0, d1, d2 = shape
+    return _TensorDescriptor(t.view(d0, d1, d2), shape=[d0, d1, d2], strides=[d1 * d2, d2, 1], block_shape=block_shape)
 
 
 def _fwd_tiles(head_dim: int, dtype: torch.dtype, device_index: int) -> tuple[int, int, int, int]:
@@ -532,7 +1203,15 @@ def _choose_split_dkv(
         return False
     if split_dkv_heads is not None:
         return split_dkv_heads
-    # Two fp32 [B, H, L, D] reduction buffers: fast up to ~16k tokens on >=80 GiB GPUs, grouped at larger sizes.
+    # Two fp32 [B, H, L, D] reduction buffers: skip splitting when grouped CTAs already saturate the GPU (>=8x SMs),
+    # saving both the fp32 reduction buffers and the two reduction launches per layer on large-batch / long-seq steps.
+    if device is not None and device.type == "cuda" and inkling2_triton_attn_tma_enabled():
+        dev_idx = _resolve_device_index(device)
+        if device_capability(dev_idx) >= (9, 0) and D >= 64:
+            _, bn, _, _, _ = _bwd_dkv_tma_tiles(D, dev_idx, False)
+            grouped_ctas = B * KV_H * triton.cdiv(L, bn)
+            if grouped_ctas >= 8 * device_sm_count(dev_idx):
+                return False
     buffer_bytes = B * H * L * D * 8
     return buffer_bytes <= _split_dkv_budget_bytes(device)
 
@@ -564,7 +1243,6 @@ class _Inkling2RelativeAttentionFactored(Function):
         q = query.contiguous()
         k = key.contiguous()
         v = value.contiguous()
-        bias = torch.matmul(rel_states, rel_proj).contiguous()
         sink_3d = sinks.squeeze(-1).contiguous()
         first_c = first.to(torch.int32).contiguous()
         valid_c = valid.to(torch.int32).contiguous() if has_padding else first_c
@@ -572,36 +1250,91 @@ class _Inkling2RelativeAttentionFactored(Function):
         out = torch.empty((B, L, H, D), dtype=q.dtype, device=q.device)
         lse = torch.empty((B, H, L), dtype=torch.float32, device=q.device)
 
-        bm, bn, nw, ns = _fwd_tiles(D, q.dtype, _resolve_device_index(q.device))
-        _rel_attn_fwd_kernel[(triton.cdiv(L, bm), B * H)](
-            q,
-            k,
-            v,
-            bias,
-            sink_3d,
-            first_c,
-            valid_c,
-            out,
-            lse,
-            scaling,
-            L,
-            extent,
-            bias.stride(0),
-            bias.stride(1),
-            bias.stride(2),
-            first_c.stride(0),
-            H=H,
-            KV_H=KV_H,
-            GQA_GROUPS=gqa,
-            HEAD_DIM=D,
-            HAS_PADDING=has_padding,
-            REVERSE_CAUSAL=True,
-            BLOCK_M=bm,
-            BLOCK_N=bn,
-            num_warps=nw,
-            num_stages=ns,
-        )
-        del bias
+        dev_idx = _resolve_device_index(q.device)
+        if _supports_tma_rel_attn(q, k, v, rel_states, rel_proj, dev_idx, out):
+            rel_states_c = rel_states.contiguous()
+            rel_proj_c = rel_proj.contiguous()
+            d_rel = rel_states_c.shape[-1]
+            e_ring = _ring_extent(extent)
+            bias_ring = torch.empty((B * H, L, e_ring), dtype=q.dtype, device=q.device)
+            _build_bias_ring_kernel[(triton.cdiv(L, _RING_TILE), B * H)](
+                rel_states_c,
+                rel_proj_c,
+                _make_3d_desc(bias_ring, [B * H, L, e_ring], [1, _RING_TILE, _RING_TILE]),
+                L,
+                extent,
+                e_ring,
+                rel_states_c.stride(0),
+                rel_states_c.stride(1),
+                rel_states_c.stride(2),
+                H=H,
+                D_REL=d_rel,
+                BM=_RING_TILE,
+                BC=_RING_TILE,
+                num_warps=8,
+                num_stages=2,
+            )
+            bm, bn, nw, ns, two_loops = _fwd_tma_tiles(D, dev_idx)
+            _rel_attn_fwd_tma_kernel[(triton.cdiv(L, bm), B * H)](
+                _make_3d_desc(q, [B * H, L, D], [1, bm, D]),
+                _make_3d_desc(k, [B * KV_H, L, D], [1, bn, D]),
+                _make_3d_desc(v, [B * KV_H, L, D], [1, bn, D]),
+                _make_3d_desc(bias_ring, [B * H, L, e_ring], [1, bm, bn]),
+                _make_3d_desc(out, [B, L, H * D], [1, bm, D]),
+                sink_3d,
+                first_c,
+                valid_c,
+                lse,
+                scaling,
+                L,
+                extent,
+                e_ring,
+                first_c.stride(0),
+                H=H,
+                KV_H=KV_H,
+                GQA_GROUPS=gqa,
+                HEAD_DIM=D,
+                HAS_PADDING=has_padding,
+                REVERSE_CAUSAL=True,
+                TWO_LOOPS=two_loops,
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                num_warps=nw,
+                num_stages=ns,
+            )
+            del bias_ring
+        else:
+            bias = torch.matmul(rel_states, rel_proj).contiguous()
+            bm, bn, nw, ns = _fwd_tiles(D, q.dtype, dev_idx)
+            _rel_attn_fwd_kernel[(triton.cdiv(L, bm), B * H)](
+                q,
+                k,
+                v,
+                bias,
+                sink_3d,
+                first_c,
+                valid_c,
+                out,
+                lse,
+                scaling,
+                L,
+                extent,
+                bias.stride(0),
+                bias.stride(1),
+                bias.stride(2),
+                first_c.stride(0),
+                H=H,
+                KV_H=KV_H,
+                GQA_GROUPS=gqa,
+                HEAD_DIM=D,
+                HAS_PADDING=has_padding,
+                REVERSE_CAUSAL=True,
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                num_warps=nw,
+                num_stages=ns,
+            )
+            del bias
         ctx.save_for_backward(
             q, k, v, rel_states, rel_proj, sink_3d, out, lse, first_c, valid_c if has_padding else None
         )
@@ -620,8 +1353,9 @@ class _Inkling2RelativeAttentionFactored(Function):
         gqa = H // KV_H
         extent = rel_proj.shape[-1]
 
-        bias = torch.matmul(rel_states, rel_proj).contiguous()
         do = grad_output.contiguous()
+        dev_idx = _resolve_device_index(q.device)
+        use_tma = _supports_tma_rel_attn(q, k, v, rel_states, rel_proj, dev_idx, do)
         delta = torch.empty((B, H, L), dtype=torch.float32, device=q.device)
         dsink = torch.empty((B, H, L), dtype=sink_3d.dtype, device=q.device)
         prep_bm = 64 if D >= 128 else 128
@@ -639,7 +1373,6 @@ class _Inkling2RelativeAttentionFactored(Function):
             num_warps=4,
         )
 
-        bm, bn, nw, ns = _bwd_tiles(D, q.dtype, _resolve_device_index(q.device))
         needs_dq = ctx.needs_input_grad[0]
         needs_dk = ctx.needs_input_grad[1]
         needs_dv = ctx.needs_input_grad[2]
@@ -648,96 +1381,246 @@ class _Inkling2RelativeAttentionFactored(Function):
         needs_dbias = needs_drel or needs_dproj
 
         dq = torch.empty_like(q) if (needs_dq or needs_dbias) else None
-        dbias = torch.zeros_like(bias) if needs_dbias else bias
-
-        if needs_dq or needs_dbias:
-            _rel_attn_bwd_dq_dbias_kernel[(triton.cdiv(L, bm), B * H)](
-                q,
-                k,
-                v,
-                bias,
-                do,
-                lse,
-                delta,
-                first_c,
-                valid_arg,
-                dq,
-                dbias,
-                ctx.scaling,
-                L,
-                extent,
-                bias.stride(0),
-                bias.stride(1),
-                bias.stride(2),
-                first_c.stride(0),
-                H=H,
-                KV_H=KV_H,
-                GQA_GROUPS=gqa,
-                HEAD_DIM=D,
-                HAS_PADDING=has_padding,
-                NEEDS_DBIAS=needs_dbias,
-                REVERSE_CAUSAL=True,
-                BLOCK_M=bm,
-                BLOCK_N=bn,
-                num_warps=nw,
-                num_stages=ns,
-            )
-
         dk = dv = None
-        if needs_dk or needs_dv:
-            split = ctx.split_dkv_heads and gqa > 1
-            if split:
-                dk_buf = torch.empty((B, H, L, D), dtype=torch.float32, device=q.device)
-                dv_buf = torch.empty((B, H, L, D), dtype=torch.float32, device=q.device)
-                dkv_grid = (triton.cdiv(L, bn), B * H)
-            else:
-                dk_buf = torch.empty_like(k)
-                dv_buf = torch.empty_like(v)
-                dkv_grid = (triton.cdiv(L, bn), B * KV_H)
-            _rel_attn_bwd_dkv_kernel[dkv_grid](
-                q,
-                k,
-                v,
-                bias,
-                do,
-                lse,
-                delta,
-                first_c,
-                valid_arg,
-                dk_buf,
-                dv_buf,
-                ctx.scaling,
+
+        if use_tma:
+            rel_states_c = rel_states.contiguous()
+            rel_proj_c = rel_proj.contiguous()
+            d_rel = rel_states_c.shape[-1]
+            e_ring = _ring_extent(extent)
+            bias_ring = torch.empty((B * H, L, e_ring), dtype=q.dtype, device=q.device)
+            _build_bias_ring_kernel[(triton.cdiv(L, _RING_TILE), B * H)](
+                rel_states_c,
+                rel_proj_c,
+                _make_3d_desc(bias_ring, [B * H, L, e_ring], [1, _RING_TILE, _RING_TILE]),
                 L,
                 extent,
-                ctx.window,
-                bias.stride(0),
-                bias.stride(1),
-                bias.stride(2),
-                first_c.stride(0),
+                e_ring,
+                rel_states_c.stride(0),
+                rel_states_c.stride(1),
+                rel_states_c.stride(2),
                 H=H,
-                KV_H=KV_H,
-                GQA_GROUPS=gqa,
-                HEAD_DIM=D,
-                HAS_PADDING=has_padding,
-                SPLIT_HEADS=split,
-                BLOCK_M=bm,
-                BLOCK_N=bn,
-                num_warps=nw,
-                num_stages=ns,
+                D_REL=d_rel,
+                BM=_RING_TILE,
+                BC=_RING_TILE,
+                num_warps=8,
+                num_stages=2,
             )
-            if split:
-                dk = dk_buf.view(B, KV_H, gqa, L, D).sum(dim=2).to(k.dtype)
-                dv = dv_buf.view(B, KV_H, gqa, L, D).sum(dim=2).to(v.dtype)
-            else:
-                dk, dv = dk_buf, dv_buf
-        del bias
+            dbias_ring = torch.empty((B * H, L, e_ring), dtype=q.dtype, device=q.device) if needs_dbias else bias_ring
 
-        d_rel_states = torch.matmul(dbias, rel_proj.t()) if needs_drel else None
-        d_rel_proj = (
-            torch.matmul(rel_states.reshape(-1, rel_states.shape[-1]).t(), dbias.reshape(-1, extent))
-            if needs_dproj
-            else None
-        )
+            if needs_dq or needs_dbias:
+                bm, bn, nw, ns, two_loops = _bwd_dq_tma_tiles(D, dev_idx)
+                _rel_attn_bwd_dq_dbias_tma_kernel[(triton.cdiv(L, bm), B * H)](
+                    _make_3d_desc(q, [B * H, L, D], [1, bm, D]),
+                    _make_3d_desc(k, [B * KV_H, L, D], [1, bn, D]),
+                    _make_3d_desc(v, [B * KV_H, L, D], [1, bn, D]),
+                    _make_3d_desc(do, [B, L, H * D], [1, bm, D]),
+                    _make_3d_desc(bias_ring, [B * H, L, e_ring], [1, bm, bn]),
+                    _make_3d_desc(dq, [B * H, L, D], [1, bm, D]),
+                    _make_3d_desc(dbias_ring, [B * H, L, e_ring], [1, bm, bn]),
+                    lse,
+                    delta,
+                    first_c,
+                    valid_arg,
+                    ctx.scaling,
+                    L,
+                    extent,
+                    e_ring,
+                    first_c.stride(0),
+                    H=H,
+                    KV_H=KV_H,
+                    GQA_GROUPS=gqa,
+                    HEAD_DIM=D,
+                    HAS_PADDING=has_padding,
+                    NEEDS_DBIAS=needs_dbias,
+                    REVERSE_CAUSAL=True,
+                    TWO_LOOPS=two_loops,
+                    BLOCK_M=bm,
+                    BLOCK_N=bn,
+                    num_warps=nw,
+                    num_stages=ns,
+                )
+
+            if needs_dk or needs_dv:
+                split = ctx.split_dkv_heads and gqa > 1
+                dkv_bm, dkv_bn, dkv_nw, dkv_ns, dkv_two_loops = _bwd_dkv_tma_tiles(D, dev_idx, split)
+                if split:
+                    dk_buf = torch.empty((B, H, L, D), dtype=torch.float32, device=q.device)
+                    dv_buf = torch.empty((B, H, L, D), dtype=torch.float32, device=q.device)
+                    dkv_out_bh = B * H
+                else:
+                    dk_buf = torch.empty_like(k)
+                    dv_buf = torch.empty_like(v)
+                    dkv_out_bh = B * KV_H
+                dkv_grid = (triton.cdiv(L, dkv_bn), dkv_out_bh)
+                _rel_attn_bwd_dkv_tma_kernel[dkv_grid](
+                    _make_3d_desc(q, [B * H, L, D], [1, dkv_bm, D]),
+                    _make_3d_desc(k, [B * KV_H, L, D], [1, dkv_bn, D]),
+                    _make_3d_desc(v, [B * KV_H, L, D], [1, dkv_bn, D]),
+                    _make_3d_desc(do, [B, L, H * D], [1, dkv_bm, D]),
+                    _make_3d_desc(bias_ring, [B * H, L, e_ring], [1, dkv_bm, dkv_bn]),
+                    _make_3d_desc(dk_buf, [dkv_out_bh, L, D], [1, dkv_bn, D]),
+                    _make_3d_desc(dv_buf, [dkv_out_bh, L, D], [1, dkv_bn, D]),
+                    lse,
+                    delta,
+                    first_c,
+                    valid_arg,
+                    ctx.scaling,
+                    L,
+                    extent,
+                    e_ring,
+                    ctx.window,
+                    first_c.stride(0),
+                    H=H,
+                    KV_H=KV_H,
+                    GQA_GROUPS=gqa,
+                    HEAD_DIM=D,
+                    HAS_PADDING=has_padding,
+                    SPLIT_HEADS=split,
+                    TWO_LOOPS=dkv_two_loops,
+                    BLOCK_M=dkv_bm,
+                    BLOCK_N=dkv_bn,
+                    num_warps=dkv_nw,
+                    num_stages=dkv_ns,
+                )
+                if split:
+                    dk = dk_buf.view(B, KV_H, gqa, L, D).sum(dim=2).to(k.dtype)
+                    dv = dv_buf.view(B, KV_H, gqa, L, D).sum(dim=2).to(v.dtype)
+                else:
+                    dk, dv = dk_buf, dv_buf
+            del bias_ring
+
+            if needs_dbias:
+                d_rel_states_buf = torch.empty_like(rel_states_c) if needs_drel else rel_states_c
+                d_rel_proj_stripes = (
+                    torch.zeros((_D_REL_PROJ_STRIPES, d_rel, extent), dtype=torch.float32, device=q.device)
+                    if needs_dproj
+                    else lse
+                )
+                _bwd_bias_ring_kernel[(triton.cdiv(L, _RING_TILE), B * H)](
+                    _make_3d_desc(dbias_ring, [B * H, L, e_ring], [1, _RING_TILE, _RING_TILE]),
+                    rel_states_c,
+                    rel_proj_c,
+                    first_c,
+                    d_rel_states_buf,
+                    d_rel_proj_stripes,
+                    L,
+                    extent,
+                    e_ring,
+                    first_c.stride(0),
+                    rel_states_c.stride(0),
+                    rel_states_c.stride(1),
+                    rel_states_c.stride(2),
+                    H=H,
+                    D_REL=d_rel,
+                    N_STRIPES=_D_REL_PROJ_STRIPES,
+                    NEEDS_DREL=needs_drel,
+                    NEEDS_DPROJ=needs_dproj,
+                    BM=_RING_TILE,
+                    BC=_RING_TILE,
+                    num_warps=8,
+                    num_stages=2,
+                )
+                del dbias_ring
+                d_rel_states = d_rel_states_buf if needs_drel else None
+                d_rel_proj = d_rel_proj_stripes.sum(dim=0).to(rel_proj.dtype) if needs_dproj else None
+            else:
+                d_rel_states = None
+                d_rel_proj = None
+        else:
+            bias = torch.matmul(rel_states, rel_proj).contiguous()
+            dbias = torch.zeros_like(bias) if needs_dbias else bias
+
+            if needs_dq or needs_dbias:
+                bm, bn, nw, ns = _bwd_tiles(D, q.dtype, dev_idx)
+                _rel_attn_bwd_dq_dbias_kernel[(triton.cdiv(L, bm), B * H)](
+                    q,
+                    k,
+                    v,
+                    bias,
+                    do,
+                    lse,
+                    delta,
+                    first_c,
+                    valid_arg,
+                    dq,
+                    dbias,
+                    ctx.scaling,
+                    L,
+                    extent,
+                    bias.stride(0),
+                    bias.stride(1),
+                    bias.stride(2),
+                    first_c.stride(0),
+                    H=H,
+                    KV_H=KV_H,
+                    GQA_GROUPS=gqa,
+                    HEAD_DIM=D,
+                    HAS_PADDING=has_padding,
+                    NEEDS_DBIAS=needs_dbias,
+                    REVERSE_CAUSAL=True,
+                    BLOCK_M=bm,
+                    BLOCK_N=bn,
+                    num_warps=nw,
+                    num_stages=ns,
+                )
+
+            if needs_dk or needs_dv:
+                split = ctx.split_dkv_heads and gqa > 1
+                dkv_bm, dkv_bn, dkv_nw, dkv_ns = _bwd_tiles(D, q.dtype, dev_idx)
+                if split:
+                    dk_buf = torch.empty((B, H, L, D), dtype=torch.float32, device=q.device)
+                    dv_buf = torch.empty((B, H, L, D), dtype=torch.float32, device=q.device)
+                    dkv_out_bh = B * H
+                else:
+                    dk_buf = torch.empty_like(k)
+                    dv_buf = torch.empty_like(v)
+                    dkv_out_bh = B * KV_H
+                dkv_grid = (triton.cdiv(L, dkv_bn), dkv_out_bh)
+                _rel_attn_bwd_dkv_kernel[dkv_grid](
+                    q,
+                    k,
+                    v,
+                    bias,
+                    do,
+                    lse,
+                    delta,
+                    first_c,
+                    valid_arg,
+                    dk_buf,
+                    dv_buf,
+                    ctx.scaling,
+                    L,
+                    extent,
+                    ctx.window,
+                    bias.stride(0),
+                    bias.stride(1),
+                    bias.stride(2),
+                    first_c.stride(0),
+                    H=H,
+                    KV_H=KV_H,
+                    GQA_GROUPS=gqa,
+                    HEAD_DIM=D,
+                    HAS_PADDING=has_padding,
+                    SPLIT_HEADS=split,
+                    BLOCK_M=dkv_bm,
+                    BLOCK_N=dkv_bn,
+                    num_warps=dkv_nw,
+                    num_stages=dkv_ns,
+                )
+                if split:
+                    dk = dk_buf.view(B, KV_H, gqa, L, D).sum(dim=2).to(k.dtype)
+                    dv = dv_buf.view(B, KV_H, gqa, L, D).sum(dim=2).to(v.dtype)
+                else:
+                    dk, dv = dk_buf, dv_buf
+            del bias
+
+            d_rel_states = torch.matmul(dbias, rel_proj.t()) if needs_drel else None
+            d_rel_proj = (
+                torch.matmul(rel_states.reshape(-1, rel_states.shape[-1]).t(), dbias.reshape(-1, extent))
+                if needs_dproj
+                else None
+            )
         return (
             dq if needs_dq else None,
             dk if needs_dk else None,
@@ -811,14 +1694,19 @@ def warm_inkling2_relative_triton_kernels(
     for has_padding in (False, True):
         valid = valid_ones if has_padding else None
         for split in split_modes:
-            for needs_dbias in (True, False):
+            grad_modes = (
+                ((True, False), (False, False), (True, True))
+                if (not has_padding and split == split_modes[0])
+                else ((True, False), (False, False))
+            )
+            for needs_drel, needs_dproj in grad_modes:
                 q = torch.zeros((1, heads, seq, head_dim), dtype=dtype, device=device, requires_grad=True)
                 k = torch.zeros((1, kv_heads, seq, head_dim), dtype=dtype, device=device, requires_grad=True)
                 v = torch.zeros((1, kv_heads, seq, head_dim), dtype=dtype, device=device, requires_grad=True)
                 rel_states = torch.zeros(
-                    (1, seq, heads, rel_rank), dtype=dtype, device=device, requires_grad=needs_dbias
+                    (1, seq, heads, rel_rank), dtype=dtype, device=device, requires_grad=needs_drel
                 )
-                rel_proj = torch.zeros((rel_rank, extent), dtype=dtype, device=device, requires_grad=False)
+                rel_proj = torch.zeros((rel_rank, extent), dtype=dtype, device=device, requires_grad=needs_dproj)
                 sinks = torch.zeros((1, heads, seq, 1), dtype=dtype, device=device, requires_grad=True)
                 out = inkling2_relative_attention_factored(
                     q,
