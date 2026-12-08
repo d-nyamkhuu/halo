@@ -19,6 +19,12 @@ from transformers.activations import ReLUSquaredActivation
 from halo.kernels.gated_rms_norm import gated_rms_norm, warm_gated_rms_norm_kernels
 from halo.kernels.mamba2_chunk_scan import diag_tile_bytes, mamba2_chunk_scan, warm_chunk_scan_kernels
 from halo.kernels.mamba_inputs import mamba_conv_scan_inputs, mamba_time_step
+from halo.kernels.nemotron_rms_norm import (
+    nemotron_norm_fusion_enabled,
+    nemotron_rms_norm,
+    residual_add_bridge,
+    warm_nemotron_rms_norm_kernels,
+)
 from halo.kernels.squared_relu import squared_relu
 from halo.log import report_backend
 from halo.models.attention.tensor_memo import TensorMemo
@@ -40,9 +46,15 @@ UPSTREAM_MAMBA2_CHUNK_SCAN = nemotron_modeling.mamba2_chunk_scan
 UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED = nemotron_modeling.mamba2_split_conv1d_scan_combined
 UPSTREAM_MAMBA2_MIXER_INIT = nemotron_modeling.NemotronHMamba2Mixer.__init__
 UPSTREAM_MAMBA2_MIXER_FORWARD = nemotron_modeling.NemotronHMamba2Mixer.forward
+UPSTREAM_BLOCK_FORWARD = nemotron_modeling.NemotronHBlock.forward
 UPSTREAM_RMSNORM_GATED_FORWARD = nemotron_modeling.NemotronHRMSNormGated.forward
 UPSTREAM_NEMOTRON_MLP_FORWARD = nemotron_modeling.NemotronHMLP.forward
 UPSTREAM_RADIO_LAYER_SCALE_INIT = radio_modeling.RadioLayerScale.__init__
+
+_FUSED_RESIDUAL_MIXERS = frozenset(
+    {"NemotronHMamba2Mixer", "NemotronHAttention", "NemotronHMoE", "EPNemotronHMoELayer", "NemotronHMLP"}
+)
+_MAX_FUSED_NORM_WIDTH = 16384
 # None on a PEFT release without it, which apply_nemotron_h_patches refuses.
 UPSTREAM_PEFT_MAMBA_TARGET_CHECK = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
 
@@ -343,7 +355,94 @@ def _conv_scan_training(mixer, hidden, mask, seq_idx):
             mixer.chunk_size,
             document_starts=starts,
         )
-    return mixer.out_proj(mixer.norm(out.flatten(-2), gate).to(hidden.dtype))
+    if (
+        nemotron_norm_fusion_enabled()
+        and hidden.is_cuda
+        and isinstance(mixer.norm, nemotron_modeling.NemotronHRMSNormGated)
+        and not _module_has_hooks(mixer.norm)
+    ):
+        normed = gated_rms_norm(
+            out.flatten(-2),
+            gate,
+            mixer.norm.weight,
+            mixer.norm.variance_epsilon,
+            mixer.norm.group_size,
+            out_dtype=hidden.dtype,
+        )
+    else:
+        normed = mixer.norm(out.flatten(-2), gate).to(hidden.dtype)
+    return mixer.out_proj(normed)
+
+
+def _module_has_hooks(module: nn.Module) -> bool:
+    return bool(
+        module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks
+    )
+
+
+def _can_fuse_block_norm(block: nn.Module, hidden_states: torch.Tensor) -> bool:
+    norm = block.norm
+    return (
+        hidden_states.is_cuda
+        and nemotron_norm_fusion_enabled()
+        and isinstance(norm, nemotron_modeling.NemotronHRMSNorm)
+        and not _module_has_hooks(norm)
+        and norm.weight is not None
+        and hidden_states.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and hidden_states.dtype == norm.weight.dtype
+        and 0 < hidden_states.shape[-1] <= _MAX_FUSED_NORM_WIDTH
+    )
+
+
+def _patch_block() -> None:
+    """On CUDA, fuse ``NemotronHBlock``'s pre-norm with its backward residual-gradient add in one Triton kernel."""
+    block_cls = nemotron_modeling.NemotronHBlock
+    original_forward = block_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(
+        self,
+        hidden_states,
+        cache=None,
+        attention_mask=None,
+        position_ids=None,
+        use_cache=False,
+        **kwargs,
+    ):
+        if cache is not None or "past_key_values" in kwargs or not _can_fuse_block_norm(self, hidden_states):
+            return original_forward(
+                self,
+                hidden_states,
+                cache=cache,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                use_cache=use_cache,
+                **kwargs,
+            )
+        residual = hidden_states
+        fuse_res = (
+            torch.is_grad_enabled() and residual.requires_grad and type(self.mixer).__name__ in _FUSED_RESIDUAL_MIXERS
+        )
+        grad_box: list[torch.Tensor | None] | None = [None] if fuse_res else None
+        normed = nemotron_rms_norm(hidden_states, self.norm.weight, self.norm.variance_epsilon, grad_box=grad_box)
+        if self.block_type == "linear_attention":
+            mixer_out = self.mixer(normed, cache=cache, attention_mask=attention_mask, **kwargs)
+        elif self.block_type == "full_attention":
+            mixer_out, _ = self.mixer(
+                hidden_states=normed,
+                cache=cache,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                use_cache=use_cache,
+                **kwargs,
+            )
+        else:
+            mixer_out = self.mixer(normed)
+        if grad_box is not None and normed.requires_grad and mixer_out.requires_grad:
+            return residual_add_bridge(mixer_out, residual, grad_box)
+        return residual + mixer_out
+
+    patch_layer_forward(block_cls, forward)
 
 
 def _patch_mamba_mixer() -> None:
@@ -535,6 +634,36 @@ def warm_mamba_scan_kernels(model: nn.Module) -> None:
             warm_gated_rms_norm_kernels(
                 width, group_size, eps, torch.float32, gate_dtype, weight_dtype, gate_row_stride, device
             )
+            if nemotron_norm_fusion_enabled():
+                warm_gated_rms_norm_kernels(
+                    width,
+                    group_size,
+                    eps,
+                    torch.float32,
+                    gate_dtype,
+                    weight_dtype,
+                    gate_row_stride,
+                    device,
+                    out_dtype=gate_dtype,
+                )
+    if nemotron_norm_fusion_enabled():
+        block_norms = {
+            (
+                block.norm.weight.shape[0],
+                block.norm.variance_epsilon,
+                block.norm.weight.dtype,
+                block.norm.weight.device,
+            )
+            for block in model.modules()
+            if isinstance(block, nemotron_modeling.NemotronHBlock)
+            and isinstance(block.norm, nemotron_modeling.NemotronHRMSNorm)
+            and block.norm.weight is not None
+            and block.norm.weight.is_cuda
+            and block.norm.weight.shape[0] <= _MAX_FUSED_NORM_WIDTH
+        }
+        with torch.enable_grad():
+            for width, eps, weight_dtype, device in sorted(block_norms, key=str):
+                warm_nemotron_rms_norm_kernels(width, eps, weight_dtype, weight_dtype, device)
     mlp_targets = {
         (module.up_proj.weight.device, module.up_proj.weight.dtype)
         for module in model.modules()
@@ -578,6 +707,11 @@ def apply_nemotron_h_patches() -> None:
         mixer_cls.forward, ("self", "hidden_states", "cache", "attention_mask", "kwargs"), patch
     )
     verify_upstream_parameters(
+        nemotron_modeling.NemotronHBlock.forward,
+        ("self", "hidden_states", "cache", "attention_mask", "position_ids", "use_cache", "kwargs"),
+        patch,
+    )
+    verify_upstream_parameters(
         nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
     )
     verify_upstream_parameters(nemotron_modeling.NemotronHMLP.forward, ("self", "x"), patch)
@@ -586,6 +720,7 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
+    _patch_block()
     _patch_mamba_mixer()
     _patch_gated_norm()
     _patch_shared_mlp()

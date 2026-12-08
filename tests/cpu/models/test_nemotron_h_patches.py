@@ -29,6 +29,7 @@ from halo.model_loading.model_preparation import apply_family_patches, auto_load
 from halo.models.attention.tree import resolve_tree_plan_options
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import (
+    UPSTREAM_BLOCK_FORWARD,
     UPSTREAM_MAMBA2_CHUNK_SCAN,
     UPSTREAM_MAMBA2_MIXER_FORWARD,
     UPSTREAM_MAMBA2_MIXER_INIT,
@@ -55,6 +56,7 @@ _STOCK_ATTRIBUTES = {
     (nemotron_modeling, "mamba2_split_conv1d_scan_combined"): UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED,
     (_MIXER, "__init__"): UPSTREAM_MAMBA2_MIXER_INIT,
     (_MIXER, "forward"): UPSTREAM_MAMBA2_MIXER_FORWARD,
+    (nemotron_modeling.NemotronHBlock, "forward"): UPSTREAM_BLOCK_FORWARD,
     (nemotron_modeling.NemotronHRMSNormGated, "forward"): UPSTREAM_RMSNORM_GATED_FORWARD,
     (nemotron_modeling.NemotronHMLP, "forward"): UPSTREAM_NEMOTRON_MLP_FORWARD,
     (_SCALE, "__init__"): UPSTREAM_RADIO_LAYER_SCALE_INIT,
