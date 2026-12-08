@@ -21,6 +21,7 @@ from halo.hardware import (
     supports_flash_attention,
 )
 from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
+from halo.models.attention.fa4_fast_dispatch import install_fa4_fast_dispatch
 from halo.models.attention.gpt_oss_sinks import (
     RESOLVED_SINKS_RESET_ATTR,
     SINK_CARRYING_ATTN_HINT,
@@ -93,10 +94,14 @@ def flash_kernel(attn_impl: str, *, varlen: bool = True):
     name = "flash_attn_varlen_func" if varlen else "flash_attn_func"
     for module_name in _FLASH_KERNEL_MODULES[attn_impl]:
         try:
-            kernel = getattr(importlib.import_module(module_name), name, None)
+            mod = importlib.import_module(module_name)
+            kernel = getattr(mod, name, None)
         except ImportError:
             continue
         if kernel is not None:
+            if attn_impl == "flash_attention_4":
+                install_fa4_fast_dispatch()
+                kernel = getattr(mod, name, kernel)
             return kernel
     raise ImportError(f"no installed {attn_impl} build provides {name}")
 
