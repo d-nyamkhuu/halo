@@ -45,6 +45,7 @@ _ALLOWED_VARLEN_KWARGS = _ALLOWED_DENSE_KWARGS | frozenset(
 _ALLOC_EMPTY_FUNCS = frozenset({torch.empty, torch.empty_like})
 _ALLOC_ZERO_FUNCS = frozenset({torch.zeros, torch.zeros_like})
 _SINK_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_PLAIN_TENSOR_TYPES = (torch.Tensor, torch.nn.Parameter)
 
 _UNSUPPORTED = object()
 _capture_lock = threading.RLock()
@@ -639,7 +640,7 @@ def _with_fast_dispatch(fn: Any, varlen: bool) -> Any:
             or (
                 sink is not None
                 and (
-                    type(sink) is not torch.Tensor
+                    type(sink) not in _PLAIN_TENSOR_TYPES
                     or not sink.is_cuda
                     or sink.requires_grad
                     or sink.ndim != 1

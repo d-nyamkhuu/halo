@@ -321,7 +321,11 @@ def test_fa4_fast_dispatch_captures_verifies_replays_and_matches_bitwise(monkeyp
         q = torch.randn(shape, generator=g, dtype=torch.bfloat16).requires_grad_(True)
         k = torch.randn(shape, generator=g, dtype=torch.bfloat16).requires_grad_(True)
         v = torch.randn(shape, generator=g, dtype=torch.bfloat16).requires_grad_(True)
-        sink = torch.randn((4,), generator=g, dtype=torch.bfloat16) if has_frozen_sink else None
+        sink = (
+            torch.nn.Parameter(torch.randn((4,), generator=g, dtype=torch.bfloat16), requires_grad=False)
+            if has_frozen_sink
+            else None
+        )
         call_extra = {**extra, **({"learnable_sink": sink} if sink is not None else {})}
         out, lse = wrapped(q, k, v, softmax_scale=0.25, causal=True, window_size=(127, 0), **call_extra)
         dout = torch.randn(shape, generator=g, dtype=torch.bfloat16)
