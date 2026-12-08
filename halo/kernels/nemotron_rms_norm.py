@@ -7,6 +7,7 @@ persistent Triton backward kernel without crossing layer or gradient-checkpoint 
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 
 import torch
@@ -28,13 +29,31 @@ class _ArchTuning:
 
 # Per-(major, minor) tuning across Hopper (SM90), datacenter Blackwell (SM100/103), and workstation Blackwell (SM120),
 # plus a conservative portable fallback for any other architecture.
+# bwd_ctas_per_sm=2 keeps 1 balanced wave (n_regs=80 @ 8 warps = 20,480 regs/CTA -> <=3 CTAs/SM max) and halves
+# the partial weight-gradient reduction buffer.
 _ARCH_TUNING: dict[tuple[int, int], _ArchTuning] = {
-    (9, 0): _ArchTuning(fwd_warps=8, bwd_warps=8, bwd_ctas_per_sm=4),
-    (10, 0): _ArchTuning(fwd_warps=8, bwd_warps=8, bwd_ctas_per_sm=4),
-    (10, 3): _ArchTuning(fwd_warps=8, bwd_warps=8, bwd_ctas_per_sm=4),
-    (12, 0): _ArchTuning(fwd_warps=8, bwd_warps=8, bwd_ctas_per_sm=4),
+    (9, 0): _ArchTuning(fwd_warps=8, bwd_warps=8, bwd_ctas_per_sm=2),
+    (10, 0): _ArchTuning(fwd_warps=8, bwd_warps=8, bwd_ctas_per_sm=2),
+    (10, 3): _ArchTuning(fwd_warps=8, bwd_warps=8, bwd_ctas_per_sm=2),
+    (12, 0): _ArchTuning(fwd_warps=8, bwd_warps=8, bwd_ctas_per_sm=2),
 }
 _PORTABLE_TUNING = _ArchTuning(fwd_warps=8, bwd_warps=8, bwd_ctas_per_sm=2)
+
+
+@functools.cache
+def _cached_device_l2_bytes(index: int) -> int:
+    return int(getattr(torch.cuda.get_device_properties(index), "L2_cache_size", 0) or 0)
+
+
+def rms_norm_min_bytes(device: torch.device) -> int:
+    """Minimum activation footprint (half the GPU's L2 cache) above which the fused single-pass Triton RMSNorm +
+    residual-grad backward beats C++ ``F.rms_norm`` + ``add``. Below this threshold activations stay L2-resident and
+    C++ ATen dispatch has lower host overhead."""
+    if device.type != "cuda":
+        return 0
+    idx = torch.cuda.current_device() if device.index is None else device.index
+    l2_bytes = _cached_device_l2_bytes(idx)
+    return l2_bytes // 2 if l2_bytes > 0 else 0
 
 
 def nemotron_norm_fusion_enabled() -> bool:

@@ -23,6 +23,7 @@ from halo.kernels.nemotron_rms_norm import (
     nemotron_norm_fusion_enabled,
     nemotron_rms_norm,
     residual_add_bridge,
+    rms_norm_min_bytes,
     warm_nemotron_rms_norm_kernels,
 )
 from halo.kernels.squared_relu import squared_relu
@@ -391,6 +392,7 @@ def _can_fuse_block_norm(block: nn.Module, hidden_states: torch.Tensor) -> bool:
         and hidden_states.dtype in (torch.bfloat16, torch.float16, torch.float32)
         and hidden_states.dtype == norm.weight.dtype
         and 0 < hidden_states.shape[-1] <= _MAX_FUSED_NORM_WIDTH
+        and hidden_states.numel() * hidden_states.element_size() > rms_norm_min_bytes(hidden_states.device)
     )
 
 
