@@ -6,6 +6,7 @@ import collections
 import math
 import re
 import types
+import weakref
 
 import pytest
 import torch
@@ -383,13 +384,16 @@ def test_the_build_line_names_the_step_the_params_take(capability, caplog, param
 def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capability, major_minor):
     """Grads reallocated between steps (an FSDP2 reshard) are addressed where they now live."""
     capability(major_minor)
-    # One tensor per launch on SM90; small-tensor hybrid batching would regroup the expected launches.
+    # One tensor per launch on SM90; small-tensor hybrid batching and cached tables would alter uncached launches.
     monkeypatch.setenv("HALO_ADAMW_HYBRID_BATCH", "0")
+    monkeypatch.setenv("HALO_ADAMW_CACHE_TABLES", "0")
     launches = []
     monkeypatch.setattr(
         adamw_bf16,
         "_launch_fused",
-        lambda updates, index, _, __, scale, ___, table_size: launches.append((updates[:], index, scale, table_size)),
+        lambda updates, index, _, __, scale, ___, table_size, **____: launches.append(
+            (updates[:], index, scale, table_size)
+        ),
     )
     monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
     # Two full launches of the aligned key go out mid-step and leave it empty; the odd-sized key ends partial.
@@ -651,7 +655,7 @@ def test_fp32_params_take_their_own_fused_launch(monkeypatch, capability):
     monkeypatch.setattr(
         adamw_bf16,
         "_launch_fused",
-        lambda updates, *_: launches.append([update.tensors[0].dtype for update in updates]),
+        lambda updates, *_, **__: launches.append([update.tensors[0].dtype for update in updates]),
     )
     monkeypatch.setattr(
         adamw_bf16, "_eager_adam_fp32_step", lambda *_, **__: pytest.fail("an fp32 CUDA param took the eager step")
@@ -737,6 +741,202 @@ def test_fused_first_step_lands_where_float64_adamw_does_interpreted():
 def test_fused_first_step_matches_the_eager_step_interpreted():
     """At beta2 0.99999, against the eager step, which takes 1 - beta from the float64 betas."""
     assert probe_findings(_FUSED_VS_EAGER_PROBE, _FIRST_STEP_MARKER) == []
+
+
+@pytest.mark.parametrize(
+    ("major_minor", "expected"),
+    [((9, 0), 48), ((10, 0), 48), ((10, 3), 48), ((12, 0), 64), ((12, 1), 64), ((8, 0), 48)],
+    ids=lambda c: f"sm{c[0]}{c[1]}" if isinstance(c, tuple) else f"reg{c}",
+)
+def test_adam_max_registers_defaults_and_override(monkeypatch, caplog, capability, major_minor, expected):
+    capability(major_minor)
+    monkeypatch.delenv("HALO_ADAMW_MAX_REGISTERS", raising=False)
+    dev = torch.device("cuda", 0)
+    assert adamw_bf16._adam_max_registers(dev) == expected
+
+    monkeypatch.setenv("HALO_ADAMW_MAX_REGISTERS", "32")
+    assert adamw_bf16._adam_max_registers(dev) == 32
+    monkeypatch.setenv("HALO_ADAMW_MAX_REGISTERS", "48")
+    assert adamw_bf16._adam_max_registers(dev) == 48
+    monkeypatch.setenv("HALO_ADAMW_MAX_REGISTERS", "0")
+    assert adamw_bf16._adam_max_registers(dev) is None
+    adamw_bf16._warned_invalid_max_registers.clear()
+    monkeypatch.setenv("HALO_ADAMW_MAX_REGISTERS", "-4")
+    with caplog.at_level("WARNING", logger=adamw_bf16.logger.name):
+        assert adamw_bf16._adam_max_registers(dev) == expected
+        assert adamw_bf16._adam_max_registers(dev) == expected
+    assert sum("Ignoring HALO_ADAMW_MAX_REGISTERS=-4" in rec.message for rec in caplog.records) == 1
+
+
+def test_cached_launch_tables_hit_on_steady_steps_and_match_uncached(monkeypatch, capability):
+    """Steady steps reuse cached static tables even when grads reallocate and LR changes, matching uncached tables."""
+    capability((10, 0))
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    orig_tables = adamw_bf16._launch_tables
+    table_calls = 0
+
+    def counting_tables(updates):
+        nonlocal table_calls
+        table_calls += 1
+        return orig_tables(updates)
+
+    monkeypatch.setattr(adamw_bf16, "_launch_tables", counting_tables)
+    captured: list[tuple[torch.Tensor, torch.Tensor]] = []
+    monkeypatch.setattr(
+        adamw_bf16,
+        "_launch_fused_kernel",
+        lambda p, g, ea, easq, num_t, idx, hp, *_, **__: captured.append((idx.clone(), hp.clone())),
+    )
+
+    def _run_three_steps(cache_enabled: bool) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], int]:
+        nonlocal table_calls
+        table_calls = 0
+        captured.clear()
+        monkeypatch.setenv("HALO_ADAMW_CACHE_TABLES", "1" if cache_enabled else "0")
+        params = [_CudaParameter(torch.zeros(n, dtype=torch.bfloat16)) for n in (32, 64, 33, 0)]
+        opt = AdamWBF16(
+            [
+                {"params": params[:2], "param_names": ["w0", "w1"], "weight_decay": 0.1, "lr": 1e-2},
+                {"params": params[2:], "param_names": ["w2", "w3"], "weight_decay": 0.0, "lr": 5e-3},
+            ]
+        )
+        held_grads = []
+        for step in (1, 2, 3):
+            opt.param_groups[0]["lr"] = 1e-2 / step
+            grads = [torch.ones(p.shape, dtype=torch.bfloat16) for p in params]
+            held_grads.append(grads)  # Keep prior grads alive so every step reallocates grad pointers.
+            for p, g in zip(params, grads, strict=True):
+                p.grad = g
+            opt.step()
+        return list(captured), table_calls
+
+    cached_out, cached_calls = _run_three_steps(True)
+    uncached_out, uncached_calls = _run_three_steps(False)
+    # Step 1 builds (2 launches for 32/64 + 33) + builds cache (2 calls) = 4; steps 2 and 3 hit cache (0 calls).
+    assert cached_calls == 4 and uncached_calls == 6
+    assert len(cached_out) == len(uncached_out)
+    for (ci, ch), (ui, uh) in zip(cached_out, uncached_out, strict=True):
+        # Static rows (first_program, numel, seed) and hparams must match bit for bit.
+        assert torch.equal(ci[:3], ui[:3])
+        assert torch.equal(ch, uh)
+
+
+def test_cached_launch_tables_invalidate_on_stale_state_or_pointers(monkeypatch, capability):
+    """Every structural or storage change invalidates the cached table so stale pointers are never launched."""
+    capability((10, 0))
+    monkeypatch.setenv("HALO_ADAMW_CACHE_TABLES", "1")
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    launches: list[tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], int, torch.Tensor]] = []
+    monkeypatch.setattr(
+        adamw_bf16,
+        "_launch_fused_kernel",
+        lambda p, g, ea, easq, num_t, idx, *_, **__: launches.append(((p, g, ea, easq), num_t, idx.clone())),
+    )
+
+    params = [_CudaParameter(torch.zeros(32, dtype=torch.bfloat16)) for _ in range(3)]
+    opt = AdamWBF16([(f"w{i}", p) for i, p in enumerate(params)], lr=1e-2)
+
+    def _step_and_check_ptrs(active_params=None):
+        launches.clear()
+        opt.step()
+        expected_params = [p for p in (params if active_params is None else active_params) if p.grad is not None]
+        seen = 0
+        for bases, num_t, idx in launches:
+            rows = idx.tolist()
+            group_ps = expected_params[seen : seen + num_t]
+            seen += num_t
+            assert bases[0].data_ptr() == group_ps[0].data_ptr()
+            assert bases[1].data_ptr() == group_ps[0].grad.data_ptr()
+            for row, role in zip(_ROLE_ROWS, range(4), strict=True):
+                base_ptr = bases[role].data_ptr()
+                elem_size = bases[role].element_size()
+                for p, off in zip(group_ps, rows[row], strict=True):
+                    t = (p, p.grad, opt.state[p]["exp_avg"], opt.state[p]["exp_avg_sq"])[role]
+                    assert base_ptr + off * elem_size == t.data_ptr()
+        assert seen == len(expected_params)
+
+    for p in params:
+        p.grad = torch.ones_like(p)
+    opt.step()
+    assert opt._launch_cache is not None
+    cache_obj = opt._launch_cache
+
+    # 1. Steady step hits the same cache instance.
+    _step_and_check_ptrs()
+    assert opt._launch_cache is cache_obj
+
+    # 2. Replacing param storage pointer invalidates and rebuilds with the new pointer.
+    old_data = params[1].data
+    params[1].data = torch.ones(32, dtype=torch.bfloat16)
+    assert params[1].data_ptr() != old_data.data_ptr()
+    _step_and_check_ptrs()
+    assert opt._launch_cache is not cache_obj
+    cache_obj = opt._launch_cache
+
+    # 3. Shifting a grad off 16-byte alignment invalidates and splits launches.
+    buf = torch.ones(64, dtype=torch.bfloat16)
+    params[2].grad = buf.narrow(0, 1, 32)
+    _step_and_check_ptrs()
+    assert opt._launch_cache is not cache_obj and len(launches) == 2
+    cache_obj = opt._launch_cache
+    params[2].grad = torch.ones(32, dtype=torch.bfloat16)
+    _step_and_check_ptrs()
+    assert opt._launch_cache is not cache_obj and len(launches) == 1
+    cache_obj = opt._launch_cache
+
+    # 4. Dropping a grad to None invalidates and excludes that param.
+    params[0].grad = None
+    _step_and_check_ptrs()
+    assert opt._launch_cache is not cache_obj and launches[0][1] == 2
+    params[0].grad = torch.ones(32, dtype=torch.bfloat16)
+    _step_and_check_ptrs()
+    cache_obj = opt._launch_cache
+
+    # 5. Replacing exp_avg storage (simulating checkpoint/state mutation) invalidates.
+    old_ea = opt.state[params[0]]["exp_avg"]
+    opt.state[params[0]]["exp_avg"] = torch.zeros_like(params[0])
+    assert opt.state[params[0]]["exp_avg"].data_ptr() != old_ea.data_ptr()
+    _step_and_check_ptrs()
+    assert opt._launch_cache is not cache_obj
+    cache_obj = opt._launch_cache
+
+    # 6. Non-uniform step counts miss the cache and fall back cleanly.
+    opt.state[params[1]]["step"] += 3
+    _step_and_check_ptrs()
+    assert opt._launch_cache is not cache_obj
+    opt.state[params[1]]["step"] = opt.state[params[0]]["step"]
+    _step_and_check_ptrs()
+    cache_obj = opt._launch_cache
+
+    # 7. load_state_dict invalidates immediately.
+    sd = opt.state_dict()
+    opt.load_state_dict(sd)
+    del sd
+    assert opt._launch_cache is None
+    _step_and_check_ptrs()
+    assert opt._launch_cache is not None
+
+    # 8. Cached step_skip rollback restores step counts and keeps no strong ref to optimizer state.
+    steps_before = [opt.state[p]["step"] for p in params]
+    opt.skip_next_step_if(torch.tensor(True))
+    _step_and_check_ptrs()
+    assert [opt.state[p]["step"] for p in params] == [s + 1 for s in steps_before]
+    opt.settle_step(skipped=True)
+    assert [opt.state[p]["step"] for p in params] == steps_before
+    launches.clear()
+    ea_ref = weakref.ref(opt.state[params[0]]["exp_avg"])
+    opt.state.clear()
+    assert ea_ref() is None, "launch cache kept optimizer state alive after state.clear()"
+
+    # 9. add_param_group invalidates immediately.
+    extra = _CudaParameter(torch.zeros(32, dtype=torch.bfloat16))
+    extra.grad = torch.ones_like(extra)
+    _step_and_check_ptrs()
+    assert opt._launch_cache is not None
+    opt.add_param_group({"params": [extra], "param_names": ["w_extra"], "lr": 1e-3})
+    assert opt._launch_cache is None
+    _step_and_check_ptrs(active_params=[*params, extra])
+    assert sum(num_t for _, num_t, _ in launches) == 4
 
 
 if __name__ == "__main__":
