@@ -15,8 +15,6 @@ _DW_MAX_CTAS = 256
 _NORM_NO_SPECIALIZE = ["stride_h_row", "stride_m_row", "stride_o_row", "num_rows"]
 _NORM_BWD_NO_SPECIALIZE = ["stride_g_row", "stride_h_row", "stride_m_row", "num_rows"]
 _MIX_NO_SPECIALIZE = ["stride_h_row", "stride_m_row", "stride_p_row", "num_rows"]
-_RMS_CAST_NO_SPEC = ["stride_x_row", "stride_o_row", "num_rows"]
-_RMS_CAST_BWD_NO_SPEC = ["stride_g_row", "stride_x_row", "num_rows"]
 _MIX_RMS_NO_SPEC = ["stride_h_row", "stride_m_row", "stride_p_row", "stride_o_row", "num_rows"]
 _MIX_RMS_BWD_NO_SPEC = ["stride_go_row", "stride_h_row", "stride_m_row", "stride_p_row", "num_rows"]
 
@@ -276,126 +274,6 @@ def _message_gate_packed_bwd_kernel(
         gp_base = grad_packed_ptr + row * (2 * hidden_size)
         tl.store(gp_base + cols, (-go * h) * (1.0 - fg * fg), mask=mask)
         tl.store(gp_base + hidden_size + cols, (go * m) * (1.0 - mg * mg), mask=mask)
-
-
-@triton.jit(do_not_specialize=_RMS_CAST_NO_SPEC)
-def _rms_norm_cast_fwd_kernel(
-    x_ptr,
-    w_ptr,
-    out_ptr,
-    rstd_ptr,
-    stride_x_row,
-    stride_o_row,
-    num_rows,
-    hidden_size,
-    eps,
-    BLOCK_H: tl.constexpr,
-    SINGLE_TILE: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    if row >= num_rows:
-        return
-    x_base = x_ptr + row * stride_x_row
-    o_base = out_ptr + row * stride_o_row
-    if SINGLE_TILE:
-        cols = tl.arange(0, BLOCK_H)
-        mask = cols < hidden_size
-        x = tl.load(x_base + cols, mask=mask, other=0.0).to(tl.float32)
-        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        rstd = tl.rsqrt(tl.sum(x * x, axis=0) / hidden_size + eps)
-        tl.store(rstd_ptr + row, rstd)
-        tl.store(o_base + cols, (x * rstd) * w, mask=mask)
-    else:
-        sq = tl.full((), 0.0, dtype=tl.float32)
-        for start in range(0, hidden_size, BLOCK_H):
-            cols = start + tl.arange(0, BLOCK_H)
-            mask = cols < hidden_size
-            x = tl.load(x_base + cols, mask=mask, other=0.0).to(tl.float32)
-            sq += tl.sum(x * x, axis=0)
-        rstd = tl.rsqrt(sq / hidden_size + eps)
-        tl.store(rstd_ptr + row, rstd)
-        for start in range(0, hidden_size, BLOCK_H):
-            cols = start + tl.arange(0, BLOCK_H)
-            mask = cols < hidden_size
-            x = tl.load(x_base + cols, mask=mask, other=0.0).to(tl.float32)
-            w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-            tl.store(o_base + cols, (x * rstd) * w, mask=mask)
-
-
-@triton.jit(do_not_specialize=_RMS_CAST_BWD_NO_SPEC)
-def _rms_norm_cast_bwd_kernel(
-    grad_out_ptr,
-    x_ptr,
-    w_ptr,
-    rstd_ptr,
-    dx_ptr,
-    dw_part_ptr,
-    stride_g_row,
-    stride_x_row,
-    num_rows,
-    hidden_size,
-    WRITE_X: tl.constexpr,
-    WRITE_W: tl.constexpr,
-    BLOCK_H: tl.constexpr,
-    SINGLE_TILE: tl.constexpr,
-):
-    pid = tl.program_id(0).to(tl.int64)
-    stride_pid = tl.num_programs(0).to(tl.int64)
-    inv_h = 1.0 / hidden_size
-
-    if SINGLE_TILE:
-        cols = tl.arange(0, BLOCK_H)
-        mask = cols < hidden_size
-        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        if WRITE_W:
-            dw_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
-            for row in range(pid, num_rows, stride_pid):
-                g = tl.load(grad_out_ptr + row * stride_g_row + cols, mask=mask, other=0.0).to(tl.float32)
-                x = tl.load(x_ptr + row * stride_x_row + cols, mask=mask, other=0.0).to(tl.float32)
-                rstd = tl.load(rstd_ptr + row).to(tl.float32)
-                dw_acc += g * (x * rstd)
-                if WRITE_X:
-                    gw = g * w
-                    c = (rstd * rstd * inv_h) * tl.sum(gw * x, axis=0)
-                    tl.store(dx_ptr + row * hidden_size + cols, rstd * (gw - c * x), mask=mask)
-            tl.store(dw_part_ptr + pid * hidden_size + cols, dw_acc, mask=mask)
-        else:
-            row = pid
-            if row >= num_rows:
-                return
-            g = tl.load(grad_out_ptr + row * stride_g_row + cols, mask=mask, other=0.0).to(tl.float32)
-            x = tl.load(x_ptr + row * stride_x_row + cols, mask=mask, other=0.0).to(tl.float32)
-            rstd = tl.load(rstd_ptr + row).to(tl.float32)
-            if WRITE_X:
-                gw = g * w
-                c = (rstd * rstd * inv_h) * tl.sum(gw * x, axis=0)
-                tl.store(dx_ptr + row * hidden_size + cols, rstd * (gw - c * x), mask=mask)
-    else:
-        for row in range(pid, num_rows, stride_pid):
-            g_base = grad_out_ptr + row * stride_g_row
-            x_base = x_ptr + row * stride_x_row
-            rstd = tl.load(rstd_ptr + row).to(tl.float32)
-            dot = tl.full((), 0.0, dtype=tl.float32)
-            if WRITE_X:
-                for start in range(0, hidden_size, BLOCK_H):
-                    cols = start + tl.arange(0, BLOCK_H)
-                    mask = cols < hidden_size
-                    g = tl.load(g_base + cols, mask=mask, other=0.0).to(tl.float32)
-                    x = tl.load(x_base + cols, mask=mask, other=0.0).to(tl.float32)
-                    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-                    dot += tl.sum((g * w) * x, axis=0)
-            c = (rstd * rstd * inv_h) * dot
-            for start in range(0, hidden_size, BLOCK_H):
-                cols = start + tl.arange(0, BLOCK_H)
-                mask = cols < hidden_size
-                g = tl.load(g_base + cols, mask=mask, other=0.0).to(tl.float32)
-                x = tl.load(x_base + cols, mask=mask, other=0.0).to(tl.float32)
-                if WRITE_W:
-                    prev = tl.load(dw_part_ptr + pid * hidden_size + cols, mask=mask, other=0.0)
-                    tl.store(dw_part_ptr + pid * hidden_size + cols, prev + g * (x * rstd), mask=mask)
-                if WRITE_X:
-                    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-                    tl.store(dx_ptr + row * hidden_size + cols, rstd * (g * w - c * x), mask=mask)
 
 
 @triton.jit(do_not_specialize=_MIX_RMS_NO_SPEC)
@@ -731,73 +609,6 @@ class _FusedPackedMessageGateMix(torch.autograd.Function):
         )
 
 
-class _FusedRMSNormCast(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float, out_dtype: torch.dtype) -> torch.Tensor:
-        hidden_size = x.shape[-1]
-        x_flat = _flatten_rows(x, hidden_size)
-        w = weight.contiguous()
-        num_rows = x_flat.shape[0]
-        out = torch.empty((num_rows, hidden_size), device=x.device, dtype=out_dtype)
-        rstd = torch.empty((num_rows,), device=x.device, dtype=torch.float32)
-        if num_rows > 0:
-            block_h = _norm_block_h(hidden_size)
-            _rms_norm_cast_fwd_kernel[(num_rows,)](
-                x_flat,
-                w,
-                out,
-                rstd,
-                x_flat.stride(0),
-                out.stride(0),
-                num_rows,
-                hidden_size,
-                eps,
-                BLOCK_H=block_h,
-                SINGLE_TILE=hidden_size <= block_h,
-                num_warps=_norm_num_warps(block_h),
-            )
-        ctx.save_for_backward(x_flat, w, rstd)
-        ctx.orig_shape = x.shape
-        return out.view(x.shape)
-
-    @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
-        need_x, need_w = ctx.needs_input_grad[:2]
-        if not (need_x or need_w):
-            return None, None, None, None
-        x_flat, w, rstd = ctx.saved_tensors
-        num_rows, hidden_size = x_flat.shape
-        go_flat = _flatten_rows(grad_out, hidden_size)
-        dx = torch.empty((num_rows, hidden_size), device=x_flat.device, dtype=x_flat.dtype) if need_x else None
-        num_ctas = min(num_rows, _DW_MAX_CTAS) if need_w else num_rows
-        dw_part = (
-            torch.zeros((num_ctas, hidden_size), device=w.device, dtype=torch.float32)
-            if need_w and num_rows > 0
-            else None
-        )
-        if num_rows > 0:
-            block_h = _norm_block_h(hidden_size)
-            _rms_norm_cast_bwd_kernel[(num_ctas,)](
-                go_flat,
-                x_flat,
-                w,
-                rstd,
-                dx if need_x else x_flat,
-                dw_part if dw_part is not None else w,
-                go_flat.stride(0),
-                x_flat.stride(0),
-                num_rows,
-                hidden_size,
-                WRITE_X=need_x,
-                WRITE_W=need_w,
-                BLOCK_H=block_h,
-                SINGLE_TILE=hidden_size <= block_h,
-                num_warps=_mix_rms_num_warps(block_h),
-            )
-        dw = dw_part.sum(0).to(w.dtype) if dw_part is not None else (torch.zeros_like(w) if need_w else None)
-        return dx.view(ctx.orig_shape) if dx is not None else None, dw, None, None
-
-
 class _FusedPackedMessageGateMixRMSNorm(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -897,15 +708,6 @@ class _FusedPackedMessageGateMixRMSNorm(torch.autograd.Function):
         )
 
 
-def fused_rms_norm_cast(x: torch.Tensor, weight: torch.Tensor, *, eps: float, out_dtype: torch.dtype) -> torch.Tensor:
-    """Compute Gemma-mode ``(x * rsqrt(mean(x^2) + eps) * weight).to(out_dtype)`` in one kernel without casting
-    ``weight`` or materializing an intermediate fp32 output or contiguous copy on strided rows."""
-    if not (x.is_cuda and weight.is_cuda):
-        xf = x.float()
-        return (xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps) * weight.float()).to(out_dtype)
-    return _FusedRMSNormCast.apply(x, weight, float(eps), out_dtype)
-
-
 def fused_message_gate_mix_rms_norm(
     hidden: torch.Tensor,
     message: torch.Tensor,
@@ -958,7 +760,7 @@ def fused_message_gate_mix(
 def warm_message_gate_kernels(
     hidden_sizes: set[int], *, dtypes: tuple[torch.dtype, ...], device: torch.device
 ) -> None:
-    """Precompile dual-RMSNorm-cat, message-gate mix, fused message-gate+RMSNorm, and strided RMSNorm+cast kernels."""
+    """Precompile dual-RMSNorm-cat, message-gate mix, and fused message-gate+RMSNorm kernels."""
     for hidden_size in sorted(hidden_sizes):
         for h_dtype in dtypes:
             for g_dtype in dtypes:
@@ -971,7 +773,5 @@ def warm_message_gate_kernels(
                 torch.autograd.grad(out_p.sum(), (h, m, packed))
                 for train_w in (False, True):
                     w = torch.ones((hidden_size,), device=device, dtype=g_dtype, requires_grad=train_w)
-                    out_r = fused_rms_norm_cast(h, w, eps=1e-6, out_dtype=g_dtype)
-                    torch.autograd.grad(out_r.float().sum(), (h, w) if train_w else (h,))
                     out_mr = fused_message_gate_mix_rms_norm(h, m, packed, w, eps=1e-6, out_dtype=g_dtype)
                     torch.autograd.grad(out_mr.float().sum(), (h, m, packed, w) if train_w else (h, m, packed))

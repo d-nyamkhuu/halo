@@ -10,7 +10,6 @@ from halo.kernels.message_gate import (
     fused_dual_rms_norm_cat,
     fused_message_gate_mix,
     fused_message_gate_mix_rms_norm,
-    fused_rms_norm_cast,
 )
 
 
@@ -84,25 +83,6 @@ def test_flatten_rows_zero_copy_on_strided_unbind_view() -> None:
     assert flat.stride(-1) == 1
     assert flat.data_ptr() == slice_view.data_ptr()
     torch.testing.assert_close(flat, slice_view.reshape(15, 16))
-
-
-def test_fused_rms_norm_cast_cpu_matches_eager() -> None:
-    torch.manual_seed(2)
-    x = torch.randn(2, 5, 32, dtype=torch.float32, requires_grad=True)
-    w = torch.randn(32, dtype=torch.bfloat16, requires_grad=True)
-    x_ref = x.detach().clone().requires_grad_(True)
-    w_ref = w.detach().clone().requires_grad_(True)
-
-    out = fused_rms_norm_cast(x, w, eps=1e-6, out_dtype=torch.bfloat16)
-    xf = x_ref.float()
-    ref = (xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + 1e-6) * w_ref.float()).to(torch.bfloat16)
-    torch.testing.assert_close(out, ref)
-
-    grad = torch.randn_like(out)
-    out.backward(grad)
-    ref.backward(grad)
-    torch.testing.assert_close(x.grad, x_ref.grad)
-    torch.testing.assert_close(w.grad, w_ref.grad)
 
 
 def test_fused_message_gate_mix_rms_norm_cpu_matches_eager() -> None:

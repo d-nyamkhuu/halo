@@ -27,7 +27,6 @@ from halo.kernels.message_gate import (
     fused_dual_rms_norm_cat,
     fused_message_gate_mix,
     fused_message_gate_mix_rms_norm,
-    fused_rms_norm_cast,
     warm_message_gate_kernels,
 )
 from halo.kernels.short_convolution import short_convolution, warm_short_convolution_kernels
@@ -88,7 +87,7 @@ def warm_inkling2_expert_activation(model: nn.Module) -> None:
 
 
 def inkling2_fused_layer_enabled() -> bool:
-    """Whether Inkling 2's fused decoder-layer path (MessageGate+RMSNorm, RMSNorm+cast, ShortConv+residual) is enabled."""
+    """Whether Inkling 2's fused decoder-layer path (MessageGate+RMSNorm, ShortConv+residual) is enabled."""
     return env_flag("HALO_INKLING2_FUSED_LAYER", default=True)
 
 
@@ -125,12 +124,6 @@ def _can_fuse_rms_norm(norm: nn.Module) -> bool:
     )
 
 
-def _apply_rms_norm_cast(norm: nn.Module, x: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
-    if x.is_cuda and _can_fuse_rms_norm(norm):
-        return fused_rms_norm_cast(x, norm.weight, eps=norm.variance_epsilon, out_dtype=out_dtype)
-    return norm(x).to(out_dtype)
-
-
 def _apply_message_gate_rms_norm(
     gate: nn.Module, norm: nn.Module, hidden_states: torch.Tensor, message: torch.Tensor, out_dtype: torch.dtype
 ) -> torch.Tensor:
@@ -151,7 +144,7 @@ def _apply_message_gate_rms_norm(
             return fused_message_gate_mix_rms_norm(
                 hidden_states, message, gates, norm.weight, eps=norm.variance_epsilon, out_dtype=out_dtype
             )
-    return _apply_rms_norm_cast(norm, gate(hidden_states, message), out_dtype)
+    return norm(gate(hidden_states, message)).to(out_dtype)
 
 
 def _apply_short_conv_residual(
@@ -473,9 +466,9 @@ def _run_fused_decoder_layer(self, args: tuple, kwargs: dict) -> torch.Tensor | 
             k_in = _apply_message_gate_rms_norm(self.k_message_gate, self.k_input_layernorm, k_h, k_msg, dtype)
             v_in = _apply_message_gate_rms_norm(self.v_message_gate, self.v_input_layernorm, v_h, v_msg, dtype)
         else:
-            q_in = _apply_rms_norm_cast(self.q_input_layernorm, q_h, dtype)
-            k_in = _apply_rms_norm_cast(self.k_input_layernorm, k_h, dtype)
-            v_in = _apply_rms_norm_cast(self.v_input_layernorm, v_h, dtype)
+            q_in = self.q_input_layernorm(q_h).to(dtype)
+            k_in = self.k_input_layernorm(k_h).to(dtype)
+            v_in = self.v_input_layernorm(v_h).to(dtype)
         attn_out, _ = self.self_attn(
             hidden_states=q_in,
             key_hidden_states=k_in,
@@ -505,7 +498,7 @@ def _run_fused_decoder_layer(self, args: tuple, kwargs: dict) -> torch.Tensor | 
                 **extra,
             )
         else:
-            attn_in = _apply_rms_norm_cast(self.input_layernorm, hidden_states, dtype)
+            attn_in = self.input_layernorm(hidden_states).to(dtype)
             if is_loop:
                 attn_out, _ = self.self_attn(
                     hidden_states=attn_in,
@@ -553,7 +546,7 @@ def _run_fused_decoder_layer(self, args: tuple, kwargs: dict) -> torch.Tensor | 
             self.mlp_message_gate, self.post_attention_layernorm, hidden_states, mlp_msg, dtype
         )
     else:
-        mlp_in = _apply_rms_norm_cast(self.post_attention_layernorm, hidden_states, dtype)
+        mlp_in = self.post_attention_layernorm(hidden_states).to(dtype)
     hidden_states = self.mlp(mlp_in)
     return _apply_short_conv_residual(
         self.post_mlp_convolution,
@@ -935,18 +928,13 @@ def warm_inkling2_block_residual_kernels(model: nn.Module) -> None:
 
 
 def warm_inkling2_message_gate_kernels(model: nn.Module) -> None:
-    """Compile the fused dual-RMSNorm-cat, message-gate mix(+RMSNorm), and strided RMSNorm+cast kernels at load."""
+    """Compile the fused dual-RMSNorm-cat and message-gate mix(+RMSNorm) kernels at load."""
     if not torch.cuda.is_available():
         return
     hidden_sizes = {
         mod.forget_gate_proj.out_features
         for mod in model.modules()
         if isinstance(mod, inkling2_loop_modeling.Inkling2LoopMessageGate)
-    }
-    hidden_sizes |= {
-        mod.weight.shape[0]
-        for mod in model.modules()
-        if type(mod).__name__ in _RMS_NORM_NAMES and getattr(mod, "weight", None) is not None
     }
     if not hidden_sizes:
         return
