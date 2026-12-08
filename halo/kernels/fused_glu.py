@@ -14,6 +14,7 @@ import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
 from halo.env import env_flag
+from halo.kernels.triton_fast_launch import launch_triton_fast
 
 logger = logging.getLogger(__name__)
 
@@ -240,23 +241,47 @@ def _as_rows(t: torch.Tensor) -> torch.Tensor:
     return t.reshape(-1, t.shape[-1])
 
 
-def _kernel_args(combine: GluCombine) -> dict:
-    return {
-        "alpha": combine.alpha,
-        "limit": combine.limit,
-        "ACTIVATION": combine.activation,
-        "CLAMP_ACTIVATED": combine.clamp_activated,
-        "UP_PLUS_ONE": combine.up_plus_one,
-    }
-
-
 def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
     n_rows, width = gate.shape
     out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
     if n_rows == 0:
         return out
     grid, tile = _glu_launch(n_rows, width)
-    _glu_fwd_kernel[grid](gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **_kernel_args(combine), **tile)
+    block_m, rows = tile["BLOCK_M"], tile["ROWS"]
+    sg, su = gate.stride(0), up.stride(0)
+    dev_idx = gate.device.index if gate.device.index is not None else torch.cuda.current_device()
+    launch_triton_fast(
+        _glu_fwd_kernel,
+        grid,
+        (
+            gate.dtype,
+            width,
+            (sg & 15) == 0,
+            (su & 15) == 0,
+            combine.activation,
+            combine.clamp_activated,
+            combine.up_plus_one,
+            block_m,
+            rows,
+        ),
+        (
+            gate,
+            up,
+            out,
+            n_rows,
+            width,
+            sg,
+            su,
+            combine.alpha,
+            combine.limit,
+            combine.activation,
+            combine.clamp_activated,
+            combine.up_plus_one,
+            block_m,
+            rows,
+        ),
+        device_index=dev_idx,
+    )
     return out
 
 
@@ -272,20 +297,47 @@ def _glu_backward(
     if n_rows == 0:
         return
     grid, tile = _glu_launch(n_rows, width)
-    _glu_bwd_kernel[grid](
-        gate,
-        up,
-        grad_out.contiguous().view(n_rows, width),
-        dgate,
-        dup,
-        n_rows,
-        width,
-        gate.stride(0),
-        up.stride(0),
-        dgate.stride(0),
-        dup.stride(0),
-        **_kernel_args(combine),
-        **tile,
+    block_m, rows = tile["BLOCK_M"], tile["ROWS"]
+    sg, su, sdg, sdu = gate.stride(0), up.stride(0), dgate.stride(0), dup.stride(0)
+    dout = grad_out.contiguous().view(n_rows, width)
+    dev_idx = gate.device.index if gate.device.index is not None else torch.cuda.current_device()
+    launch_triton_fast(
+        _glu_bwd_kernel,
+        grid,
+        (
+            gate.dtype,
+            width,
+            (sg & 15) == 0,
+            (su & 15) == 0,
+            (sdg & 15) == 0,
+            (sdu & 15) == 0,
+            combine.activation,
+            combine.clamp_activated,
+            combine.up_plus_one,
+            block_m,
+            rows,
+        ),
+        (
+            gate,
+            up,
+            dout,
+            dgate,
+            dup,
+            n_rows,
+            width,
+            sg,
+            su,
+            sdg,
+            sdu,
+            combine.alpha,
+            combine.limit,
+            combine.activation,
+            combine.clamp_activated,
+            combine.up_plus_one,
+            block_m,
+            rows,
+        ),
+        device_index=dev_idx,
     )
 
 

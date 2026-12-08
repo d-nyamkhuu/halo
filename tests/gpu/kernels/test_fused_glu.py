@@ -21,6 +21,7 @@ from halo.kernels.fused_glu import (
     silu_then_clamp_mul_eager,
     softcapped_silu_mul_eager,
 )
+from halo.kernels.triton_fast_launch import clear_triton_fast_launch_cache
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import max_abs_rel_err
 from tests.common.rank_log import log
@@ -312,6 +313,7 @@ def test_one_compile_serves_every_row_count():
     # Start from an empty cache so a row count selecting its own binary shows as a new entry.
     for kernel in kernels:
         kernel.device_caches.clear()
+    clear_triton_fast_launch_cache()
     run(16)
     warm = [_compiled_binaries(kernel) for kernel in kernels]
     for rows in (1, 17, 33, 48, 1025):
