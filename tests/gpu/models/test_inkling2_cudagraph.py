@@ -15,7 +15,6 @@ from peft import LoraConfig, get_peft_model
 from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
 from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopForCausalLM
 
-from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
@@ -34,6 +33,7 @@ from halo.models.kernel_warmups import warm_registered_kernels
 from halo.models.lora_linear import patch_peft_lora_linear
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
+from tests.common.parallelism import single_process_ep_config
 from tests.common.rank_log import log
 
 DEV = torch.device("cuda")
@@ -80,15 +80,7 @@ def _build_tiny_lora_pair():
     base = Inkling2LoopForCausalLM(cfg).to(device=DEV, dtype=DTYPE)
     excite_messages(base)
 
-    ep_cfg = EPConfig(
-        ep_size=1,
-        ep_rank=0,
-        num_experts=cfg.n_routed_experts,
-        experts_per_rank=cfg.n_routed_experts,
-        expert_start_idx=0,
-        expert_end_idx=cfg.n_routed_experts,
-    )
-    apply_ep_layers(base, ep_cfg)
+    apply_ep_layers(base, single_process_ep_config(cfg.n_routed_experts, use_grouped_gemm=True))
     lora_cfg = LoraConfig(
         r=8,
         lora_alpha=16,
@@ -138,7 +130,16 @@ def check_multistep_packed_training_parity() -> None:
 
         opt_graph.zero_grad(set_to_none=True)
         with _env_graphs(True):
-            out_g = m_graph(input_ids=ids, attention_mask=mask, position_ids=pos, use_cache=False)
+            # Include trainer/Liger loss kwargs forwarded by lce_forward to confirm production SFT stays graphed.
+            out_g = m_graph(
+                input_ids=ids,
+                attention_mask=mask,
+                position_ids=pos,
+                use_cache=False,
+                num_items_in_batch=torch.tensor(127, device=DEV),
+                return_token_accuracy=True,
+                use_token_scaling=False,
+            )
             loss_g = out_g.logits.float().square().mean()
             loss_g.backward()
 

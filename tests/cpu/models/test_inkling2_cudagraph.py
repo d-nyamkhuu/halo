@@ -13,6 +13,7 @@ from halo.distributed.rank_uniform_env import rank_uniform_settings
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.families.inkling2 import _supports_cudagraph_attention
 from halo.models.families.inkling2_cudagraph import (
+    _ALLOWED_KWARGS,
     DEFAULT_CUDA_GRAPH_MAX_TOKENS,
     _clear_position_caches,
     _pack_grads_for_graph,
@@ -150,6 +151,13 @@ def test_cpu_forward_falls_back_cleanly_and_stats_reset():
     assert not in_inkling2_graph_capture()
     assert get_inkling2_cuda_graph_stats(model) == {"capture_count": 0, "replay_count": 0, "shape_changes": 0}
     clear_inkling2_cuda_graphs(model)
+
+
+def test_allowed_kwargs_accepts_sft_loss_kwargs_and_rejects_attention_overrides():
+    for key in ("num_items_in_batch", "return_token_accuracy", "use_token_scaling", "label_smoothing"):
+        assert key in _ALLOWED_KWARGS
+    for key in ("seq_idx", "cu_seq_lens_q", "cu_seq_lens_k", "tree_attention"):
+        assert key not in _ALLOWED_KWARGS
 
 
 if __name__ == "__main__":

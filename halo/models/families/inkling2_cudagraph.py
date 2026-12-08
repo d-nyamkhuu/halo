@@ -31,7 +31,7 @@ _MAX_TRAINABLE_GRAD_BYTES = 2 * 2**30
 # Stop re-capturing if input shapes change repeatedly (unpacked variable-length batches).
 _MAX_SHAPE_CHANGES = 2
 
-_ALLOWED_KWARGS = frozenset(
+_TRUNK_KWARGS = frozenset(
     {
         "input_ids",
         "attention_mask",
@@ -47,6 +47,26 @@ _ALLOWED_KWARGS = frozenset(
         "return_dict",
     }
 )
+# Trainer/Liger CE loss kwargs that ``lce_forward`` forwards via ``**kwargs`` and the text trunk ignores.
+_IGNORED_LOSS_KWARGS = frozenset(
+    {
+        "num_items_in_batch",
+        "return_token_accuracy",
+        "use_token_scaling",
+        "ignore_index",
+        "lse_square_scale",
+        "label_smoothing",
+        "accum_dtype",
+        "ce_weight",
+        "return_z_loss",
+        "ce_impl",
+        "ce_mode",
+        "reduction",
+        "logits_to_keep",
+        "skip_logits",
+    }
+)
+_ALLOWED_KWARGS = _TRUNK_KWARGS | _IGNORED_LOSS_KWARGS
 _POSITION_CACHE_ATTRS = (
     "_halo_inkling2_document_limits",
     "_halo_inkling2_triton_bounds",
@@ -490,16 +510,20 @@ def run_graphed_inkling2_text_model(
         if num_tokens > max_tokens:
             report_backend("inkling2_cudagraph", "eager", reason="tokens_above_threshold", tokens=num_tokens)
         return None
+    # ``_cuda_document_limits`` avoids host-syncing ``torch.nonzero`` only on single-row (B=1) packed/unpacked inputs.
+    if batch != 1:
+        return None
 
     position_ids = kwargs.get("position_ids")
     attention_mask = kwargs.get("attention_mask")
     cache_position = kwargs.get("cache_position")
-    if position_ids is not None:
-        if not isinstance(position_ids, torch.Tensor) or not position_ids.is_cuda or position_ids.ndim != 2:
-            return None
-        # B>1 with per-row position_ids calls host-syncing _has_restart in _cuda_document_limits; stay eager there.
-        if batch > 1 and position_ids.shape[0] > 1:
-            return None
+    if position_ids is not None and (
+        not isinstance(position_ids, torch.Tensor)
+        or not position_ids.is_cuda
+        or position_ids.ndim != 2
+        or position_ids.shape[0] != 1
+    ):
+        return None
     if attention_mask is not None and (
         not isinstance(attention_mask, torch.Tensor) or not attention_mask.is_cuda or attention_mask.ndim != 2
     ):
