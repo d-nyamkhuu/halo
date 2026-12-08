@@ -3,17 +3,120 @@ reduce through ``inv_map`` in fp32 instead of the bf16 CAS-loop ``index_add_`` t
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
 
 from halo.env import env_flag
+from halo.hardware import device_capability
 from halo.kernels.histogram import sync_free_bincount
+from halo.kernels.triton_fast_launch import launch_triton_fast
 
 _BLOCK_H = 1024
 _UNPERMUTE_ROWS_PER_CTA = 4
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
 _SMALL_INDEX_ROWS = 16
+_SCATTER_MAX_TOP_K = 16
+# Per-(major, minor) (BLOCK_H, num_warps) for 1-read token-scatter permute: 128-bit vectorized loads/stores
+# (1024 BF16 elems / 128 threads = 16 B/thread) at full occupancy on SM90, SM100/103, and SM120.
+_SCATTER_CONFIG_BY_CAP: dict[tuple[int, int], tuple[int, int]] = {
+    (9, 0): (1024, 4),
+    (10, 0): (1024, 4),
+    (10, 3): (1024, 4),
+    (12, 0): (1024, 4),
+}
+_SCATTER_PORTABLE_CONFIG = (1024, 4)
+
+
+def moe_scatter_permute_enabled() -> bool:
+    """Resolved ``HALO_MOE_SCATTER_PERMUTE`` flag (1-read token-scatter MoE forward permute via ``inv_map``)."""
+    return env_flag("HALO_MOE_SCATTER_PERMUTE", default=True)
+
+
+def _scatter_permute_config(device: torch.device) -> tuple[int, int]:
+    if device.type != "cuda":
+        return _SCATTER_PORTABLE_CONFIG
+    return _SCATTER_CONFIG_BY_CAP.get(device_capability(device.index), _SCATTER_PORTABLE_CONFIG)
+
+
+@functools.cache
+def _cached_device_l2_bytes(index: int) -> int:
+    return int(getattr(torch.cuda.get_device_properties(index), "L2_cache_size", 0) or 0)
+
+
+def _scatter_min_bytes(device: torch.device) -> int:
+    """Minimum source-token footprint (half the GPU's L2 cache) above which 1-read scatter beats L2-resident
+    ``index_select``. Below this threshold ``tokens`` stays L2-resident so coalesced gathers win; above it,
+    cutting DRAM reads from ``top_k`` to ``1`` dominates."""
+    if device.type != "cuda":
+        return 0
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    l2_bytes = _cached_device_l2_bytes(idx)
+    return l2_bytes // 2 if l2_bytes > 0 else 0
+
+
+@triton.jit(
+    do_not_specialize=["n_sorted"],
+    do_not_specialize_on_alignment=["src_ptr", "inv_map_ptr", "dst_ptr"],
+)
+def _scatter_permute_kernel(
+    src_ptr,
+    inv_map_ptr,
+    dst_ptr,
+    n_sorted,
+    hidden,
+    TOP_K: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    EXACT_H: tl.constexpr,
+):
+    """Read each source token row once into registers and scatter to its ``<= TOP_K`` expert-sorted destinations."""
+    row = tl.program_id(0).to(tl.int64)
+    col_start = tl.program_id(1) * BLOCK_H
+    cols = col_start + tl.max_contiguous(tl.arange(0, BLOCK_H), BLOCK_H)
+    inv_base = row * TOP_K
+    dst0 = tl.load(inv_map_ptr + inv_base).to(tl.int64)
+    if dst0 >= n_sorted:
+        return
+    if EXACT_H:
+        vals = tl.load(src_ptr + row * hidden + cols)
+        tl.store(dst_ptr + dst0 * hidden + cols, vals)
+        for k in tl.static_range(1, TOP_K):
+            dst_row = tl.load(inv_map_ptr + inv_base + k).to(tl.int64)
+            if dst_row < n_sorted:
+                tl.store(dst_ptr + dst_row * hidden + cols, vals)
+    else:
+        mask = cols < hidden
+        vals = tl.load(src_ptr + row * hidden + cols, mask=mask)
+        tl.store(dst_ptr + dst0 * hidden + cols, vals, mask=mask)
+        for k in tl.static_range(1, TOP_K):
+            dst_row = tl.load(inv_map_ptr + inv_base + k).to(tl.int64)
+            if dst_row < n_sorted:
+                tl.store(dst_ptr + dst_row * hidden + cols, vals, mask=mask)
+
+
+def _scatter_permute(tokens: torch.Tensor, inv_map: torch.Tensor, n_sorted: int) -> torch.Tensor:
+    n_tokens, hidden = tokens.shape
+    out = torch.empty((n_sorted, hidden), device=tokens.device, dtype=tokens.dtype)
+    if n_sorted == 0 or n_tokens == 0:
+        return out
+    src = tokens.contiguous()
+    inv_c = inv_map.contiguous()
+    block_h, num_warps = _scatter_permute_config(src.device)
+    top_k = inv_c.shape[1]
+    exact_h = hidden % block_h == 0
+    grid = (n_tokens, triton.cdiv(hidden, block_h))
+    dev_idx = (torch.cuda.current_device() if src.device.index is None else src.device.index) if src.is_cuda else None
+    launch_triton_fast(
+        _scatter_permute_kernel,
+        grid,
+        (src.dtype, inv_c.dtype, hidden, top_k, block_h, exact_h, num_warps),
+        (src, inv_c, out, n_sorted, hidden, top_k, block_h, exact_h),
+        device_index=dev_idx,
+        kwargs={"num_warps": num_warps},
+    )
+    return out
 
 
 def fused_unpermute_bias_bwd_enabled() -> bool:
@@ -149,11 +252,23 @@ def gather_reduce_rows(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.T
 
 
 class MoEGatherPermute(torch.autograd.Function):
-    """``sorted = tokens[sorted_token_idx]`` with an atomic-free gather-reduce backward over ``inv_map``."""
+    """``sorted = tokens[sorted_token_idx]`` with L2-gated 1-read token-scatter forward and atomic-free gather-reduce backward."""
 
     @staticmethod
     def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
         ctx.save_for_backward(inv_map)
+        n_sorted = sorted_token_idx.shape[0]
+        if (
+            tokens.is_cuda
+            and tokens.ndim == 2
+            and inv_map.ndim == 2
+            and n_sorted > 0
+            and inv_map.shape[0] == tokens.shape[0]
+            and 0 < inv_map.shape[1] <= _SCATTER_MAX_TOP_K
+            and tokens.numel() * tokens.element_size() > _scatter_min_bytes(tokens.device)
+            and moe_scatter_permute_enabled()
+        ):
+            return _scatter_permute(tokens, inv_map, n_sorted)
         return tokens.index_select(0, sorted_token_idx)
 
     @staticmethod
@@ -245,6 +360,9 @@ def warm_permute_kernels(num_tokens: int, hidden: int, top_k: int, device: torch
     permuted = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
     unpermuted = MoEWeightedUnpermute.apply(expert_out, weights, sorted_token_idx, inv_map)
     torch.autograd.grad(permuted.sum() + unpermuted.sum(), (tokens, expert_out, weights))
+    # Warm the scatter kernel explicitly even when the warm-up tensor is smaller than the L2 gate.
+    if tokens.is_cuda and moe_scatter_permute_enabled() and 0 < top_k <= _SCATTER_MAX_TOP_K:
+        _scatter_permute(tokens.detach(), inv_map, n_sorted)
     _warm_index_select(hidden, device, dtype)
 
 
