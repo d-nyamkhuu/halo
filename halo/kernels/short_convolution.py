@@ -307,11 +307,13 @@ def warm_short_convolution_kernels(
     dtypes: tuple[torch.dtype, ...],
     device: torch.device,
     residual_sigs: set[tuple[int, int]] | None = None,
+    residual_weight_dtypes: tuple[torch.dtype, ...] | None = None,
 ) -> None:
     """Compile forward and backward binaries for each ``(channels, kernel_size)`` signature at load."""
     if device.type != "cuda":
         return
     res_set = residual_sigs or set()
+    res_w_dtypes = residual_weight_dtypes or dtypes
     for channels, kernel_size in sorted(signatures):
         for x_dtype in dtypes:
             for w_dtype in dtypes:
@@ -328,7 +330,7 @@ def warm_short_convolution_kernels(
         if (channels, kernel_size) in res_set:
             # Post-attn / post-mlp residual-fused variants: (x=run_dtype, res=run_dtype|None -> fp32) & (x=run_dtype, res=fp32 -> run_dtype).
             run_dtype = dtypes[0]
-            for w_dtype in dtypes:
+            for w_dtype in res_w_dtypes:
                 for has_mask in (False, True):
                     for has_limits in (False, True):
                         hidden = torch.zeros((1, 2, channels), device=device, dtype=run_dtype, requires_grad=True)

@@ -22,10 +22,10 @@ from halo.kernels import fp32_matmul, moe_permute, quack_grouped_mm
 from halo.kernels.fused_router import fused_router_enabled
 from halo.kernels.gradient_norm import fused_grad_norm_enabled
 from halo.kernels.inkling2_relative_attention import inkling2_triton_attn_enabled
+from halo.kernels.message_gate import inkling2_fused_layer_enabled
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
-from halo.models.families.inkling2 import inkling2_fused_layer_enabled
 from halo.models.gradient_checkpointing_plan import (
     auto_gc_fractional_setting,
     auto_gc_per_layer_enabled,

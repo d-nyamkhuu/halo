@@ -274,12 +274,14 @@ class _FusedLoraDelta(torch.autograd.Function):
         return grad_base, grad_x, grad_a_w, grad_b_w, None, None
 
 
-def _apply_dropout(dropout: nn.Module, x: torch.Tensor) -> torch.Tensor:
+def _is_noop_dropout(dropout: nn.Module) -> bool:
     if isinstance(dropout, nn.Identity):
-        return x
-    if type(dropout) is nn.Dropout and (dropout.p == 0.0 or not dropout.training):
-        return x
-    return dropout(x)
+        return True
+    return type(dropout) is nn.Dropout and (dropout.p == 0.0 or not dropout.training)
+
+
+def _apply_dropout(dropout: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    return x if _is_noop_dropout(dropout) else dropout(x)
 
 
 def patch_peft_lora_linear() -> None:
@@ -303,12 +305,11 @@ def patch_peft_lora_linear() -> None:
             {k: v for k, v in kwargs.items() if k != "adapter_names" and k not in variant_keys} if kwargs else {}
         )
         lora_a, lora_b, dropout, scaling = fused
-        x_drop = _apply_dropout(dropout, x)
         base = self.base_layer
         if (
             not args
             and not clean_kwargs
-            and x_drop is x
+            and _is_noop_dropout(dropout)
             and type(base) is nn.Linear
             and base.bias is None
             and not _has_hooks(base)
@@ -341,7 +342,9 @@ def patch_peft_lora_linear() -> None:
             and base_out.is_contiguous()
             and not (base_out.is_leaf and base_out.requires_grad)
         )
-        return _FusedLoraDelta.apply(base_out, x_drop, lora_a.weight, lora_b.weight, scaling, inplace_base)
+        return _FusedLoraDelta.apply(
+            base_out, _apply_dropout(dropout, x), lora_a.weight, lora_b.weight, scaling, inplace_base
+        )
 
     setattr(forward, _PATCHED_ATTR, True)
     patch_layer_forward(linear_cls, forward)

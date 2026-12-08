@@ -13,7 +13,6 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
-from halo.env import env_flag
 from halo.kernels.attention_norm_gate import (
     fused_l2_clip,
     fused_sigmoid_gate_mul,
@@ -27,6 +26,7 @@ from halo.kernels.message_gate import (
     fused_dual_rms_norm_cat,
     fused_message_gate_mix,
     fused_message_gate_mix_rms_norm,
+    inkling2_fused_layer_enabled,
     warm_message_gate_kernels,
 )
 from halo.kernels.short_convolution import short_convolution, warm_short_convolution_kernels
@@ -84,11 +84,6 @@ def warm_inkling2_expert_activation(model: nn.Module) -> None:
             proj = torch.zeros(8, 2 * width, device=device, dtype=dtype, requires_grad=True)
             act = GluCombine.softcapped_silu(gate_cap, up_cap).packed(proj)
             torch.autograd.grad(act.sum(), proj)
-
-
-def inkling2_fused_layer_enabled() -> bool:
-    """Whether Inkling 2's fused decoder-layer path (MessageGate+RMSNorm, ShortConv+residual) is enabled."""
-    return env_flag("HALO_INKLING2_FUSED_LAYER", default=True)
 
 
 def _has_module_hooks(module: nn.Module) -> bool:
@@ -429,8 +424,8 @@ def _relative_position_bias_forward(upstream):
 
 
 def _run_fused_decoder_layer(self, args: tuple, kwargs: dict) -> torch.Tensor | None:
-    """Fused Inkling 2 / Inkling-2-Mini decoder layer forward (MessageGate+RMSNorm, strided RMSNorm+cast,
-    ShortConv+residual+cast). Returns ``None`` when any argument or device requires the upstream forward."""
+    """Fused Inkling 2 / Inkling-2-Mini decoder layer forward (MessageGate+RMSNorm and ShortConv+residual+cast).
+    Returns ``None`` when any argument or device requires the upstream forward."""
     if not inkling2_fused_layer_enabled() or kwargs.get("cache") is not None:
         return None
     is_loop = hasattr(self, "q_message_gate")
@@ -498,12 +493,12 @@ def _run_fused_decoder_layer(self, args: tuple, kwargs: dict) -> torch.Tensor | 
                 **extra,
             )
         else:
-            attn_in = self.input_layernorm(hidden_states).to(dtype)
+            attn_norm = self.input_layernorm(hidden_states)
             if is_loop:
                 attn_out, _ = self.self_attn(
-                    hidden_states=attn_in,
-                    key_hidden_states=attn_in,
-                    value_hidden_states=attn_in,
+                    hidden_states=attn_norm.to(dtype),
+                    key_hidden_states=attn_norm.to(dtype),
+                    value_hidden_states=attn_norm.to(dtype),
                     attention_mask=attention_mask,
                     relative_distance=relative_distance,
                     conv_mask=conv_mask,
@@ -512,7 +507,7 @@ def _run_fused_decoder_layer(self, args: tuple, kwargs: dict) -> torch.Tensor | 
                 )
             else:
                 attn_out, _ = self.self_attn(
-                    hidden_states=attn_in,
+                    hidden_states=attn_norm.to(dtype),
                     attention_mask=attention_mask,
                     relative_distance=relative_distance,
                     conv_mask=conv_mask,
@@ -879,12 +874,14 @@ def warm_inkling2_short_convolution_kernels(
         for module in model.modules()
         if isinstance(module, _SHORT_CONVOLUTIONS)
     }
-    residual_sigs = {
-        (conv.conv1d.in_channels, conv.conv_kernel_size)
+    residual_convs = [
+        conv
         for module in model.modules()
         for attr in ("post_attention_convolution", "post_mlp_convolution")
         if isinstance((conv := getattr(module, attr, None)), _SHORT_CONVOLUTIONS)
-    }
+    ]
+    residual_sigs = {(conv.conv1d.in_channels, conv.conv_kernel_size) for conv in residual_convs}
+    residual_w_dtypes = tuple(dict.fromkeys(conv.conv1d.weight.dtype for conv in residual_convs)) or None
     if (not dynamic_sigs and not static_sigs) or (device is None and not torch.cuda.is_available()):
         return
     if device is None:
@@ -894,7 +891,13 @@ def warm_inkling2_short_convolution_kernels(
         for input_dtype in dtypes:
             warm_dynamic_short_convolution_kernels(dynamic_sigs, dtype=input_dtype, device=device)
     if static_sigs:
-        warm_short_convolution_kernels(static_sigs, dtypes=dtypes, device=device, residual_sigs=residual_sigs)
+        warm_short_convolution_kernels(
+            static_sigs,
+            dtypes=dtypes,
+            device=device,
+            residual_sigs=residual_sigs,
+            residual_weight_dtypes=residual_w_dtypes,
+        )
 
 
 def warm_inkling2_block_residual_kernels(model: nn.Module) -> None:
@@ -931,18 +934,34 @@ def warm_inkling2_message_gate_kernels(model: nn.Module) -> None:
     """Compile the fused dual-RMSNorm-cat and message-gate mix(+RMSNorm) kernels at load."""
     if not torch.cuda.is_available():
         return
-    hidden_sizes = {
-        mod.forget_gate_proj.out_features
-        for mod in model.modules()
-        if isinstance(mod, inkling2_loop_modeling.Inkling2LoopMessageGate)
-    }
+    gates = [mod for mod in model.modules() if isinstance(mod, inkling2_loop_modeling.Inkling2LoopMessageGate)]
+    hidden_sizes = {mod.forget_gate_proj.out_features for mod in gates}
     if not hidden_sizes:
         return
     device = next(
         (p.device for p in model.parameters() if p.device.type == "cuda"),
         torch.device(f"cuda:{torch.cuda.current_device()}"),
     )
-    warm_message_gate_kernels(hidden_sizes, dtypes=(torch.bfloat16, torch.float32), device=device)
+    # Gate outputs can be either the gate weight dtype or bf16 under autocast; norm weights follow the model's norms.
+    gate_dtypes = tuple(dict.fromkeys((*(mod.forget_gate_proj.weight.dtype for mod in gates), torch.bfloat16)))
+    norm_dtypes = tuple(
+        dict.fromkeys(
+            mod.weight.dtype
+            for mod in model.modules()
+            if type(mod).__name__ in _RMS_NORM_NAMES and getattr(mod, "weight", None) is not None
+        )
+    ) or (torch.bfloat16, torch.float32)
+    out_dtypes = (
+        (torch.bfloat16,) if torch.bfloat16 in gate_dtypes or torch.bfloat16 in norm_dtypes else (torch.float32,)
+    )
+    warm_message_gate_kernels(
+        hidden_sizes,
+        dtypes=(torch.bfloat16, torch.float32),
+        device=device,
+        gate_dtypes=gate_dtypes,
+        norm_dtypes=norm_dtypes,
+        out_dtypes=out_dtypes,
+    )
 
 
 def warm_inkling2_attention_norm_gate_kernels(model: nn.Module) -> None:

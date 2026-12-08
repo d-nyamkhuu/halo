@@ -143,5 +143,31 @@ def test_fused_lora_linear_kill_switch_and_backend_report(monkeypatch):
     assert fused_lora_linear_enabled() is True
 
 
+def test_dropout_called_once_on_base_output_fallback():
+    patch_peft_lora_linear()
+    layer = _make_lora_layer(dropout=0.1).train()
+    calls = 0
+    orig_drop = layer.lora_dropout["default"]
+
+    class _CountingDropout(nn.Module):
+        def forward(self, inp: torch.Tensor) -> torch.Tensor:
+            nonlocal calls
+            calls += 1
+            return orig_drop(inp)
+
+    layer.lora_dropout["default"] = _CountingDropout()
+    x = torch.randn(2, 4, 16)
+    # Force _resolve_fused_lora to succeed while base_out.is_cuda is False -> triggers base_output eager fallback.
+    fused = (
+        layer.lora_A["default"],
+        layer.lora_B["default"],
+        layer.lora_dropout["default"],
+        float(layer.scaling["default"]),
+    )
+    with patch.object(lora_linear, "_resolve_fused_lora", return_value=(fused, None)):
+        layer(x)
+    assert calls == 1
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

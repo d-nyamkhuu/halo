@@ -9,8 +9,16 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.env import env_flag
+
 _MIX_BLOCK_H = 1024
 _DW_MAX_CTAS = 256
+
+
+def inkling2_fused_layer_enabled() -> bool:
+    """Whether Inkling 2's fused decoder-layer path (MessageGate+RMSNorm, ShortConv+residual) is enabled."""
+    return env_flag("HALO_INKLING2_FUSED_LAYER", default=True)
+
 
 _NORM_NO_SPECIALIZE = ["stride_h_row", "stride_m_row", "stride_o_row", "num_rows"]
 _NORM_BWD_NO_SPECIALIZE = ["stride_g_row", "stride_h_row", "stride_m_row", "num_rows"]
@@ -758,12 +766,21 @@ def fused_message_gate_mix(
 
 
 def warm_message_gate_kernels(
-    hidden_sizes: set[int], *, dtypes: tuple[torch.dtype, ...], device: torch.device
+    hidden_sizes: set[int],
+    *,
+    dtypes: tuple[torch.dtype, ...],
+    device: torch.device,
+    gate_dtypes: tuple[torch.dtype, ...] | None = None,
+    norm_dtypes: tuple[torch.dtype, ...] | None = None,
+    out_dtypes: tuple[torch.dtype, ...] | None = None,
 ) -> None:
     """Precompile dual-RMSNorm-cat, message-gate mix, and fused message-gate+RMSNorm kernels."""
+    g_dtypes = gate_dtypes or dtypes
+    w_dtypes = norm_dtypes or dtypes
+    o_dtypes = out_dtypes or dtypes
     for hidden_size in sorted(hidden_sizes):
         for h_dtype in dtypes:
-            for g_dtype in dtypes:
+            for g_dtype in g_dtypes:
                 h = torch.zeros((2, hidden_size), device=device, dtype=h_dtype, requires_grad=True)
                 m = torch.zeros((2, hidden_size), device=device, dtype=torch.float32, requires_grad=True)
                 cat = fused_dual_rms_norm_cat(h, m, eps=1e-6, out_dtype=g_dtype)
@@ -771,7 +788,9 @@ def warm_message_gate_kernels(
                 packed = torch.zeros((2, 2 * hidden_size), device=device, dtype=g_dtype, requires_grad=True)
                 out_p = fused_message_gate_mix(h, m, packed_gates=packed)
                 torch.autograd.grad(out_p.sum(), (h, m, packed))
-                for train_w in (False, True):
-                    w = torch.ones((hidden_size,), device=device, dtype=g_dtype, requires_grad=train_w)
-                    out_mr = fused_message_gate_mix_rms_norm(h, m, packed, w, eps=1e-6, out_dtype=g_dtype)
-                    torch.autograd.grad(out_mr.float().sum(), (h, m, packed, w) if train_w else (h, m, packed))
+                for w_dtype in w_dtypes:
+                    for out_dtype in o_dtypes:
+                        for train_w in (False, True):
+                            w = torch.ones((hidden_size,), device=device, dtype=w_dtype, requires_grad=train_w)
+                            out_mr = fused_message_gate_mix_rms_norm(h, m, packed, w, eps=1e-6, out_dtype=out_dtype)
+                            torch.autograd.grad(out_mr.float().sum(), (h, m, packed, w) if train_w else (h, m, packed))

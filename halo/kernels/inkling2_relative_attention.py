@@ -25,7 +25,7 @@ def inkling2_triton_attn_enabled() -> bool:
     return env_flag("HALO_INKLING2_TRITON_ATTN", default=True)
 
 
-@triton.jit(do_not_specialize=["L", "extent", "sb_b", "sb_m", "sb_h", "sf_b", "ss_b", "ss_h", "ss_m"])
+@triton.jit(do_not_specialize=["L", "extent", "sb_b", "sb_m", "sb_h", "sf_b"])
 def _rel_attn_fwd_kernel(
     q_ptr,
     k_ptr,
@@ -43,9 +43,6 @@ def _rel_attn_fwd_kernel(
     sb_m,
     sb_h,
     sf_b,
-    ss_b,
-    ss_h,
-    ss_m,
     H: tl.constexpr,
     KV_H: tl.constexpr,
     GQA_GROUPS: tl.constexpr,
@@ -75,11 +72,7 @@ def _rel_attn_fwd_kernel(
 
     q = tl.load(q_base + offs_m[:, None] * HEAD_DIM + offs_d[None, :], mask=m_mask[:, None], other=0.0)
     first_q = tl.load(first_ptr + b.to(tl.int64) * sf_b + offs_m, mask=m_mask, other=L)
-    sink = tl.load(
-        sink_ptr + b.to(tl.int64) * ss_b + h.to(tl.int64) * ss_h + offs_m.to(tl.int64) * ss_m,
-        mask=m_mask,
-        other=0.0,
-    ).to(tl.float32)
+    sink = tl.load(sink_ptr + bh.to(tl.int64) * L + offs_m, mask=m_mask, other=0.0).to(tl.float32)
 
     qk_scale_log2 = scaling * _LOG2E
     # Initialize online softmax with the virtual sink column (logit=sink, value=0): exact and NaN-free on padded rows.
@@ -160,7 +153,7 @@ def _rel_attn_fwd_kernel(
     )
 
 
-@triton.jit(do_not_specialize=["L", "ss_b", "ss_h", "ss_m"])
+@triton.jit(do_not_specialize=["L"])
 def _rel_attn_bwd_prep_kernel(
     out_ptr,
     do_ptr,
@@ -169,9 +162,6 @@ def _rel_attn_bwd_prep_kernel(
     delta_ptr,
     dsink_ptr,
     L,
-    ss_b,
-    ss_h,
-    ss_m,
     H: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -193,18 +183,10 @@ def _rel_attn_bwd_prep_kernel(
     tl.store(delta_ptr + bh.to(tl.int64) * L + offs_m, delta, mask=m_mask)
 
     lse = tl.load(lse_ptr + bh.to(tl.int64) * L + offs_m, mask=m_mask, other=0.0)
-    sink = tl.load(
-        sink_ptr + b.to(tl.int64) * ss_b + h.to(tl.int64) * ss_h + offs_m.to(tl.int64) * ss_m,
-        mask=m_mask,
-        other=0.0,
-    ).to(tl.float32)
+    sink = tl.load(sink_ptr + bh.to(tl.int64) * L + offs_m, mask=m_mask, other=0.0).to(tl.float32)
     p_sink = tl.math.exp2(sink * _LOG2E - lse)
     dsink = -p_sink * delta
-    tl.store(
-        dsink_ptr + (b.to(tl.int64) * L + offs_m.to(tl.int64)) * H + h.to(tl.int64),
-        dsink.to(dsink_ptr.dtype.element_ty),
-        mask=m_mask,
-    )
+    tl.store(dsink_ptr + bh.to(tl.int64) * L + offs_m, dsink.to(dsink_ptr.dtype.element_ty), mask=m_mask)
 
 
 @triton.jit(do_not_specialize=["L", "extent", "sb_b", "sb_m", "sb_h", "sf_b"])
@@ -583,7 +565,7 @@ class _Inkling2RelativeAttentionFactored(Function):
         k = key.contiguous()
         v = value.contiguous()
         bias = torch.matmul(rel_states, rel_proj).contiguous()
-        sink_3d = sinks.squeeze(-1)
+        sink_3d = sinks.squeeze(-1).contiguous()
         first_c = first.to(torch.int32).contiguous()
         valid_c = valid.to(torch.int32).contiguous() if has_padding else first_c
 
@@ -608,9 +590,6 @@ class _Inkling2RelativeAttentionFactored(Function):
             bias.stride(1),
             bias.stride(2),
             first_c.stride(0),
-            sink_3d.stride(0),
-            sink_3d.stride(1),
-            sink_3d.stride(2),
             H=H,
             KV_H=KV_H,
             GQA_GROUPS=gqa,
@@ -644,7 +623,7 @@ class _Inkling2RelativeAttentionFactored(Function):
         bias = torch.matmul(rel_states, rel_proj).contiguous()
         do = grad_output.contiguous()
         delta = torch.empty((B, H, L), dtype=torch.float32, device=q.device)
-        dsink = torch.empty((B, L, H), dtype=sink_3d.dtype, device=q.device)
+        dsink = torch.empty((B, H, L), dtype=sink_3d.dtype, device=q.device)
         prep_bm = 64 if D >= 128 else 128
         _rel_attn_bwd_prep_kernel[(triton.cdiv(L, prep_bm), B * H)](
             out,
@@ -654,9 +633,6 @@ class _Inkling2RelativeAttentionFactored(Function):
             delta,
             dsink,
             L,
-            sink_3d.stride(0),
-            sink_3d.stride(1),
-            sink_3d.stride(2),
             H=H,
             HEAD_DIM=D,
             BLOCK_M=prep_bm,
@@ -768,7 +744,7 @@ class _Inkling2RelativeAttentionFactored(Function):
             dv if needs_dv else None,
             d_rel_states,
             d_rel_proj,
-            dsink.transpose(1, 2).unsqueeze(-1) if ctx.needs_input_grad[5] else None,
+            dsink.unsqueeze(-1) if ctx.needs_input_grad[5] else None,
             None,
             None,
             None,
