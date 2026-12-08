@@ -22,6 +22,7 @@ from halo.kernels.moe_route_sort import (
     _scan_kernel,
     warm_route_sort_kernels,
 )
+from halo.kernels.triton_fast_launch import clear_triton_fast_launch_cache
 from tests.common.kernel_launches import KernelLaunches
 from tests.common.triton_launch_keys import moved_arguments, recorded_launch_keys
 
@@ -270,6 +271,7 @@ def backward_kernel_findings(shapes: tuple[tuple[int, int], ...] = LAUNCH_SHAPES
 
 
 def compiled_sort_binaries() -> int:
+    clear_triton_fast_launch_cache()
     return sum(len(kernel.device_caches[torch.cuda.current_device()][0]) for kernel in SORT_KERNELS)
 
 
