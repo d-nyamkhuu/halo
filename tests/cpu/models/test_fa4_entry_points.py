@@ -248,8 +248,8 @@ def test_fa4_sm100_sliding_optimizations_gate_hooks_and_kill_switch(monkeypatch)
     fake_utils = types.ModuleType("flash_attn.cute.utils")
     fake_utils._get_use_clc_scheduler_default = lambda: False
 
-    def orig_heuristic(num_sms, batch_size, local=False):
-        return False
+    def orig_heuristic(num_sms, batch_size, num_head=64, num_head_kv=8, causal=True, local=False):
+        return batch_size >= 12
 
     fake_iface = types.ModuleType("flash_attn.cute.interface")
     fake_iface._bwd_pack_gqa_heuristic = orig_heuristic
@@ -277,8 +277,9 @@ def test_fa4_sm100_sliding_optimizations_gate_hooks_and_kill_switch(monkeypatch)
     monkeypatch.setattr(backend_setup, "is_datacenter_blackwell_gpu", lambda: True)
     assert install_fa4_sm100_sliding_optimizations() is True
     assert install_fa4_sm100_sliding_optimizations() is True
-    assert fake_iface._bwd_pack_gqa_heuristic(148, 1, local=True) is True
-    assert fake_iface._bwd_pack_gqa_heuristic(148, 1, local=False) is False
+    assert fake_iface._bwd_pack_gqa_heuristic(148, 1, 64, 8, causal=True, local=True) is True
+    assert fake_iface._bwd_pack_gqa_heuristic(148, 12, 64, 8, causal=True, local=False) is False
+    assert fake_iface._bwd_pack_gqa_heuristic(148, 12, 16, 8, causal=True, local=False) is True
     assert fake_utils._get_use_clc_scheduler_default() is True
 
     monkeypatch.setenv("FA_CLC", "0")
@@ -286,7 +287,8 @@ def test_fa4_sm100_sliding_optimizations_gate_hooks_and_kill_switch(monkeypatch)
     monkeypatch.delenv("FA_CLC", raising=False)
 
     monkeypatch.setenv("HALO_SM100_FA4_SLIDING_OPT", "0")
-    assert fake_iface._bwd_pack_gqa_heuristic(148, 1, local=True) is False
+    assert fake_iface._bwd_pack_gqa_heuristic(148, 1, 64, 8, causal=True, local=True) is False
+    assert fake_iface._bwd_pack_gqa_heuristic(148, 12, 64, 8, causal=True, local=False) is True
     assert fake_utils._get_use_clc_scheduler_default() is False
 
 

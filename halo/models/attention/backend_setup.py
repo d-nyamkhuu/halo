@@ -166,16 +166,28 @@ def install_fa4_sm100_sliding_optimizations() -> bool:
             params = list(inspect.signature(orig_heuristic).parameters)
             if "local" in params:
                 local_idx = params.index("local")
+                causal_idx = params.index("causal") if "causal" in params else None
+                nh_idx = params.index("num_head") if "num_head" in params else None
+                nkv_idx = params.index("num_head_kv") if "num_head_kv" in params else None
+
+                def _arg(name: str, idx: int | None, args: tuple, kwargs: dict, default):
+                    if name in kwargs:
+                        return kwargs[name]
+                    if idx is not None and len(args) > idx:
+                        return args[idx]
+                    return default
 
                 def _window_aware_bwd_pack_gqa_heuristic(*args, **kwargs) -> bool:
                     if sm100_fa4_sliding_opt_enabled():
-                        is_local = (
-                            kwargs["local"]
-                            if "local" in kwargs
-                            else (args[local_idx] if len(args) > local_idx else False)
-                        )
-                        if is_local:
+                        if _arg("local", local_idx, args, kwargs, False):
                             return True
+                        # High-ratio full-causal GQA (>=8:1, e.g. GPT-OSS 64/8) serializes the causal tail
+                        # when packed (+0.50 ms/layer on 4096x12 B300); keep full-causal high-ratio GQA unpacked.
+                        is_causal = _arg("causal", causal_idx, args, kwargs, False)
+                        num_head = _arg("num_head", nh_idx, args, kwargs, 0)
+                        num_head_kv = _arg("num_head_kv", nkv_idx, args, kwargs, 0)
+                        if is_causal and num_head_kv > 0 and (num_head // num_head_kv) >= 8:
+                            return False
                     return orig_heuristic(*args, **kwargs)
 
                 _window_aware_bwd_pack_gqa_heuristic._halo_local_bwd_pack_gqa = True
