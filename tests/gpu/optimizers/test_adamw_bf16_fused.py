@@ -147,6 +147,75 @@ def test_step_matches_per_parameter_optimizer():
     assert all(moved), f"a param never moved, so its equality proves nothing: {moved}"
 
 
+def test_cached_steady_steps_match_per_parameter_optimizer():
+    """Production cache-hit path: stable grads reallocated every step, skip armed and grad_scale deferred on every
+    step (including one skipped step + rollback), decay and no-decay groups, mixed BF16/FP32, and a >=128-tensor
+    hybrid/multi-tensor batch must hit the cached launch table and match the per-parameter oracle bit for bit."""
+    steady_shapes = (
+        *_SHAPES,
+        *(((64,), torch.bfloat16, torch.bfloat16, i % 2) for i in range(132)),
+        ((512, 1024), torch.bfloat16, torch.bfloat16, 0),
+    )
+
+    def _build_pair():
+        gen = torch.Generator().manual_seed(17)
+        named = []
+        for i, (shape, dtype, grad_dtype, _) in enumerate(steady_shapes):
+            p = nn.Parameter((torch.randn(shape, generator=gen) * 0.02).to(device="cuda", dtype=dtype))
+            p.grad_dtype = grad_dtype
+            named.append((f"s{i}", p))
+        members = [
+            [(n, p) for (n, p), (*_, g) in zip(named, steady_shapes, strict=True) if g == group] for group in (0, 1)
+        ]
+        groups = [
+            {"params": [p for _, p in members[0]], "param_names": [n for n, _ in members[0]], "weight_decay": 0.1},
+            {
+                "params": [p for _, p in members[1]],
+                "param_names": [n for n, _ in members[1]],
+                "weight_decay": 0.0,
+                "lr": 3e-3,
+            },
+        ]
+        return named, groups
+
+    named_f, groups_f = _build_pair()
+    named_o, groups_o = _build_pair()
+    initial = [p.detach().clone() for _, p in named_f]
+    fused = AdamWBF16(groups_f, lr=1e-2)
+    oracle = PerParameterAdamWBF16(groups_o, lr=1e-2)
+    params_f, params_o = [p for _, p in named_f], [p for _, p in named_o]
+    cache_obj = None
+    held_grads = []
+    for step in range(1, 7):
+        lr0 = 1e-2 * (0.9**step)
+        lr1 = 3e-3 * (0.85**step)
+        fused.param_groups[0]["lr"] = oracle.param_groups[0]["lr"] = lr0
+        fused.param_groups[1]["lr"] = oracle.param_groups[1]["lr"] = lr1
+        grads = _grads_for(params_f, 200 + step)
+        held_grads.append(grads)  # Force fresh grad allocations every step.
+        for pf, po, grad in zip(params_f, params_o, grads, strict=True):
+            pf.grad = grad.clone()
+            po.grad = grad.clone()
+        skipped = step == 4
+        scale = torch.tensor(0.35 + 0.05 * step, device="cuda")
+        fused.defer_grad_scale(scale)
+        fused.skip_next_step_if(torch.tensor(skipped, device="cuda"))
+        fused.step()
+        fused.settle_step(skipped=skipped)
+        if step == 1:
+            assert fused._launch_cache is not None, "step 1 did not populate _launch_cache"
+            cache_obj = fused._launch_cache
+        else:
+            assert fused._launch_cache is cache_obj, f"step {step} missed _launch_cache (cache_obj changed)"
+        if not skipped:
+            oracle.defer_grad_scale(scale)
+            oracle.step()
+        found = _state_mismatches(fused, oracle, params_f, params_o, f"steady step {step}")
+        assert not found, found[:10]
+    moved = [not torch.equal(p.detach(), p0) for p, p0 in zip(params_f, initial, strict=True) if p.numel()]
+    assert all(moved), f"a param never moved: {moved}"
+
+
 class _Shards(nn.Module):
     def __init__(self):
         super().__init__()
@@ -337,6 +406,11 @@ def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     record_check(checks, "fused_kernel_matches_per_parameter_kernel", test_fused_kernel_matches_per_parameter_kernel)
     record_check(checks, "step_matches_per_parameter_optimizer", test_step_matches_per_parameter_optimizer)
+    record_check(
+        checks,
+        "cached_steady_steps_match_per_parameter_optimizer",
+        test_cached_steady_steps_match_per_parameter_optimizer,
+    )
     record_check(checks, "fsdp2_shards_match", test_fsdp2_shards_match)
     record_check(checks, "resumed_state_matches", test_resumed_state_matches)
     record_check(checks, "device_skip_is_exact", test_device_skip_is_exact)

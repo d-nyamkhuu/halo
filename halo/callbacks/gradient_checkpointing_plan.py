@@ -7,6 +7,7 @@ import functools
 import json
 import logging
 import os
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 
@@ -28,8 +29,8 @@ from halo.models.gradient_checkpointing_plan import (
     PlanContext,
     StepMemory,
     apply_checkpointing_policy,
-    auto_gc_fractional_enabled,
     auto_gc_fractional_setting,
+    auto_gc_per_layer_enabled,
     auto_gc_plan_enabled,
     candidate_policies,
     fingerprint_mismatches,
@@ -38,8 +39,7 @@ from halo.models.gradient_checkpointing_plan import (
     recompute_floor_index,
     refusal_reasons,
     reject_unplannable_run,
-    resolve_fractional_unchecked_layers,
-    resolve_policy,
+    resolve_plan_policy,
 )
 from halo.models.introspection.loops import is_looped, layer_passes
 from halo.runtime.consensus import (
@@ -102,12 +102,21 @@ class StepMemoryProbe:
         self._recompute: list[int] = []
         self._layer_input = 0
         self._in_backward_recompute = False
-        self._checkpoint_funcs = {layer: layer._gradient_checkpointing_func for layer in plan_layers(model)}
-        for layer, checkpoint in self._checkpoint_funcs.items():
-            layer._gradient_checkpointing_func = self._measuring(checkpoint)
+        layers = plan_layers(model)
+        self._layer_recompute_best: list[int] = [0] * len(layers)
+        self._layer_recompute_cur: list[int] = [0] * len(layers)
+        self._checkpoint_funcs = {layer: layer._gradient_checkpointing_func for layer in layers}
+        for idx, (layer, checkpoint) in enumerate(self._checkpoint_funcs.items()):
+            layer._gradient_checkpointing_func = self._measuring(checkpoint, idx)
         self._early_stop = torch.utils.checkpoint.set_checkpoint_early_stop(False)
         self._early_stop.__enter__()
         reader.reset_peak()
+
+    def _commit_microbatch(self) -> None:
+        for idx, cur in enumerate(self._layer_recompute_cur):
+            if cur > self._layer_recompute_best[idx]:
+                self._layer_recompute_best[idx] = cur
+            self._layer_recompute_cur[idx] = 0
 
     def mark_backward_end(self) -> None:
         """Take the peak of the step's forwards and backwards, before the optimizer step allocates its own."""
@@ -119,9 +128,11 @@ class StepMemoryProbe:
         for layer, checkpoint in self._checkpoint_funcs.items():
             layer._gradient_checkpointing_func = checkpoint
         self._early_stop.__exit__(None, None, None)
+        self._commit_microbatch()
         if not self._recompute:
             return None
         peak = self._reader.peak()
+        per_layer = tuple(self._layer_recompute_best) if auto_gc_per_layer_enabled() else ()
         return StepMemory(
             peak=peak,
             head_phase_peak=self._head_phase_peak,
@@ -130,20 +141,23 @@ class StepMemoryProbe:
             layer_input_bytes=self._layer_input,
             reserved_peak=self._reader.reserved_peak(),
             non_torch_bytes=self._reader.non_torch(),
+            layer_recompute_bytes_per_layer=per_layer,
         )
 
-    def _measuring(self, checkpoint: Callable) -> Callable:
+    def _measuring(self, checkpoint: Callable, layer_index: int) -> Callable:
         """``functools.wraps`` keeps the scoped marker and the ``__wrapped__`` chain to the installed ``partial``."""
 
         @functools.wraps(checkpoint)
         def measuring(function: Callable, *args, **kwargs):
-            return checkpoint(functools.partial(self._measure, function), *args, **kwargs)
+            return checkpoint(functools.partial(self._measure_layer, layer_index, function), *args, **kwargs)
 
         return measuring
 
-    def _measure(self, function: Callable, *args, **kwargs):
+    def _measure_layer(self, layer_index: int, function: Callable, *args, **kwargs):
         if not in_backward_pass():
-            self._in_backward_recompute = False
+            if self._in_backward_recompute:
+                self._commit_microbatch()
+                self._in_backward_recompute = False
             if args and isinstance(args[0], torch.Tensor):
                 self._layer_input = min(args[0].numel() * args[0].element_size(), args[0].untyped_storage().nbytes())
             return function(*args, **kwargs)
@@ -152,7 +166,9 @@ class StepMemoryProbe:
             self._in_backward_recompute = True
         start = self._reader.allocated()
         output = function(*args, **kwargs)
-        self._recompute.append(self._reader.allocated() - start)
+        delta = self._reader.allocated() - start
+        self._recompute.append(delta)
+        self._layer_recompute_cur[layer_index] += max(0, delta)
         return output
 
 
@@ -161,7 +177,7 @@ def step_memory_across_ranks(local: StepMemory) -> StepMemory:
     with the input and grows with the peaks and recompute bytes, and the budget shrinks with non-torch bytes and the
     reserved ratio. The ratio is each rank's own; the world's reserved peak is the world peak at the largest."""
     ratio = -(-local.reserved_peak * RESERVED_RATIO_SCALE // max(local.peak, 1))
-    peak, head, backward, recompute, neg_input, world_ratio, non_torch = rank_max(
+    reduced = rank_max(
         [
             local.peak,
             local.head_phase_peak,
@@ -170,10 +186,21 @@ def step_memory_across_ranks(local: StepMemory) -> StepMemory:
             -local.layer_input_bytes,
             ratio,
             local.non_torch_bytes,
+            *local.layer_recompute_bytes_per_layer,
         ]
     )
+    peak, head, backward, recompute, neg_input, world_ratio, non_torch = reduced[:7]
     reserved = -(-peak * world_ratio // RESERVED_RATIO_SCALE)
-    return StepMemory(peak, head, backward, recompute, -neg_input, reserved, non_torch)
+    return StepMemory(
+        peak,
+        head,
+        backward,
+        recompute,
+        -neg_input,
+        reserved,
+        non_torch,
+        layer_recompute_bytes_per_layer=tuple(reduced[7:]),
+    )
 
 
 def agree_plan(plan: GradientCheckpointingPlan) -> None:
@@ -234,6 +261,18 @@ def restore_recompute_floor(output_dir: str, fingerprint: dict, num_layers: int)
     return world_floor
 
 
+def _layer_is_moe(layer: torch.nn.Module) -> bool:
+    """Whether ``layer`` contains a routed MoE block (subject to EP routing skew)."""
+    if getattr(layer, "block_type", None) == "moe":
+        return True
+    from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP  # noqa: PLC0415 — lazy EP roster import
+    from halo.distributed.expert_parallel.moe_layer.layer import (  # noqa: PLC0415 — lazy EP base import
+        EPMoELayerBase,
+    )
+
+    return any(isinstance(m, EPMoELayerBase) or type(m).__name__ in MOE_LAYER_MAP for m in layer.modules())
+
+
 def build_plan_context(
     training_config,
     model,
@@ -245,8 +284,9 @@ def build_plan_context(
 ) -> PlanContext:
     """The refusal facts of this run, ``packed_rows`` and ``multimodal_rows`` as its collator builds them."""
     gc_kwargs = training_config.gradient_checkpointing_kwargs or {}
+    layers = plan_layers(model)
     return PlanContext(
-        num_layers=len(plan_layers(model)),
+        num_layers=len(layers),
         gradient_checkpointing=bool(training_config.gradient_checkpointing),
         every_n_layers_configured="every_n_layers" in gc_kwargs,
         offload=bool(gc_kwargs.get("offload", False)),
@@ -259,6 +299,7 @@ def build_plan_context(
         ep_group_size=parallelism_config.ep_group_size,
         looped_layers=is_looped(model.config),
         layer_passes=layer_passes(model.config),
+        layer_is_moe=tuple(_layer_is_moe(layer) for layer in layers),
     )
 
 
@@ -331,18 +372,15 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         )
         world = step_memory_across_ranks(reading)
         budget = plan_budget_bytes(world, self.total_device_bytes, self.context.ep_group_size)
-        every_n, predicted = resolve_policy(
-            world, self.context.num_layers, budget, self.floor_index, self.context.layer_passes
+        every_n, unchecked_layers, predicted = resolve_plan_policy(
+            world,
+            self.context.num_layers,
+            budget,
+            floor_index=self.floor_index,
+            layer_passes=self.context.layer_passes,
+            layer_is_moe=self.context.layer_is_moe,
+            ep_group_size=self.context.ep_group_size,
         )
-        unchecked_layers: tuple[int, ...] = ()
-        # Fractional GC packs unchecked layers right up to the 75% EP budget; validated at EP <= 2 only
-        # (EP4/EP8 dropless skew is unmeasured, so default off for ep_group_size > 2 unless opted in).
-        if every_n == 1 and self.floor_index == 0 and auto_gc_fractional_enabled(self.context.ep_group_size):
-            unchecked_layers, frac_predicted = resolve_fractional_unchecked_layers(
-                world, self.context.num_layers, budget, self.context.layer_passes
-            )
-            if unchecked_layers:
-                predicted = frac_predicted
         self.plan = GradientCheckpointingPlan(
             every_n_layers=every_n,
             fingerprint=self.context.fingerprint,
@@ -351,11 +389,21 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         agree_plan(self.plan)
         apply_checkpointing_policy(model, every_n, unchecked_layers=unchecked_layers)
         save_gradient_checkpointing_plan(args.output_dir, self.plan)
+        layers = plan_layers(model)
+        unchecked_idx = [i for i, layer in enumerate(layers) if not layer.gradient_checkpointing]
+        moe_total = sum(self.context.layer_is_moe)
+        moe_unchecked = sum(
+            1 for i in unchecked_idx if i < len(self.context.layer_is_moe) and self.context.layer_is_moe[i]
+        )
+        per_layer_on = auto_gc_per_layer_enabled()
         report_backend(
             "gc_plan",
             "fractional" if unchecked_layers else f"every_{every_n}",
             fractional="on" if unchecked_layers else "off",
+            per_layer="on" if per_layer_on else "off",
             unchecked=len(unchecked_layers) if unchecked_layers else None,
+            moe_layers=moe_total,
+            moe_unchecked=moe_unchecked,
         )
         if is_global_main_process():
             gib = 2**30
@@ -367,8 +415,15 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             frac = (
                 f", fractional unchecked={len(unchecked_layers)}/{self.context.num_layers}" if unchecked_layers else ""
             )
+            by_type_counts = Counter(
+                str(getattr(layers[i], "block_type", None))
+                for i in unchecked_idx
+                if getattr(layers[i], "block_type", None) is not None
+            )
+            by_type_str = f", unchecked_by_type={dict(sorted(by_type_counts.items()))}" if by_type_counts else ""
             logger.info(
-                f"Checkpointing plan at step {state.global_step}: every_n_layers={every_n} (0 = off{floor}{frac}), "
+                f"Checkpointing plan at step {state.global_step}: every_n_layers={every_n} (0 = off{floor}{frac}, "
+                f"per_layer={'on' if per_layer_on else 'off'}, moe={moe_unchecked}/{moe_total}{by_type_str}), "
                 f"predicted peak {predicted / gib:.2f} GiB allocated against a {budget / gib:.2f} GiB budget (fully "
                 f"checkpointed: peak {world.peak / gib:.2f} GiB, reserved {world.reserved_peak / gib:.2f} GiB, one "
                 f"layer's activations {world.layer_recompute_bytes / gib:.3f} GiB)."
@@ -452,10 +507,11 @@ def maybe_build_auto_gradient_checkpointing_plan_callback(
     reject_divergent_settings(
         {
             "HALO_AUTO_GC_PLAN": plan_enabled,
+            "HALO_AUTO_GC_PER_LAYER": auto_gc_per_layer_enabled(),
             "HALO_AUTO_GC_FRACTIONAL": auto_gc_fractional_setting(),
         },
         "The auto gradient-checkpointing plan's environment",
-        "Every rank must agree on HALO_AUTO_GC_PLAN and HALO_AUTO_GC_FRACTIONAL before planning.",
+        "Every rank must agree on HALO_AUTO_GC_PLAN, HALO_AUTO_GC_PER_LAYER and HALO_AUTO_GC_FRACTIONAL before planning.",
     )
     if not plan_enabled or not torch.cuda.is_available():
         return None
