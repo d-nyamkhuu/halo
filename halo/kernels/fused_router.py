@@ -12,8 +12,17 @@ import triton.language as tl
 from halo.env import env_flag
 from halo.log import report_backend
 
+try:
+    from halo.kernels.triton_fast_launch import launch_triton_fast
+except ImportError:
+
+    def launch_triton_fast(jit_fn, grid, _cache_key, args, *, device_index, kwargs=None):
+        jit_fn[grid](*args, **(kwargs or {}))
+
+
 _MAX_FUSED_EXPERTS = 256
 _MAX_FUSED_TOPK = 16
+_WARP_KWARGS = {2: {"num_warps": 2}, 4: {"num_warps": 4}}
 
 
 def _report_router_backend(choice: str) -> None:
@@ -274,25 +283,32 @@ class _FusedSigmoidTopKRouter(torch.autograd.Function):
         bias_c = bias.contiguous() if bias is not None else logits_c
         num_warps = 2 if e_pad <= 128 else 4
         if n_rows > 0:
-            _fused_sigmoid_topk_fwd_kernel[(n_rows,)](
-                logits_c,
-                bias_c,
-                indices,
-                weights,
-                sel_scores,
-                n_rows,
-                logits_c.stride(0),
-                float(scale),
-                float(norm_eps),
-                NUM_EXPERTS=num_experts,
-                E_PAD=e_pad,
-                TOP_K=top_k,
-                K_PAD=k_pad,
-                N_GROUP=n_group,
-                TOPK_GROUP=topk_group,
-                HAS_BIAS=bias is not None,
-                NORM_TOPK=norm_topk_prob,
-                num_warps=num_warps,
+            has_bias = bias is not None
+            launch_triton_fast(
+                _fused_sigmoid_topk_fwd_kernel,
+                (n_rows,),
+                (logits_c.dtype, bias_c.dtype, num_experts, top_k, n_group, topk_group, has_bias, norm_topk_prob),
+                (
+                    logits_c,
+                    bias_c,
+                    indices,
+                    weights,
+                    sel_scores,
+                    n_rows,
+                    logits_c.stride(0),
+                    float(scale),
+                    float(norm_eps),
+                    num_experts,
+                    e_pad,
+                    top_k,
+                    k_pad,
+                    n_group,
+                    topk_group,
+                    has_bias,
+                    norm_topk_prob,
+                ),
+                device_index=logits_c.device.index,
+                kwargs=_WARP_KWARGS[num_warps],
             )
         ctx.save_for_backward(sel_scores, indices)
         ctx.num_experts = num_experts
@@ -318,21 +334,27 @@ class _FusedSigmoidTopKRouter(torch.autograd.Function):
         grad_logits = torch.empty((n_rows, num_experts), dtype=ctx.logits_dtype, device=sel_scores.device)
         num_warps = 2 if e_pad <= 128 else 4
         if n_rows > 0:
-            _fused_sigmoid_topk_bwd_kernel[(n_rows,)](
-                gw_c,
-                sel_scores,
-                indices,
-                grad_logits,
-                n_rows,
-                gw_c.stride(0),
-                ctx.scale,
-                ctx.norm_eps,
-                NUM_EXPERTS=num_experts,
-                E_PAD=e_pad,
-                TOP_K=ctx.top_k,
-                K_PAD=k_pad,
-                NORM_TOPK=ctx.norm_topk_prob,
-                num_warps=num_warps,
+            launch_triton_fast(
+                _fused_sigmoid_topk_bwd_kernel,
+                (n_rows,),
+                (gw_c.dtype, ctx.logits_dtype, num_experts, ctx.top_k, ctx.norm_topk_prob),
+                (
+                    gw_c,
+                    sel_scores,
+                    indices,
+                    grad_logits,
+                    n_rows,
+                    gw_c.stride(0),
+                    ctx.scale,
+                    ctx.norm_eps,
+                    num_experts,
+                    e_pad,
+                    ctx.top_k,
+                    k_pad,
+                    ctx.norm_topk_prob,
+                ),
+                device_index=gw_c.device.index,
+                kwargs=_WARP_KWARGS[num_warps],
             )
         return grad_logits, None, None, None, None, None, None, None
 
@@ -348,17 +370,13 @@ class _FusedSoftmaxTopKRouter(torch.autograd.Function):
         weights = torch.empty((n_rows, top_k), dtype=torch.float32, device=logits.device)
         num_warps = 2 if e_pad <= 128 else 4
         if n_rows > 0:
-            _fused_softmax_topk_fwd_kernel[(n_rows,)](
-                logits_c,
-                indices,
-                weights,
-                n_rows,
-                logits_c.stride(0),
-                NUM_EXPERTS=num_experts,
-                E_PAD=e_pad,
-                TOP_K=top_k,
-                K_PAD=k_pad,
-                num_warps=num_warps,
+            launch_triton_fast(
+                _fused_softmax_topk_fwd_kernel,
+                (n_rows,),
+                (logits_c.dtype, num_experts, top_k),
+                (logits_c, indices, weights, n_rows, logits_c.stride(0), num_experts, e_pad, top_k, k_pad),
+                device_index=logits_c.device.index,
+                kwargs=_WARP_KWARGS[num_warps],
             )
         ctx.save_for_backward(weights, indices)
         ctx.num_experts = num_experts
@@ -381,18 +399,13 @@ class _FusedSoftmaxTopKRouter(torch.autograd.Function):
         grad_logits = torch.empty((n_rows, num_experts), dtype=ctx.logits_dtype, device=weights.device)
         num_warps = 2 if e_pad <= 128 else 4
         if n_rows > 0:
-            _fused_softmax_topk_bwd_kernel[(n_rows,)](
-                gw_c,
-                weights,
-                indices,
-                grad_logits,
-                n_rows,
-                gw_c.stride(0),
-                NUM_EXPERTS=num_experts,
-                E_PAD=e_pad,
-                TOP_K=ctx.top_k,
-                K_PAD=k_pad,
-                num_warps=num_warps,
+            launch_triton_fast(
+                _fused_softmax_topk_bwd_kernel,
+                (n_rows,),
+                (gw_c.dtype, ctx.logits_dtype, num_experts, ctx.top_k),
+                (gw_c, weights, indices, grad_logits, n_rows, gw_c.stride(0), num_experts, e_pad, ctx.top_k, k_pad),
+                device_index=gw_c.device.index,
+                kwargs=_WARP_KWARGS[num_warps],
             )
         return grad_logits, None
 
