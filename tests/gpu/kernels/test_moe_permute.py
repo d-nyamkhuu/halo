@@ -9,6 +9,7 @@ import torch
 
 from halo.kernels import moe_permute
 from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map, gather_reduce_rows
+from halo.kernels.triton_fast_launch import clear_triton_fast_launch_cache
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err, max_abs_rel_err
 
@@ -83,6 +84,7 @@ def test_one_backward_compile_serves_every_gradient_row_stride():
         MoEWeightedUnpermute.apply(expert_out, weights, token_idx, inv_map).backward(grad)
 
     kernel.device_caches.clear()
+    clear_triton_fast_launch_cache()
     run(360)
     warm = len(kernel.device_caches[torch.cuda.current_device()][0])
     for row_stride in (384, 361, 3072):
@@ -164,6 +166,7 @@ def test_one_compile_serves_every_row_count():
         MoEWeightedUnpermute.apply(expert_out, weights, token_idx, inv_map)
 
     kernel.device_caches.clear()  # Start from an empty cache, whatever earlier checks compiled.
+    clear_triton_fast_launch_cache()
     run(8)
     warm = len(kernel.device_caches[torch.cuda.current_device()][0])
     for n_tokens in (1, 3, 17, 24, 513):
