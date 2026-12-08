@@ -3,6 +3,9 @@ reduce through ``inv_map`` in fp32 instead of the bf16 CAS-loop ``index_add_`` t
 
 from __future__ import annotations
 
+import functools
+from typing import Any
+
 import torch
 import triton
 import triton.language as tl
@@ -40,6 +43,84 @@ _BIAS_SPLIT_R_CAP = 32
 def fused_unpermute_bias_bwd_enabled() -> bool:
     """Resolved ``HALO_FUSED_UNPERMUTE_BIAS_BWD`` flag (controls multi-row unpermute backward and fused bias bwd)."""
     return env_flag("HALO_FUSED_UNPERMUTE_BIAS_BWD", default=True)
+
+
+def unpermute_bwd_balanced_enabled() -> bool:
+    """Resolved ``HALO_UNPERMUTE_BWD_BALANCED`` flag (skew-balanced uniform row-tiled unpermute backward)."""
+    return env_flag("HALO_UNPERMUTE_BWD_BALANCED", default=True)
+
+
+_BALANCED_MIN_ROWS = 32
+_BALANCED_SM_MULT = 8
+_REDUCE_DBIAS_BLOCK_W = 256
+_REDUCE_DBIAS_KWARGS = {"num_warps": 4}
+_WARPS_KWARGS: dict[int, dict[str, int]] = {w: {"num_warps": w} for w in (2, 4, 8)}
+
+try:
+    from halo.kernels.triton_fast_launch import launch_triton_fast as _launch_balanced
+except ImportError:
+
+    def _launch_balanced(
+        jit_fn: Any,
+        grid: tuple[int, ...],
+        _cache_key: tuple[Any, ...],
+        args: tuple[Any, ...],
+        *,
+        device_index: int | None,
+        kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        """Fallback launcher when ``halo.kernels.triton_fast_launch`` is unavailable."""
+        del _cache_key, device_index
+        jit_fn[grid](*args, **(kwargs or {}))
+
+
+# Exact (major, minor) -> (block_h, num_warps, sm_mult, isolate_l2_col_waves) for balanced unpermute backward.
+_UNPERMUTE_BWD_BALANCED_CONFIGS: dict[tuple[int, int], tuple[int, int, int, bool]] = {
+    (9, 0): (1024, 4, 8, False),
+    (10, 0): (1024, 4, 8, False),
+    (10, 3): (1024, 4, 8, False),
+    (12, 0): (512, 4, 8, True),
+    (12, 1): (512, 4, 8, True),
+}
+_UNPERMUTE_BWD_BALANCED_FALLBACK = (512, 4, 8, False)
+
+
+def _unpermute_bwd_balanced_config(device: torch.device | None) -> tuple[int, int, int, bool]:
+    if device is None or device.type != "cuda":
+        return _UNPERMUTE_BWD_BALANCED_FALLBACK
+    return _UNPERMUTE_BWD_BALANCED_CONFIGS.get(_hardware.device_capability(device), _UNPERMUTE_BWD_BALANCED_FALLBACK)
+
+
+@functools.cache
+def _cached_device_l2_cache_bytes(device_index: int) -> int:
+    return int(getattr(torch.cuda.get_device_properties(device_index), "L2_cache_size", 0) or 0)
+
+
+def _device_l2_cache_bytes(device: torch.device | None) -> int:
+    if device is None or device.type != "cuda":
+        return 0
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    return _cached_device_l2_cache_bytes(idx)
+
+
+def balanced_row_tiling(
+    n_rows: int,
+    n_col_tiles: int,
+    device: torch.device | None,
+    *,
+    sm_mult: int = _BALANCED_SM_MULT,
+    min_rows: int = _BALANCED_MIN_ROWS,
+    per_col_tile: bool = False,
+) -> tuple[int, int]:
+    """Uniform row-tile count and chunk size derived from the device's SM count (0% expert-skew wave imbalance)."""
+    if n_rows <= 0:
+        return 0, 1
+    num_sms = _hardware.device_sm_count(device) if (device is not None and device.type == "cuda") else 128
+    target_tiles = (
+        max(1, sm_mult * num_sms) if per_col_tile else max(1, triton.cdiv(sm_mult * num_sms, max(1, n_col_tiles)))
+    )
+    chunk = max(min_rows, triton.cdiv(n_rows, target_tiles))
+    return triton.cdiv(n_rows, chunk), chunk
 
 
 def _max_bias_split_programs(device: torch.device | None) -> int:
@@ -228,6 +309,276 @@ def _weighted_unpermute_bwd_segmented_kernel(
     if NEED_BIAS_GRAD:
         slot = (split_idx * num_experts + expert).to(tl.int64)
         tl.store(dbias_part_ptr + slot * hidden + cols, db_acc, mask=col_mask)
+
+
+@triton.jit(do_not_specialize=["num_experts", "num_row_tiles", "chunk"])
+def _reduce_dbias_mid_tail_kernel(
+    db_part_ptr,
+    offs_ptr,
+    out_ptr,
+    num_experts,
+    width,
+    num_row_tiles,
+    chunk,
+    BLOCK_W: tl.constexpr,
+):
+    """Reduce deterministic uniform-row-tile bias partials ``[num_row_tiles + num_experts, width]`` into ``[E, width]``:
+    interior tiles ``[t_first, t_last)`` live at ``db_part[t]``, and each expert's unique tail tile lives at
+    ``db_part[num_row_tiles + e]``."""
+    e = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK_W + tl.max_contiguous(tl.arange(0, BLOCK_W), BLOCK_W)
+    col_mask = cols < width
+
+    begin = tl.load(offs_ptr + e - 1, mask=e > 0, other=0).to(tl.int64)
+    end = tl.load(offs_ptr + e).to(tl.int64)
+    acc = tl.zeros((BLOCK_W,), dtype=tl.float32)
+
+    if end > begin:
+        t_first = begin // chunk
+        t_last = (end - 1) // chunk
+        t = t_first
+        while t < t_last:
+            acc += tl.load(db_part_ptr + t * width + cols, mask=col_mask, other=0.0)
+            t += 1
+        acc += tl.load(db_part_ptr + (e.to(tl.int64) + num_row_tiles) * width + cols, mask=col_mask, other=0.0)
+
+    tl.store(out_ptr + e.to(tl.int64) * width + cols, acc.to(out_ptr.dtype.element_ty), mask=col_mask)
+
+
+def reduce_dbias_mid_tail(
+    db_part: torch.Tensor,
+    offs: torch.Tensor,
+    num_row_tiles: int,
+    chunk: int,
+    bias_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Fused deterministic reduction + cast for uniform row-tiled bias-gradient partials."""
+    num_experts = offs.numel()
+    width = db_part.shape[1]
+    out = torch.empty((num_experts, width), device=db_part.device, dtype=bias_dtype)
+    if num_experts > 0 and width > 0:
+        _launch_balanced(
+            _reduce_dbias_mid_tail_kernel,
+            (num_experts, triton.cdiv(width, _REDUCE_DBIAS_BLOCK_W)),
+            (db_part.dtype, offs.dtype, out.dtype, width),
+            (
+                db_part,
+                offs,
+                out,
+                num_experts,
+                width,
+                num_row_tiles,
+                chunk,
+                _REDUCE_DBIAS_BLOCK_W,
+            ),
+            device_index=db_part.device.index,
+            kwargs=_REDUCE_DBIAS_KWARGS,
+        )
+    return out
+
+
+@triton.jit(
+    do_not_specialize=[
+        "n_sorted",
+        "num_experts",
+        "num_row_tiles",
+        "chunk",
+        "col_tile_offset",
+        "grad_out_stride",
+        "weight_grad",
+    ]
+)
+def _weighted_unpermute_bwd_balanced_kernel(
+    grad_out_ptr,
+    expert_out_ptr,
+    weight_ptr,
+    bias_ptr,
+    offs_ptr,
+    token_idx_ptr,
+    grad_expert_ptr,
+    grad_weight_part_ptr,
+    dbias_part_ptr,
+    n_sorted,
+    num_experts,
+    hidden,
+    num_row_tiles,
+    chunk,
+    col_tile_offset,
+    grad_out_stride,
+    weight_grad,
+    HAS_BIAS: tl.constexpr,
+    SAME_BIAS_DTYPE: tl.constexpr,
+    NEED_BIAS_GRAD: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Skew-balanced uniform row-tiled unpermute backward + zero-atomic deterministic per-expert bias reduction.
+    Every CTA handles ``chunk`` sorted rows regardless of routing skew, binary-searches ``offs`` once, pins reused
+    ``grad_out`` in L2 (``evict_last``), and streams ``expert_out``/``grad_expert`` (``evict_first``)."""
+    tile_id = tl.program_id(0)
+    col_tile = tl.program_id(1) + col_tile_offset
+    cols = col_tile * BLOCK_H + tl.max_contiguous(tl.arange(0, BLOCK_H), BLOCK_H)
+    col_mask = cols < hidden
+
+    r_start = tile_id.to(tl.int64) * chunk
+    r_end = tl.minimum(r_start + chunk, n_sorted)
+    if r_start >= r_end:
+        return
+
+    lo = tl.zeros((), dtype=tl.int32)
+    hi = tl.zeros((), dtype=tl.int32) + (num_experts - 1)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if tl.load(offs_ptr + mid).to(tl.int64) <= r_start:
+            lo = mid + 1
+        else:
+            hi = mid
+    e = lo.to(tl.int64)
+
+    col_gw_base = col_tile.to(tl.int64) * n_sorted
+    r = r_start
+    while r < r_end:
+        seg_end = tl.load(offs_ptr + e).to(tl.int64)
+        while seg_end <= r:
+            e += 1
+            seg_end = tl.load(offs_ptr + e).to(tl.int64)
+        sub_end = tl.minimum(seg_end, r_end)
+
+        if HAS_BIAS:
+            b = tl.load(bias_ptr + e * hidden + cols, mask=col_mask, other=0.0, eviction_policy="evict_last")
+        db_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+
+        cur = r
+        while cur < sub_end:
+            token = tl.load(token_idx_ptr + cur).to(tl.int64)
+            w = tl.load(weight_ptr + cur).to(tl.float32)
+            grad = tl.load(
+                grad_out_ptr + token * grad_out_stride + cols,
+                mask=col_mask,
+                other=0.0,
+                eviction_policy="evict_last",
+            ).to(tl.float32)
+            ge = (grad * w).to(grad_expert_ptr.dtype.element_ty)
+            tl.store(grad_expert_ptr + cur * hidden + cols, ge, mask=col_mask, eviction_policy="evict_first")
+            if NEED_BIAS_GRAD:
+                db_acc += ge.to(tl.float32)
+            if weight_grad:
+                y_raw = tl.load(
+                    expert_out_ptr + cur * hidden + cols,
+                    mask=col_mask,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+                if HAS_BIAS:
+                    y = (y_raw + b).to(tl.float32) if SAME_BIAS_DTYPE else y_raw.to(tl.float32) + b.to(tl.float32)
+                else:
+                    y = y_raw.to(tl.float32)
+                tl.store(grad_weight_part_ptr + col_gw_base + cur, tl.sum(grad * y, axis=0))
+            cur += 1
+
+        if NEED_BIAS_GRAD:
+            slot = tl.where(seg_end <= r_end, e + num_row_tiles, tile_id.to(tl.int64))
+            tl.store(dbias_part_ptr + slot * hidden + cols, db_acc, mask=col_mask)
+
+        r = sub_end
+        e += 1
+
+
+def _run_balanced_unpermute_bwd(
+    grad_out: torch.Tensor,
+    expert_out: torch.Tensor | None,
+    weights: torch.Tensor,
+    bias: torch.Tensor | None,
+    offs: torch.Tensor,
+    sorted_token_idx: torch.Tensor,
+    grad_expert: torch.Tensor,
+    has_bias_bwd: bool,
+    weight_grad: bool,
+    bias_dtype: torch.dtype,
+) -> tuple[torch.Tensor | None, torch.Tensor]:
+    n_sorted, hidden = sorted_token_idx.shape[0], grad_out.shape[-1]
+    num_experts = offs.numel()
+    block_h, num_warps, sm_mult, isolate_l2 = _unpermute_bwd_balanced_config(grad_out.device)
+    n_col_tiles = triton.cdiv(hidden, block_h)
+    l2_bytes = _device_l2_cache_bytes(grad_out.device) if isolate_l2 else 0
+    grad_out_bytes = grad_out.shape[0] * hidden * grad_out.element_size()
+    one_col_bytes = grad_out.shape[0] * min(block_h, hidden) * grad_out.element_size()
+    use_l2_waves = (
+        isolate_l2 and l2_bytes > 0 and grad_out_bytes > l2_bytes and one_col_bytes <= l2_bytes and n_col_tiles > 1
+    )
+
+    num_row_tiles, chunk = balanced_row_tiling(
+        n_sorted,
+        n_col_tiles,
+        grad_out.device,
+        sm_mult=sm_mult,
+        min_rows=_BALANCED_MIN_ROWS,
+        per_col_tile=isolate_l2,
+    )
+    grad_w_part = torch.empty(
+        (n_col_tiles, n_sorted) if weight_grad else (n_col_tiles, 0),
+        device=grad_out.device,
+        dtype=torch.float32,
+    )
+    db_part = torch.empty((num_row_tiles + num_experts, hidden), device=grad_out.device, dtype=torch.float32)
+    exp_arg = expert_out if weight_grad else grad_expert
+    bias_arg = bias if has_bias_bwd else grad_expert
+    same_bias_dtype = has_bias_bwd and bias.dtype == expert_out.dtype
+    cache_key = (
+        grad_out.dtype,
+        exp_arg.dtype,
+        weights.dtype,
+        bias_arg.dtype,
+        offs.dtype,
+        sorted_token_idx.dtype,
+        hidden,
+        has_bias_bwd,
+        same_bias_dtype,
+        block_h,
+        num_warps,
+    )
+    launch_kwargs = _WARPS_KWARGS.get(num_warps) or {"num_warps": num_warps}
+    dev_idx = grad_out.device.index
+    grad_out_stride = grad_out.stride(0)
+    weight_grad_int = int(weight_grad)
+    col_waves = [(c, 1) for c in range(n_col_tiles)] if use_l2_waves else [(0, n_col_tiles)]
+    for col_off, col_w in col_waves:
+        _launch_balanced(
+            _weighted_unpermute_bwd_balanced_kernel,
+            (num_row_tiles, col_w),
+            cache_key,
+            (
+                grad_out,
+                exp_arg,
+                weights,
+                bias_arg,
+                offs,
+                sorted_token_idx,
+                grad_expert,
+                grad_w_part,
+                db_part,
+                n_sorted,
+                num_experts,
+                hidden,
+                num_row_tiles,
+                chunk,
+                col_off,
+                grad_out_stride,
+                weight_grad_int,
+                has_bias_bwd,
+                same_bias_dtype,
+                True,
+                block_h,
+            ),
+            device_index=dev_idx,
+            kwargs=launch_kwargs,
+        )
+    grad_weights = (
+        (grad_w_part.squeeze(0) if n_col_tiles == 1 else grad_w_part.sum(dim=0)).to(weights.dtype)
+        if weight_grad
+        else None
+    )
+    grad_bias = reduce_dbias_mid_tail(db_part, offs, num_row_tiles, chunk, bias_dtype)
+    return grad_weights, grad_bias
 
 
 def build_inv_map(sorted_token_idx: torch.Tensor, recv_N: int, width: int) -> torch.Tensor:
@@ -438,6 +789,20 @@ class MoEWeightedUnpermute(torch.autograd.Function):
             and grad_out.dtype != torch.float64
             and ctx.bias_dtype != torch.float64
         )
+        if use_fused_seg and n_sorted and offs.numel() > 0 and unpermute_bwd_balanced_enabled():
+            grad_weights, grad_bias = _run_balanced_unpermute_bwd(
+                grad_out,
+                expert_out,
+                weights,
+                bias,
+                offs,
+                sorted_token_idx,
+                grad_expert,
+                has_bias_bwd,
+                ctx.weight_grad,
+                ctx.bias_dtype,
+            )
+            return (grad_expert, grad_weights, None, None, grad_bias, None, None)[:n_inputs]
         if use_fused_seg and n_sorted:
             num_experts = offs.numel()
             split_r = _bias_split_r(num_experts, n_sorted, grad_out.device)
