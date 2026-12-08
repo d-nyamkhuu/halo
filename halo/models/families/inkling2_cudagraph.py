@@ -1,9 +1,7 @@
-"""Scoped whole-trunk CUDA graph capture for Inkling 2 / Inkling-2-Mini small-batch training.
+"""Scoped whole-trunk CUDA graph capture for small-batch Inkling 2 / Inkling-2-Mini training.
 
-Captures one forward and one backward CUDA graph over the full text decoder trunk (including looped passes and
-static-shape EP1 MoE blocks) when token count is within the small-batch threshold and no layer is gradient-checkpointed,
-eliminating per-step host dispatch and autograd-engine overhead while keeping large-batch rows eager with zero graph-pool
-memory."""
+Captures one forward and one backward graph over the text decoder trunk (including looped passes and EP1 MoE) when
+``B*S <= 4096`` and gradient checkpointing is off; large-batch rows stay eager with zero graph-pool memory."""
 
 from __future__ import annotations
 
@@ -38,6 +36,7 @@ _ALLOWED_KWARGS = frozenset(
         "input_ids",
         "attention_mask",
         "position_ids",
+        "cache",
         "past_key_values",
         "inputs_embeds",
         "use_cache",
@@ -338,17 +337,30 @@ def _capture_trunk(
         trainable_params
     )
 
+    use_mask_dict = getattr(model.config, "_attn_implementation", None) == "inkling2_relative_flex"
+
     def _call_upstream():
-        return upstream(
-            model,
-            input_ids=None,
-            attention_mask=static_attn_mask,
-            position_ids=static_pos_ids,
-            past_key_values=None,
-            inputs_embeds=static_embeds,
-            use_cache=False,
-            cache_position=static_cache_pos,
+        # Passing the 3-key mask dict bypasses transformers' create_*_mask host syncs (.all()) during capture.
+        mask_arg: Any = (
+            {
+                "full_attention": static_attn_mask,
+                "sliding_attention": static_attn_mask,
+                "linear_attention": static_attn_mask,
+            }
+            if use_mask_dict
+            else static_attn_mask
         )
+        call_kwargs: dict[str, Any] = {
+            "input_ids": None,
+            "attention_mask": mask_arg,
+            "position_ids": static_pos_ids,
+            "cache": None,
+            "inputs_embeds": static_embeds,
+            "use_cache": False,
+        }
+        if static_cache_pos is not None:
+            call_kwargs["cache_position"] = static_cache_pos
+        return upstream(model, **call_kwargs)
 
     capture_stream = torch.cuda.Stream(device=device)
     current_stream = torch.cuda.current_stream(device=device)
@@ -365,6 +377,7 @@ def _capture_trunk(
                 w_obj = _call_upstream()
             if (
                 not hasattr(w_obj, "last_hidden_state")
+                or getattr(w_obj, "cache", None) is not None
                 or getattr(w_obj, "past_key_values", None) is not None
                 or getattr(w_obj, "hidden_states", None) is not None
                 or getattr(w_obj, "attentions", None) is not None
@@ -455,7 +468,7 @@ def run_graphed_inkling2_text_model(
     inputs_embeds = kwargs.get("inputs_embeds")
     if (input_ids is None) == (inputs_embeds is None):
         return None
-    if kwargs.get("past_key_values") is not None or kwargs.get("use_cache"):
+    if kwargs.get("cache") is not None or kwargs.get("past_key_values") is not None or kwargs.get("use_cache"):
         return None
     if (
         kwargs.get("output_attentions")

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 import torch.nn as nn
 
@@ -149,3 +150,7 @@ def test_cpu_forward_falls_back_cleanly_and_stats_reset():
     assert not in_inkling2_graph_capture()
     assert get_inkling2_cuda_graph_stats(model) == {"capture_count": 0, "replay_count": 0, "shape_changes": 0}
     clear_inkling2_cuda_graphs(model)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

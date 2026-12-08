@@ -1,10 +1,8 @@
 #!/usr/bin/env python
-"""GPU parity and lifecycle test for Inkling 2 / Inkling-2-Mini scoped CUDA graphs:
-- multi-step LoRA training parity (graph vs eager) with packed multi-doc position_ids, EP1 QuACK MoE, and Triton rel-attn;
-- gradient accumulation (2 microbatches) and zero_grad(set_to_none=False) non-aliasing parity;
-- padded 2D attention_mask parity;
-- gradient checkpointing transition (GC=True eager -> GC=False captured once, zero re-capture on replay);
-- small-batch token threshold gate and HALO_INKLING2_CUDA_GRAPHS=0 kill-switch."""
+"""GPU parity and lifecycle test for Inkling 2 / Inkling-2-Mini scoped CUDA graphs.
+
+Checks multi-step packed LoRA training parity (graph vs eager), 2-microbatch grad accumulation with
+``zero_grad(set_to_none=False)``, padded 2D ``attention_mask`` parity, GC transition, and the kill-switch."""
 
 from __future__ import annotations
 

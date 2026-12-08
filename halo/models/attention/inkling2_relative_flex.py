@@ -22,7 +22,6 @@ from halo.kernels.inkling2_relative_attention import (
     warm_inkling2_relative_triton_kernels,
 )
 from halo.log import report_backend
-from halo.models.families.inkling2_cudagraph import in_inkling2_graph_capture
 
 logger = logging.getLogger(__name__)
 
@@ -172,12 +171,8 @@ def _relative_score_mod(position_bias: torch.Tensor):
 def inkling2_relative_flex_mask(batch_size: int, q_length: int, kv_length: int, **kwargs) -> torch.Tensor | None:
     """The 2D padding mask the kernel reads on a full-sequence forward, as a varlen flash kernel takes it (the documents
     come off ``position_ids``); the eager mask on a KV-cache decode step, which the eager attention runs."""
-    if q_length == kv_length:
-        attn_mask = kwargs.get("attention_mask")
-        if isinstance(attn_mask, torch.Tensor) and attn_mask.ndim == 2 and in_inkling2_graph_capture():
-            return attn_mask
-        return flash_attention_mask(batch_size=batch_size, q_length=q_length, kv_length=kv_length, **kwargs)
-    return eager_mask(batch_size=batch_size, q_length=q_length, kv_length=kv_length, **kwargs)
+    mask = flash_attention_mask if q_length == kv_length else eager_mask
+    return mask(batch_size=batch_size, q_length=q_length, kv_length=kv_length, **kwargs)
 
 
 def inkling2_relative_flex_attention(
