@@ -67,6 +67,10 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_ADAMW_HYBRID_BATCH": _resolve_owner_flag(
             adamw_bf16, "adamw_hybrid_batch_enabled", "HALO_ADAMW_HYBRID_BATCH", True
         ),
+        "HALO_ADAMW_MAX_REGISTERS": adamw_bf16.adamw_max_registers_override(),
+        "HALO_ADAMW_CACHE_TABLES": _resolve_owner_flag(
+            adamw_bf16, "adamw_cache_tables_enabled", "HALO_ADAMW_CACHE_TABLES", True
+        ),
         "HALO_AUTO_GC_PLAN": auto_gc_plan_enabled(),
         "HALO_AUTO_GC_FRACTIONAL": auto_gc_fractional_setting(),
         "HALO_MANUAL_GC": manual_gc_enabled(),
