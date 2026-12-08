@@ -68,7 +68,7 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
             or not self._stores_fused_glu
             or (self._expert_adapters_enabled and bool(self._expert_lora_attrs))
             or (self.lowp is not None and self.lowp.enabled)
-            or self.ep_config.experts_fsdp_managed
+            or (self.ep_config.experts_fsdp_managed and self.ep_config.stage_world_size > 1)
             or output_dtype != torch.bfloat16
         ):
             return False
