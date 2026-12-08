@@ -16,6 +16,8 @@ def test_short_convolution_validates_shapes() -> None:
         short_convolution(x, torch.zeros(16, 4), torch.zeros(8))
     with pytest.raises(ValueError, match="one position per input token"):
         short_convolution(x, torch.zeros(16, 4), limits=torch.zeros(2, dtype=torch.int32))
+    with pytest.raises(ValueError, match="residual_add shape"):
+        short_convolution(x, torch.zeros(16, 4), residual_add=torch.zeros(1, 4, 8))
 
 
 if __name__ == "__main__":

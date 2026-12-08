@@ -107,10 +107,90 @@ def _can_use_fused_lora(
 
 
 def _mm_to_weight_dtype(lhs: torch.Tensor, rhs: torch.Tensor, weight_dtype: torch.dtype) -> torch.Tensor:
-    if weight_dtype == torch.float32 and lhs.dtype in (torch.bfloat16, torch.float16):
+    if weight_dtype == torch.float32 and lhs.dtype in (torch.bfloat16, torch.float16) and lhs.is_cuda:
         return torch.mm(lhs, rhs, out_dtype=torch.float32)
     out = torch.mm(lhs, rhs)
     return out if out.dtype == weight_dtype else out.to(weight_dtype)
+
+
+class _FusedLoraLinear(torch.autograd.Function):
+    """Single-node ``x @ base.T + scaling * (x @ A.T @ B.T)`` for frozen no-bias base linears without active dropout.
+
+    Folds ``grad_x_base + scaling * grad_x_lora`` into a single ``addmm_`` epilogue while keeping fast beta-zero
+    cuBLAS ``mm`` kernels for ``grad_h``, ``grad_a_w``, and ``grad_b_w``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        base_weight: torch.Tensor,
+        a_weight: torch.Tensor,
+        b_weight: torch.Tensor,
+        scaling: float,
+    ) -> torch.Tensor:
+        compute_dtype = x.dtype
+        x_2d = x.reshape(-1, x.shape[-1])
+        if x_2d.stride(-1) != 1:
+            x_2d = x_2d.contiguous()
+        a_w = a_weight if a_weight.dtype == compute_dtype else a_weight.to(compute_dtype)
+        b_w = b_weight if b_weight.dtype == compute_dtype else b_weight.to(compute_dtype)
+        h = torch.mm(x_2d, a_w.t())
+        out = torch.mm(x_2d, base_weight.t())
+        out.addmm_(h, b_w.t(), beta=1.0, alpha=scaling)
+
+        need_x, need_a, need_b = ctx.needs_input_grad[0], ctx.needs_input_grad[2], ctx.needs_input_grad[3]
+        ctx.save_for_backward(
+            x_2d if need_a else None,
+            h if need_b else None,
+            base_weight if need_x else None,
+            a_weight if need_x else None,
+            b_weight if (need_x or need_a) else None,
+        )
+        ctx.scaling = scaling
+        ctx.x_shape = x.shape
+        ctx.compute_dtype = compute_dtype
+        ctx.weight_dtypes = (a_weight.dtype, b_weight.dtype)
+        return out.view(*x.shape[:-1], base_weight.shape[0])
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        x_2d, h, base_weight, a_weight, b_weight = ctx.saved_tensors
+        scaling = ctx.scaling
+        compute_dtype = ctx.compute_dtype
+        a_dtype, b_dtype = ctx.weight_dtypes
+
+        dy_2d = grad_out.reshape(-1, grad_out.shape[-1])
+        if dy_2d.dtype != compute_dtype:
+            dy_2d = dy_2d.to(compute_dtype)
+        if dy_2d.stride(-1) != 1:
+            dy_2d = dy_2d.contiguous()
+
+        grad_b_w = None
+        if ctx.needs_input_grad[3]:
+            grad_b_w = _mm_to_weight_dtype(dy_2d.t(), h, b_dtype)
+            if scaling != 1.0:
+                grad_b_w.mul_(scaling)
+
+        grad_h = None
+        if ctx.needs_input_grad[0] or ctx.needs_input_grad[2]:
+            b_w = b_weight if b_weight.dtype == compute_dtype else b_weight.to(compute_dtype)
+            grad_h = torch.mm(dy_2d, b_w)
+
+        grad_a_w = None
+        if ctx.needs_input_grad[2]:
+            grad_a_w = _mm_to_weight_dtype(grad_h.t(), x_2d, a_dtype)
+            if scaling != 1.0:
+                grad_a_w.mul_(scaling)
+
+        grad_x = None
+        if ctx.needs_input_grad[0]:
+            a_w = a_weight if a_weight.dtype == compute_dtype else a_weight.to(compute_dtype)
+            grad_x = torch.mm(dy_2d, base_weight)
+            grad_x.addmm_(grad_h, a_w, beta=1.0, alpha=scaling)
+            grad_x = grad_x.view(ctx.x_shape)
+
+        return grad_x, None, grad_a_w, grad_b_w, None
 
 
 class _FusedLoraDelta(torch.autograd.Function):
@@ -194,12 +274,14 @@ class _FusedLoraDelta(torch.autograd.Function):
         return grad_base, grad_x, grad_a_w, grad_b_w, None, None
 
 
-def _apply_dropout(dropout: nn.Module, x: torch.Tensor) -> torch.Tensor:
+def _is_noop_dropout(dropout: nn.Module) -> bool:
     if isinstance(dropout, nn.Identity):
-        return x
-    if type(dropout) is nn.Dropout and (dropout.p == 0.0 or not dropout.training):
-        return x
-    return dropout(x)
+        return True
+    return type(dropout) is nn.Dropout and (dropout.p == 0.0 or not dropout.training)
+
+
+def _apply_dropout(dropout: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    return x if _is_noop_dropout(dropout) else dropout(x)
 
 
 def patch_peft_lora_linear() -> None:
@@ -222,8 +304,25 @@ def patch_peft_lora_linear() -> None:
         clean_kwargs = (
             {k: v for k, v in kwargs.items() if k != "adapter_names" and k not in variant_keys} if kwargs else {}
         )
-        base_out = self.base_layer(x, *args, **clean_kwargs)
         lora_a, lora_b, dropout, scaling = fused
+        base = self.base_layer
+        if (
+            not args
+            and not clean_kwargs
+            and _is_noop_dropout(dropout)
+            and type(base) is nn.Linear
+            and base.bias is None
+            and not _has_hooks(base)
+            and type(base.weight.data) is torch.Tensor
+            and not base.weight.requires_grad
+            and base.weight.dtype == x.dtype
+            and base.weight.device == x.device
+            and base.weight.shape[0] == lora_b.weight.shape[0]
+            and base.weight.shape[1] == x.shape[-1]
+        ):
+            report_backend("lora_linear", "fused")
+            return _FusedLoraLinear.apply(x, base.weight, lora_a.weight, lora_b.weight, scaling)
+        base_out = base(x, *args, **clean_kwargs)
         if (
             not isinstance(base_out, torch.Tensor)
             or not base_out.is_cuda
@@ -235,16 +334,17 @@ def patch_peft_lora_linear() -> None:
             x_cast = self._cast_input_dtype(x, lora_a.weight.dtype)
             return base_out + lora_b(lora_a(dropout(x_cast))) * scaling
         report_backend("lora_linear", "fused")
-        x_drop = _apply_dropout(dropout, x)
         # Fresh F.linear output has no other consumers and nn.Linear's backward does not save its output; in-place
         # addmm_ avoids a full [N, out_features] D2D copy on every LoRA projection.
         inplace_base = (
-            type(self.base_layer) is nn.Linear
-            and not _has_hooks(self.base_layer)
+            type(base) is nn.Linear
+            and not _has_hooks(base)
             and base_out.is_contiguous()
             and not (base_out.is_leaf and base_out.requires_grad)
         )
-        return _FusedLoraDelta.apply(base_out, x_drop, lora_a.weight, lora_b.weight, scaling, inplace_base)
+        return _FusedLoraDelta.apply(
+            base_out, _apply_dropout(dropout, x), lora_a.weight, lora_b.weight, scaling, inplace_base
+        )
 
     setattr(forward, _PATCHED_ATTR, True)
     patch_layer_forward(linear_cls, forward)

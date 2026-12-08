@@ -561,8 +561,27 @@ def _flatten_states(block_states: torch.Tensor, partial: torch.Tensor) -> tuple[
     hidden = partial.shape[-1]
     num_blocks = block_states.shape[-2]
     num_tokens = partial.numel() // hidden if hidden else 0
-    b_flat = block_states.contiguous().view(num_tokens, num_blocks, hidden)
-    p_flat = partial.contiguous().view(num_tokens, hidden)
+    if block_states.is_contiguous():
+        b_flat = block_states.view(num_tokens, num_blocks, hidden)
+    elif block_states.stride(-1) == 1 and (
+        block_states.ndim == 3
+        or (
+            block_states.ndim == 4
+            and (
+                block_states.shape[0] == 1 or block_states.stride(0) == block_states.shape[1] * block_states.stride(1)
+            )
+        )
+    ):
+        b_flat = torch.as_strided(
+            block_states,
+            (num_tokens, num_blocks, hidden),
+            (block_states.stride(-3), block_states.stride(-2), 1),
+        )
+    else:
+        b_flat = block_states.contiguous().view(num_tokens, num_blocks, hidden)
+    p_flat = (
+        partial.view(num_tokens, hidden) if partial.is_contiguous() else partial.contiguous().view(num_tokens, hidden)
+    )
     return b_flat, p_flat
 
 
@@ -650,7 +669,9 @@ class _BlockResidualReadout(torch.autograd.Function):
         needs_block, needs_partial, needs_queries = ctx.needs_input_grad[:3]
 
         dblock = (
-            torch.empty_like(b_flat) if needs_block and num_blocks > 0 else b_flat.new_empty((num_tokens, 0, hidden))
+            torch.empty((num_tokens, num_blocks, hidden), device=b_flat.device, dtype=b_flat.dtype)
+            if needs_block and num_blocks > 0
+            else b_flat.new_empty((num_tokens, 0, hidden))
         )
         dpartial = torch.empty_like(p_flat) if needs_partial else p_flat.new_empty(0)
         dz_rstd = (

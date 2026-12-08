@@ -5,7 +5,12 @@ from __future__ import annotations
 import pytest
 import torch
 
-from halo.kernels.message_gate import fused_dual_rms_norm_cat, fused_message_gate_mix
+from halo.kernels.message_gate import (
+    _flatten_rows,
+    fused_dual_rms_norm_cat,
+    fused_message_gate_mix,
+    fused_message_gate_mix_rms_norm,
+)
 
 
 def test_dual_rms_norm_cat_cpu_matches_eager() -> None:
@@ -67,6 +72,46 @@ def test_message_gate_mix_cpu_matches_eager(packed: bool) -> None:
     else:
         torch.testing.assert_close(fp.grad, fp_ref.grad)
         torch.testing.assert_close(mp.grad, mp_ref.grad)
+
+
+def test_flatten_rows_zero_copy_on_strided_unbind_view() -> None:
+    stacked = torch.randn(3, 5, 4, 16, dtype=torch.float32)
+    slice_view = stacked.unbind(dim=-2)[1]
+    assert not slice_view.is_contiguous()
+    flat = _flatten_rows(slice_view, 16)
+    assert flat.shape == (15, 16)
+    assert flat.stride(-1) == 1
+    assert flat.data_ptr() == slice_view.data_ptr()
+    torch.testing.assert_close(flat, slice_view.reshape(15, 16))
+
+
+def test_fused_message_gate_mix_rms_norm_cpu_matches_eager() -> None:
+    torch.manual_seed(3)
+    h = torch.randn(2, 5, 32, dtype=torch.bfloat16, requires_grad=True)
+    m = torch.randn(2, 5, 32, dtype=torch.float32, requires_grad=True)
+    w = torch.randn(32, dtype=torch.bfloat16, requires_grad=True)
+    fp = torch.randn(2, 5, 32, dtype=torch.bfloat16)
+    mp = torch.randn(2, 5, 32, dtype=torch.bfloat16)
+    p = torch.cat([fp, mp], dim=-1).requires_grad_(True)
+
+    h_ref = h.detach().clone().requires_grad_(True)
+    m_ref = m.detach().clone().requires_grad_(True)
+    w_ref = w.detach().clone().requires_grad_(True)
+    p_ref = p.detach().clone().requires_grad_(True)
+
+    out = fused_message_gate_mix_rms_norm(h, m, p, w, eps=1e-6, out_dtype=torch.bfloat16)
+    a, b = p_ref.float().chunk(2, dim=-1)
+    mixed = (1.0 - torch.tanh(a)) * h_ref.float() + torch.tanh(b) * m_ref.float()
+    ref = (mixed * torch.rsqrt(mixed.square().mean(-1, keepdim=True) + 1e-6) * w_ref.float()).to(torch.bfloat16)
+    torch.testing.assert_close(out, ref)
+
+    grad = torch.randn_like(out)
+    out.backward(grad)
+    ref.backward(grad)
+    torch.testing.assert_close(h.grad, h_ref.grad)
+    torch.testing.assert_close(m.grad, m_ref.grad)
+    torch.testing.assert_close(w.grad, w_ref.grad)
+    torch.testing.assert_close(p.grad, p_ref.grad)
 
 
 if __name__ == "__main__":

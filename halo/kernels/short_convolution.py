@@ -48,6 +48,7 @@ def _short_conv_fwd_kernel(
     limit_ptr,
     weight_ptr,
     bias_ptr,
+    res_add_ptr,
     out_ptr,
     n_rows,
     S,
@@ -57,6 +58,8 @@ def _short_conv_fwd_kernel(
     HAS_MASK: tl.constexpr,
     HAS_LIMITS: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    HAS_RESIDUAL_ADD: tl.constexpr,
+    ROUND_CONV_TO_X: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
@@ -76,7 +79,13 @@ def _short_conv_fwd_kernel(
         acc += b[None, :]
     m2 = row_mask[:, None] & col_mask[None, :]
     residual = tl.load(x_ptr + rows[:, None] * C + cols[None, :], mask=m2, other=0.0).to(tl.float32)
-    tl.store(out_ptr + rows[:, None] * C + cols[None, :], (acc + residual) * inv_scale, mask=m2)
+    conv_out = (acc + residual) * inv_scale
+    if ROUND_CONV_TO_X:
+        conv_out = conv_out.to(x_ptr.dtype.element_ty).to(tl.float32)
+    if HAS_RESIDUAL_ADD:
+        res_add = tl.load(res_add_ptr + rows[:, None] * C + cols[None, :], mask=m2, other=0.0).to(tl.float32)
+        conv_out = conv_out + res_add
+    tl.store(out_ptr + rows[:, None] * C + cols[None, :], conv_out, mask=m2)
 
 
 @triton.jit(do_not_specialize=["n_rows", "S"])
@@ -89,6 +98,7 @@ def _short_conv_bwd_kernel(
     dx_ptr,
     dw_ptr,
     db_ptr,
+    dres_add_ptr,
     n_rows,
     S,
     C,
@@ -99,6 +109,8 @@ def _short_conv_bwd_kernel(
     WRITE_X: tl.constexpr,
     WRITE_W: tl.constexpr,
     WRITE_B: tl.constexpr,
+    WRITE_RES_ADD: tl.constexpr,
+    ROUND_GRAD_TO_X: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
@@ -109,7 +121,11 @@ def _short_conv_bwd_kernel(
     col_mask = cols < C
     t = rows % S
     m2 = row_mask[:, None] & col_mask[None, :]
-    grad = tl.load(grad_ptr + rows[:, None] * C + cols[None, :], mask=m2, other=0.0).to(tl.float32) * inv_scale
+    grad_raw = tl.load(grad_ptr + rows[:, None] * C + cols[None, :], mask=m2, other=0.0).to(tl.float32)
+    if WRITE_RES_ADD:
+        tl.store(dres_add_ptr + rows[:, None] * C + cols[None, :], grad_raw, mask=m2)
+    grad_conv = grad_raw.to(x_ptr.dtype.element_ty).to(tl.float32) if ROUND_GRAD_TO_X else grad_raw
+    grad = grad_conv * inv_scale
 
     if WRITE_B:
         tl.store(db_ptr + block * C + cols, tl.sum(grad, axis=0), mask=col_mask)
@@ -127,12 +143,12 @@ def _short_conv_bwd_kernel(
             ahead = rows + lag
             ahead_row = row_mask & (ahead < n_rows) & (t + lag < S)
             reaches = _reach(limit_ptr, ahead, t + lag, ahead_row, lag, HAS_LIMITS)
-            ahead_grad = (
-                tl.load(
-                    grad_ptr + ahead[:, None] * C + cols[None, :], mask=reaches[:, None] & col_mask[None, :], other=0.0
-                ).to(tl.float32)
-                * inv_scale
-            )
+            ahead_raw = tl.load(
+                grad_ptr + ahead[:, None] * C + cols[None, :], mask=reaches[:, None] & col_mask[None, :], other=0.0
+            ).to(tl.float32)
+            if ROUND_GRAD_TO_X:
+                ahead_raw = ahead_raw.to(x_ptr.dtype.element_ty).to(tl.float32)
+            ahead_grad = ahead_raw * inv_scale
             w = tl.load(weight_ptr + cols * K + (K - 1 - lag), mask=col_mask, other=0.0).to(tl.float32)
             dcontext += ahead_grad * w[None, :]
         if HAS_MASK:
@@ -143,20 +159,37 @@ def _short_conv_bwd_kernel(
 
 class _ShortConvolution(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, hidden_states, padding_mask, limits, weight, bias, kernel_size):
+    def forward(ctx, hidden_states, padding_mask, limits, weight, bias, kernel_size, residual_add, out_dtype):
         batch, seq, channels = hidden_states.shape
         x = hidden_states.contiguous()
         w = weight.contiguous()
         b = None if bias is None else bias.contiguous()
+        res_add = None if residual_add is None else residual_add.contiguous()
         mask = None if padding_mask is None else padding_mask.to(torch.float32).contiguous()
         rows = batch * seq
-        out = torch.empty_like(x)
+        target_dtype = x.dtype if out_dtype is None else out_dtype
+        out = torch.empty(x.shape, device=x.device, dtype=target_dtype)
         inv_scale = 1.0 / math.sqrt(kernel_size + 1)
         grid, tiles = _launch(rows, channels)
         args = (rows, seq, channels, inv_scale)
         flags = {"K": kernel_size, "HAS_MASK": mask is not None, "HAS_LIMITS": limits is not None}
+        round_conv_to_x = res_add is not None or target_dtype != x.dtype
         if rows > 0:
-            _short_conv_fwd_kernel[grid](x, mask, limits, w, b, out, *args, **flags, HAS_BIAS=b is not None, **tiles)
+            _short_conv_fwd_kernel[grid](
+                x,
+                mask,
+                limits,
+                w,
+                b,
+                res_add if res_add is not None else x,
+                out,
+                *args,
+                **flags,
+                HAS_BIAS=b is not None,
+                HAS_RESIDUAL_ADD=res_add is not None,
+                ROUND_CONV_TO_X=round_conv_to_x,
+                **tiles,
+            )
         # When weight is frozen (e.g. LoRA), backward dx depends only on grad_out and weight, so x is not saved.
         ctx.save_for_backward(x if ctx.needs_input_grad[3] else None, mask, limits, w)
         ctx.args, ctx.flags, ctx.grid, ctx.tiles = args, flags, grid, tiles
@@ -164,47 +197,60 @@ class _ShortConvolution(torch.autograd.Function):
         ctx.w_dtype = weight.dtype
         ctx.b_dtype = None if bias is None else bias.dtype
         ctx.has_bias = bias is not None
+        ctx.has_res_add = res_add is not None
+        ctx.res_add_dtype = None if res_add is None else res_add.dtype
+        ctx.round_conv_to_x = round_conv_to_x
         return out
 
     @staticmethod
     def backward(ctx, grad_out):
         x, mask, limits, w = ctx.saved_tensors
-        need_x, need_w, need_b = (
-            ctx.needs_input_grad[0],
-            ctx.needs_input_grad[3],
-            ctx.needs_input_grad[4] and ctx.has_bias,
-        )
-        if not (need_x or need_w or need_b):
-            return None, None, None, None, None, None
+        need_x = ctx.needs_input_grad[0]
+        need_w = ctx.needs_input_grad[3]
+        need_b = ctx.needs_input_grad[4] and ctx.has_bias
+        need_res = ctx.has_res_add and ctx.needs_input_grad[6]
+        if not (need_x or need_w or need_b or need_res):
+            return None, None, None, None, None, None, None, None
         rows = ctx.args[0]
         channels = ctx.args[2]
         kernel_size = ctx.flags["K"]
-        dx = torch.empty(ctx.x_shape, device=grad_out.device, dtype=ctx.x_dtype) if need_x else None
+        go = grad_out.contiguous()
+        dx = torch.empty(ctx.x_shape, device=go.device, dtype=ctx.x_dtype) if need_x else None
+        write_res = need_res and go.dtype != ctx.res_add_dtype
+        dres = (
+            torch.empty(ctx.x_shape, device=go.device, dtype=ctx.res_add_dtype)
+            if write_res
+            else (go if need_res else None)
+        )
         dw_blocks = (
-            torch.empty((ctx.grid[0], channels, kernel_size), device=grad_out.device, dtype=torch.float32)
+            torch.empty((ctx.grid[0], channels, kernel_size), device=go.device, dtype=torch.float32)
             if need_w and rows > 0
             else None
         )
         db_blocks = (
-            torch.empty((ctx.grid[0], channels), device=grad_out.device, dtype=torch.float32)
+            torch.empty((ctx.grid[0], channels), device=go.device, dtype=torch.float32)
             if need_b and rows > 0
             else None
         )
-        if rows > 0:
+        if rows > 0 and (need_x or need_w or need_b or write_res):
+            x_typed = x if need_w else (dx if need_x else go.new_empty(0, dtype=ctx.x_dtype))
             _short_conv_bwd_kernel[ctx.grid](
-                x if need_w else grad_out,
+                x_typed,
                 mask,
                 limits,
                 w,
-                grad_out.contiguous(),
-                dx if need_x else grad_out,
+                go,
+                dx if need_x else go,
                 dw_blocks if need_w else w,
                 db_blocks if need_b else w,
+                dres if write_res else go,
                 *ctx.args,
                 **ctx.flags,
                 WRITE_X=need_x,
                 WRITE_W=need_w,
                 WRITE_B=need_b,
+                WRITE_RES_ADD=write_res,
+                ROUND_GRAD_TO_X=ctx.round_conv_to_x and go.dtype != ctx.x_dtype,
                 **ctx.tiles,
             )
         dw = (
@@ -215,9 +261,9 @@ class _ShortConvolution(torch.autograd.Function):
         db = (
             db_blocks.sum(0).to(ctx.b_dtype)
             if db_blocks is not None
-            else (torch.zeros((channels,), device=grad_out.device, dtype=ctx.b_dtype) if need_b else None)
+            else (torch.zeros((channels,), device=go.device, dtype=ctx.b_dtype) if need_b else None)
         )
-        return dx, None, None, dw, db, None
+        return dx, None, None, dw, db, None, dres, None
 
 
 def short_convolution(
@@ -227,31 +273,47 @@ def short_convolution(
     *,
     padding_mask: torch.Tensor | None = None,
     limits: torch.Tensor | None = None,
+    residual_add: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """``hidden_states`` ``[B, S, C]``, ``weight`` ``[C, K]`` (``weight[:, K - 1 - lag]`` multiplies ``x[t - lag]``),
     optional ``bias`` ``[C]``, ``padding_mask`` ``[B, S]``, ``limits`` ``[B * S]`` int32 packed positions. Returns
-    ``(causal_conv1d(mask(x), weight, bias) + x) / sqrt(K + 1)`` at the input dtype. CUDA only."""
+    ``(causal_conv1d(mask(x), weight, bias) + x) / sqrt(K + 1)`` (plus optional ``residual_add``, cast to ``out_dtype``
+    with conv rounding matching the unfused path). CUDA only."""
     batch, seq, channels = hidden_states.shape
     w_channels, kernel_size = weight.shape
     if w_channels != channels or kernel_size <= 0:
         raise ValueError(f"Short convolution weight shape {tuple(weight.shape)} does not match channels={channels}.")
     if bias is not None and bias.shape != (channels,):
         raise ValueError(f"Short convolution bias shape {tuple(bias.shape)} does not match channels={channels}.")
+    if residual_add is not None and residual_add.shape != hidden_states.shape:
+        raise ValueError(
+            f"Short convolution residual_add shape {tuple(residual_add.shape)} does not match input {tuple(hidden_states.shape)}."
+        )
     if padding_mask is not None:
         padding_mask = padding_mask.expand(batch, seq)
     if limits is not None:
         if limits.numel() != batch * seq:
             raise ValueError("Packed convolution needs one position per input token.")
         limits = limits.contiguous()
-    return _ShortConvolution.apply(hidden_states, padding_mask, limits, weight, bias, kernel_size)
+    return _ShortConvolution.apply(
+        hidden_states, padding_mask, limits, weight, bias, kernel_size, residual_add, out_dtype
+    )
 
 
 def warm_short_convolution_kernels(
-    signatures: set[tuple[int, int]], *, dtypes: tuple[torch.dtype, ...], device: torch.device
+    signatures: set[tuple[int, int]],
+    *,
+    dtypes: tuple[torch.dtype, ...],
+    device: torch.device,
+    residual_sigs: set[tuple[int, int]] | None = None,
+    residual_weight_dtypes: tuple[torch.dtype, ...] | None = None,
 ) -> None:
     """Compile forward and backward binaries for each ``(channels, kernel_size)`` signature at load."""
     if device.type != "cuda":
         return
+    res_set = residual_sigs or set()
+    res_w_dtypes = residual_weight_dtypes or dtypes
     for channels, kernel_size in sorted(signatures):
         for x_dtype in dtypes:
             for w_dtype in dtypes:
@@ -265,3 +327,42 @@ def warm_short_convolution_kernels(
                             weight.requires_grad_(train_w)
                             out = short_convolution(hidden, weight, None, padding_mask=mask, limits=limits)
                             torch.autograd.grad(out.float().sum(), (hidden, weight) if train_w else (hidden,))
+        if (channels, kernel_size) in res_set:
+            # Post-attn / post-mlp residual-fused variants: (x=run_dtype, res=run_dtype|None -> fp32) & (x=run_dtype, res=fp32 -> run_dtype).
+            run_dtype = dtypes[0]
+            for w_dtype in res_w_dtypes:
+                for has_mask in (False, True):
+                    for has_limits in (False, True):
+                        hidden = torch.zeros((1, 2, channels), device=device, dtype=run_dtype, requires_grad=True)
+                        weight = torch.zeros(
+                            (channels, kernel_size), device=device, dtype=w_dtype, requires_grad=False
+                        )
+                        mask = torch.ones((1, 2), device=device, dtype=torch.long) if has_mask else None
+                        limits = torch.zeros(2, device=device, dtype=torch.int32) if has_limits else None
+                        for res_dtype, target_dtype in (
+                            (None, torch.float32),
+                            (run_dtype, torch.float32),
+                            (torch.float32, run_dtype),
+                        ):
+                            res = (
+                                torch.zeros((1, 2, channels), device=device, dtype=res_dtype, requires_grad=True)
+                                if res_dtype is not None
+                                else None
+                            )
+                            for train_w in (False, True):
+                                weight.requires_grad_(train_w)
+                                out = short_convolution(
+                                    hidden,
+                                    weight,
+                                    None,
+                                    padding_mask=mask,
+                                    limits=limits,
+                                    residual_add=res,
+                                    out_dtype=target_dtype,
+                                )
+                                inputs = [hidden]
+                                if res is not None:
+                                    inputs.append(res)
+                                if train_w:
+                                    inputs.append(weight)
+                                torch.autograd.grad(out.float().sum(), tuple(inputs))

@@ -507,5 +507,12 @@ def test_static_packed_convolution_passes_sequence_ids_and_preserves_gradients()
         torch.testing.assert_close(got, want)
 
 
+def test_fused_layer_env_flag_defaults_on_and_disables(monkeypatch):
+    monkeypatch.delenv("HALO_INKLING2_FUSED_LAYER", raising=False)
+    assert inkling2_family.inkling2_fused_layer_enabled() is True
+    monkeypatch.setenv("HALO_INKLING2_FUSED_LAYER", "0")
+    assert inkling2_family.inkling2_fused_layer_enabled() is False
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

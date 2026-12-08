@@ -52,8 +52,8 @@ def _dynamic_conv_fwd_kernel(
     for lag in tl.static_range(K):
         inside = _reach(limit_ptr, rows, t, row_mask, lag, HAS_LIMITS)
         tap = _context(x_ptr, mask_ptr, rows - lag, cols, inside, col_mask, C, HAS_MASK)
-        static = tl.load(static_ptr + lag * C + cols, mask=col_mask, other=0.0)
-        delta = tl.load(dyn_ptr + (rows * H + head) * K + lag, mask=row_mask, other=0.0)
+        static = tl.load(static_ptr + lag * C + cols, mask=col_mask, other=0.0).to(tl.float32)
+        delta = tl.load(dyn_ptr + (rows * H + head) * K + lag, mask=row_mask, other=0.0).to(tl.float32)
         acc += tap * (static[None, :] + delta[:, None])
     m2 = row_mask[:, None] & col_mask[None, :]
     residual = tl.load(x_ptr + rows[:, None] * C + cols[None, :], mask=m2, other=0.0).to(tl.float32)
@@ -108,8 +108,8 @@ def _dynamic_conv_bwd_kernel(
         ahead_grad = tl.load(
             grad_ptr + ahead[:, None] * C + cols[None, :], mask=reaches[:, None] & col_mask[None, :], other=0.0
         ).to(tl.float32)
-        static = tl.load(static_ptr + lag * C + cols, mask=col_mask, other=0.0)
-        delta = tl.load(dyn_ptr + (ahead * H + head) * K + lag, mask=reaches, other=0.0)
+        static = tl.load(static_ptr + lag * C + cols, mask=col_mask, other=0.0).to(tl.float32)
+        delta = tl.load(dyn_ptr + (ahead * H + head) * K + lag, mask=reaches, other=0.0).to(tl.float32)
         dcontext += ahead_grad / scale * (static[None, :] + delta[:, None])
     if HAS_MASK:
         keep = tl.load(mask_ptr + rows, mask=row_mask, other=0.0)
@@ -123,8 +123,8 @@ class _DynamicShortConvolution(torch.autograd.Function):
         batch, seq, channels = hidden_states.shape
         heads = dynamic_weights.shape[2]
         x = hidden_states.contiguous()
-        static = static_weight.float().contiguous()
-        dyn = dynamic_weights.float().contiguous()
+        static = static_weight.contiguous()
+        dyn = dynamic_weights.contiguous()
         mask = None if padding_mask is None else padding_mask.to(torch.float32).contiguous()
         rows = batch * seq
         out = torch.empty_like(x)
@@ -134,13 +134,13 @@ class _DynamicShortConvolution(torch.autograd.Function):
         _dynamic_conv_fwd_kernel[grid](x, mask, limits, static, dyn, out, *args, **flags, **tiles)
         ctx.save_for_backward(x, mask, limits, static, dyn)
         ctx.args, ctx.flags, ctx.grid, ctx.tiles = args, flags, grid, tiles
-        ctx.static_dtype, ctx.dynamic_dtype = static_weight.dtype, dynamic_weights.dtype
+        ctx.static_dtype = static_weight.dtype
         return out
 
     @staticmethod
     def backward(ctx, grad_out):
         x, mask, limits, static, dyn = ctx.saved_tensors
-        dx = torch.empty(x.shape, device=x.device, dtype=torch.float32)
+        dx = torch.empty_like(x)
         ddyn = torch.empty_like(dyn)
         dstatic_blocks = (
             torch.empty((ctx.grid[0], *static.shape), device=x.device, dtype=torch.float32)
@@ -152,7 +152,7 @@ class _DynamicShortConvolution(torch.autograd.Function):
             *ctx.args, **ctx.flags, **ctx.tiles,
         )  # fmt: skip
         dstatic = dstatic_blocks.sum(0).to(ctx.static_dtype) if dstatic_blocks is not None else None
-        return dx.to(x.dtype), None, None, dstatic, ddyn.to(ctx.dynamic_dtype), None
+        return dx, None, None, dstatic, ddyn, None
 
 
 def dynamic_short_convolution(
@@ -204,17 +204,20 @@ def warm_dynamic_short_convolution_kernels(
         for has_mask in (False, True):
             for has_limits in (False, True):
                 hidden = torch.zeros((1, 2, channels), device=device, dtype=dtype, requires_grad=True)
-                static = torch.zeros((kernel_size, channels), device=device, requires_grad=True)
-                dynamic = torch.zeros((1, 2, heads, kernel_size), device=device, requires_grad=True)
-                for train_static in (False, True):
-                    static.requires_grad_(train_static)
-                    out = dynamic_short_convolution(
-                        hidden,
-                        static,
-                        dynamic,
-                        padding_mask=torch.ones((1, 2), device=device, dtype=torch.long) if has_mask else None,
-                        limits=torch.zeros(2, device=device, dtype=torch.int32) if has_limits else None,
-                    )
-                    torch.autograd.grad(
-                        out.float().sum(), (hidden, dynamic, static) if train_static else (hidden, dynamic)
-                    )
+                mask = torch.ones((1, 2), device=device, dtype=torch.long) if has_mask else None
+                limits = torch.zeros(2, device=device, dtype=torch.int32) if has_limits else None
+                for w_dtype in dict.fromkeys((dtype, torch.float32)):
+                    static = torch.zeros((kernel_size, channels), device=device, dtype=w_dtype, requires_grad=True)
+                    dynamic = torch.zeros((1, 2, heads, kernel_size), device=device, dtype=w_dtype, requires_grad=True)
+                    for train_static in (False, True):
+                        static.requires_grad_(train_static)
+                        out = dynamic_short_convolution(
+                            hidden,
+                            static,
+                            dynamic,
+                            padding_mask=mask,
+                            limits=limits,
+                        )
+                        torch.autograd.grad(
+                            out.float().sum(), (hidden, dynamic, static) if train_static else (hidden, dynamic)
+                        )

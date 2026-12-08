@@ -14,6 +14,7 @@ from halo.models import lora_linear
 from halo.models.lora_linear import (
     _can_use_fused_lora,
     _FusedLoraDelta,
+    _FusedLoraLinear,
     _resolve_fused_lora,
     fused_lora_linear_enabled,
     patch_peft_lora_linear,
@@ -75,6 +76,34 @@ def test_fused_lora_delta_math_matches_eager_forward_and_backward_cpu():
     torch.testing.assert_close(b_w.grad, ref_b.grad, rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize("x_requires_grad", [True, False])
+@pytest.mark.parametrize("scaling", [1.0, 2.5])
+def test_fused_lora_linear_math_matches_eager_forward_and_backward_cpu(x_requires_grad: bool, scaling: float):
+    torch.manual_seed(2)
+    x = torch.randn(2, 8, 16, dtype=torch.float32, requires_grad=x_requires_grad)
+    base_w = torch.randn(24, 16, dtype=torch.float32, requires_grad=False)
+    a_w = torch.randn(4, 16, dtype=torch.float32, requires_grad=True)
+    b_w = torch.randn(24, 4, dtype=torch.float32, requires_grad=True)
+
+    ref_x = x.detach().clone().requires_grad_(x_requires_grad)
+    ref_a = a_w.detach().clone().requires_grad_(True)
+    ref_b = b_w.detach().clone().requires_grad_(True)
+
+    y_fused = _FusedLoraLinear.apply(x, base_w, a_w, b_w, scaling)
+    y_ref = ref_x @ base_w.t() + (ref_x @ ref_a.t() @ ref_b.t()) * scaling
+    torch.testing.assert_close(y_fused, y_ref, rtol=1e-5, atol=1e-5)
+
+    dy = torch.randn_like(y_ref)
+    y_fused.backward(dy)
+    y_ref.backward(dy)
+    if x_requires_grad:
+        torch.testing.assert_close(x.grad, ref_x.grad, rtol=1e-5, atol=1e-5)
+    else:
+        assert x.grad is None
+    torch.testing.assert_close(a_w.grad, ref_a.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(b_w.grad, ref_b.grad, rtol=1e-5, atol=1e-5)
+
+
 def test_patched_forward_preserves_cpu_output_and_grads():
     patch_peft_lora_linear()
     torch.manual_seed(1)
@@ -112,6 +141,32 @@ def test_fused_lora_linear_kill_switch_and_backend_report(monkeypatch):
 
     monkeypatch.setenv("HALO_FUSED_LORA_LINEAR", "1")
     assert fused_lora_linear_enabled() is True
+
+
+def test_dropout_called_once_on_base_output_fallback():
+    patch_peft_lora_linear()
+    layer = _make_lora_layer(dropout=0.1).train()
+    calls = 0
+    orig_drop = layer.lora_dropout["default"]
+
+    class _CountingDropout(nn.Module):
+        def forward(self, inp: torch.Tensor) -> torch.Tensor:
+            nonlocal calls
+            calls += 1
+            return orig_drop(inp)
+
+    layer.lora_dropout["default"] = _CountingDropout()
+    x = torch.randn(2, 4, 16)
+    # Force _resolve_fused_lora to succeed while base_out.is_cuda is False -> triggers base_output eager fallback.
+    fused = (
+        layer.lora_A["default"],
+        layer.lora_B["default"],
+        layer.lora_dropout["default"],
+        float(layer.scaling["default"]),
+    )
+    with patch.object(lora_linear, "_resolve_fused_lora", return_value=(fused, None)):
+        layer(x)
+    assert calls == 1
 
 
 if __name__ == "__main__":
