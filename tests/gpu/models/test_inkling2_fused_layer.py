@@ -47,6 +47,8 @@ def _env_fused(enabled: bool):
 
 def _clone_value(v, *, requires_grad: bool):
     if isinstance(v, torch.Tensor):
+        if v.stride() == (0, 0):
+            return v.detach()
         t = v.detach().clone()
         if requires_grad and t.is_floating_point():
             t.requires_grad_(True)
@@ -80,10 +82,13 @@ def _capture_layer_calls(model, input_ids, *, attention_mask=None, position_ids=
         hooks.append(layer.register_forward_pre_hook(_make_hook(idx), with_kwargs=True))
     try:
         with torch.no_grad(), _env_fused(False):
-            model(input_ids=input_ids, attention_mask=attention_mask, position_ids=position_ids)
+            model(input_ids=input_ids, attention_mask=attention_mask, position_ids=position_ids, use_cache=False)
     finally:
         for h in hooks:
             h.remove()
+    assert captured and all(kw.get("cache") is None for _, _, _, kw in captured), (
+        "Expected cache=None in captured calls"
+    )
     return captured
 
 
@@ -127,8 +132,19 @@ def _run_layer_once(
         if pin_state is not None
         else contextmanager(lambda: (yield))()
     )
-    with ctx, _env_fused(fused):
+    orig_fused = inkling2_family._run_fused_decoder_layer
+    fused_ran = False
+
+    def _spy_fused(mod, f_args, f_kwargs):
+        nonlocal fused_ran
+        res = orig_fused(mod, f_args, f_kwargs)
+        if res is not None:
+            fused_ran = True
+        return res
+
+    with ctx, _env_fused(fused), patch.object(inkling2_family, "_run_fused_decoder_layer", side_effect=_spy_fused):
         out = layer(*c_args, **c_kwargs)
+    assert fused_ran == fused, f"Expected _run_fused_decoder_layer active={fused}, got {fused_ran}"
     (out.float() * probe).sum().backward()
     arg_grads = [
         a.grad.detach().clone() if isinstance(a, torch.Tensor) and a.grad is not None else None for a in c_args
@@ -198,13 +214,27 @@ def _build_non_loop_model():
     torch.manual_seed(0)
     cfg = Inkling2TextConfig(**TINY_INKLING2_TEXT)
     cfg._attn_implementation = "eager"
+    cfg.use_cache = False
     return Inkling2TextModel(cfg).to(device=DEV, dtype=DTYPE).train()
 
 
 def _build_loop_model():
     torch.manual_seed(1)
-    cfg = Inkling2LoopTextConfig(**TINY_INKLING2_LOOP_TEXT)
+    cfg_dict = dict(TINY_INKLING2_LOOP_TEXT)
+    # Put full attention in both the non-looped span (layer 7) and looped span (layer 3) so all 4 loop classes run.
+    cfg_dict["layer_types"] = [
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid",
+        "hybrid_sliding",
+        "hybrid",
+    ]
+    cfg = Inkling2LoopTextConfig(**cfg_dict)
     cfg._attn_implementation = "eager"
+    cfg.use_cache = False
     model = Inkling2LoopTextModel(cfg).to(device=DEV, dtype=DTYPE).train()
     excite_messages(model)
     return model
