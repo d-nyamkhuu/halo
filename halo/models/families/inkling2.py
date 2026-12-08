@@ -22,6 +22,7 @@ from halo.kernels.attention_norm_gate import (
 from halo.kernels.block_residual_readout import block_residual_readout, warm_block_residual_kernels
 from halo.kernels.dynamic_short_convolution import dynamic_short_convolution, warm_dynamic_short_convolution_kernels
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
+from halo.kernels.inkling2_relative_attention import inkling2_triton_attn_enabled
 from halo.kernels.message_gate import (
     fused_dual_rms_norm_cat,
     fused_message_gate_mix,
@@ -35,6 +36,7 @@ from halo.models.attention.inkling2_relative_flex import (
     FactoredRelativeLogits,
     RelativeLogits,
 )
+from halo.models.families.inkling2_cudagraph import run_graphed_inkling2_text_model
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -777,6 +779,40 @@ def _dynamic_short_convolution_forward(upstream):
     return forward
 
 
+def _supports_cudagraph_attention(model: nn.Module, inputs_embeds: torch.Tensor) -> bool:
+    attn_impl = getattr(model.config, "_attn_implementation", None)
+    if attn_impl == "eager":
+        return True
+    if attn_impl != INKLING2_RELATIVE_FLEX or not inkling2_triton_attn_enabled():
+        return False
+    head_dim = getattr(model.config, "head_dim", None)
+    swa_head_dim = getattr(model.config, "swa_head_dim", head_dim)
+    return (
+        inputs_embeds.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and head_dim in (16, 32, 64, 128)
+        and swa_head_dim in (16, 32, 64, 128)
+    )
+
+
+def _text_model_forward(upstream):
+    """Wrap Inkling 2 / Inkling-2-Mini text backbone forward with scoped small-batch CUDA graph capture."""
+
+    @functools.wraps(upstream)
+    def forward(self, *args, **kwargs):
+        graphed = run_graphed_inkling2_text_model(
+            self,
+            upstream,
+            args,
+            kwargs,
+            supports_attention=_supports_cudagraph_attention,
+        )
+        if graphed is not None:
+            return graphed
+        return upstream(self, *args, **kwargs)
+
+    return forward
+
+
 _CONVOLUTION_PARAMETERS = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
 
 
@@ -847,6 +883,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
+    text_model = cls("TextModel")
+    patch_layer_forward(text_model, _text_model_forward(text_model.forward))
 
 
 _SHORT_CONVOLUTIONS = (
