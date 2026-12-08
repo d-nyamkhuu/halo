@@ -760,7 +760,7 @@ def test_adam_max_registers_defaults_and_override(monkeypatch, caplog, capabilit
     assert adamw_bf16._adam_max_registers(dev) == 48
     monkeypatch.setenv("HALO_ADAMW_MAX_REGISTERS", "0")
     assert adamw_bf16._adam_max_registers(dev) is None
-    adamw_bf16._WARNED_INVALID_MAX_REGISTERS.clear()
+    adamw_bf16._warned_invalid_max_registers.clear()
     monkeypatch.setenv("HALO_ADAMW_MAX_REGISTERS", "-4")
     with caplog.at_level("WARNING", logger=adamw_bf16.logger.name):
         assert adamw_bf16._adam_max_registers(dev) == expected

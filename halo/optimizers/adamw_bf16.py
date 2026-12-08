@@ -87,7 +87,7 @@ _ADAM_MAX_REGISTERS_BY_CAPABILITY: dict[tuple[int, int], int] = {
     (12, 0): 64,
     (12, 1): 64,
 }
-_WARNED_INVALID_MAX_REGISTERS: set[int] = set()
+_warned_invalid_max_registers: set[int] = set()
 _UNSET_MAXNREG: Any = object()
 _CACHE_RING_SLOTS = 3
 _SR_SEED_MASK_U64 = np.uint64((1 << 30) - 1)
@@ -462,8 +462,8 @@ def adamw_max_registers_override() -> int | None:
     if value is None:
         return None
     if value < 0:
-        if value not in _WARNED_INVALID_MAX_REGISTERS:
-            _WARNED_INVALID_MAX_REGISTERS.add(value)
+        if value not in _warned_invalid_max_registers:
+            _warned_invalid_max_registers.add(value)
             logger.warning(f"Ignoring HALO_ADAMW_MAX_REGISTERS={value!r} (expected >= 0); using per-arch default.")
         return None
     return value
