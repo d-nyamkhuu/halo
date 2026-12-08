@@ -23,6 +23,7 @@ from halo.model_loading.checkpoint_coverage import from_pretrained_verified, rej
 from halo.model_loading.remote_code import apply_remote_code_compat_shims
 from halo.models.attention.backend_setup import (
     ensure_cudnn_sdpa_off_on_affected_hopper,
+    install_fa4_sm100_sliding_optimizations,
     install_fa4_varlen_softcap_refusal,
     patch_sdpa_for_wide_heads,
     patch_transformers_flash_unpad_memo,
@@ -222,6 +223,7 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # not compile, and a softcapped batch that unpads reaches its varlen kernels.
     if attn_implementation == "flash_attention_4":
         patch_transformers_flash_varlen_int_seqlen()
+        install_fa4_sm100_sliding_optimizations()
         if fa4_varlen_refusal(model_config):
             install_fa4_varlen_softcap_refusal()
     return resolve_flex_sliding_attn_implementation(model_config, attn_implementation)

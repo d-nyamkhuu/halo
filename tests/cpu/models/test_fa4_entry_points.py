@@ -9,7 +9,7 @@ import types
 
 import pytest
 import torch
-from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig, Qwen3Config
+from transformers import GptOssConfig, GptOssForCausalLM, Qwen3_5ForCausalLM, Qwen3_5TextConfig, Qwen3Config
 from transformers import modeling_flash_attention_utils as flash_utils
 
 import scripts.training.embedding as embedding_script
@@ -18,9 +18,12 @@ from halo.configs.script_arguments import ModelArguments
 from halo.entrypoints import reward_scoring
 from halo.model_loading import model_preparation
 from halo.model_loading.parallel import whole_model
-from halo.models.attention import fa4_entry_points
-from halo.models.attention.backend_setup import install_fa4_varlen_softcap_refusal
-from halo.models.attention.gpt_oss_sinks import install_fa4_trainable_sink_rescale
+from halo.models.attention import backend_setup, fa4_entry_points, gpt_oss_sinks
+from halo.models.attention.backend_setup import (
+    install_fa4_sm100_sliding_optimizations,
+    install_fa4_varlen_softcap_refusal,
+)
+from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy, install_fa4_trainable_sink_rescale
 from tests.common.models import TINY_QWEN35_CONFIG
 from tests.common.tiny_models import word_level_tokenizer
 
@@ -238,6 +241,97 @@ def test_an_unpinned_embedding_load_takes_the_backend_independent_family_patches
         )
     assert patched == [("qwen3_5_text", None)]
     assert "attn_implementation" not in builds[0], "an unpinned load left the backend to sentence-transformers"
+
+
+def test_fa4_sm100_sliding_optimizations_gate_hooks_and_kill_switch(monkeypatch):
+    """SM100/SM103 sliding-opt hooks patch local bwd_pack_gqa + CLC, respect kill-switch, and skip SM90/SM120."""
+    fake_utils = types.ModuleType("flash_attn.cute.utils")
+    fake_utils._get_use_clc_scheduler_default = lambda: False
+
+    def orig_heuristic(num_sms, batch_size, local=False):
+        return False
+
+    fake_iface = types.ModuleType("flash_attn.cute.interface")
+    fake_iface._bwd_pack_gqa_heuristic = orig_heuristic
+    fake_cute = types.ModuleType("flash_attn.cute")
+    fake_cute.utils = fake_utils
+    fake_cute.interface = fake_iface
+    fake_fa = types.ModuleType("flash_attn")
+    fake_fa.cute = fake_cute
+
+    monkeypatch.setitem(sys.modules, "flash_attn", fake_fa)
+    monkeypatch.setitem(sys.modules, "flash_attn.cute", fake_cute)
+    monkeypatch.setitem(sys.modules, "flash_attn.cute.utils", fake_utils)
+    monkeypatch.setitem(sys.modules, "flash_attn.cute.interface", fake_iface)
+    monkeypatch.setattr(backend_setup, "ensure_fa4_kernel_cache_env", lambda: None)
+    monkeypatch.delenv("HALO_SM100_FA4_SLIDING_OPT", raising=False)
+    monkeypatch.delenv("FA_CLC", raising=False)
+
+    # Non-datacenter-Blackwell (SM90 / SM120): completely untouched.
+    monkeypatch.setattr(backend_setup, "is_datacenter_blackwell_gpu", lambda: False)
+    assert install_fa4_sm100_sliding_optimizations() is False
+    assert fake_iface._bwd_pack_gqa_heuristic is orig_heuristic
+    assert fake_utils._get_use_clc_scheduler_default() is False
+
+    # Datacenter Blackwell (SM100 / SM103): hooks install idempotently.
+    monkeypatch.setattr(backend_setup, "is_datacenter_blackwell_gpu", lambda: True)
+    assert install_fa4_sm100_sliding_optimizations() is True
+    assert install_fa4_sm100_sliding_optimizations() is True
+    assert fake_iface._bwd_pack_gqa_heuristic(148, 1, local=True) is True
+    assert fake_iface._bwd_pack_gqa_heuristic(148, 1, local=False) is False
+    assert fake_utils._get_use_clc_scheduler_default() is True
+
+    monkeypatch.setenv("FA_CLC", "0")
+    assert fake_utils._get_use_clc_scheduler_default() is False
+    monkeypatch.delenv("FA_CLC", raising=False)
+
+    monkeypatch.setenv("HALO_SM100_FA4_SLIDING_OPT", "0")
+    assert fake_iface._bwd_pack_gqa_heuristic(148, 1, local=True) is False
+    assert fake_utils._get_use_clc_scheduler_default() is False
+
+
+def test_fa4_neutralized_sink_bypass_drops_sink_only_for_neutralized_layers(fake_cute, monkeypatch):
+    """Neutralized GptOss layers keep attn.sinks as a frozen dtype-min Parameter while passing learnable_sink=None to
+    FA4; a live teacher in the same process still passes its live sinks."""
+    monkeypatch.setattr(gpt_oss_sinks, "is_datacenter_blackwell_gpu", lambda: True)
+    monkeypatch.delenv("HALO_SM100_FA4_SLIDING_OPT", raising=False)
+
+    cfg = GptOssConfig(
+        num_hidden_layers=1,
+        hidden_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        intermediate_size=128,
+        num_local_experts=2,
+        num_experts_per_tok=1,
+        vocab_size=128,
+    )
+    student = GptOssForCausalLM(cfg)
+    teacher = GptOssForCausalLM(cfg)
+    student_attn = student.model.layers[0].self_attn
+    teacher_attn = teacher.model.layers[0].self_attn
+    q = k = v = torch.randn(4, 4, 16)
+    student_attn.forward = lambda: fake_cute.flash_attn_varlen_func(q, k, v, learnable_sink=student_attn.sinks)
+    teacher_attn.forward = lambda: fake_cute.flash_attn_varlen_func(q, k, v, learnable_sink=teacher_attn.sinks)
+
+    apply_sinks_policy(student, cfg, policy=SinksPolicy.NEUTRALIZED, attn_implementation=FA4)
+    apply_sinks_policy(teacher, cfg, policy=SinksPolicy.LIVE, attn_implementation=FA4)
+
+    assert isinstance(student_attn.sinks, torch.nn.Parameter)
+    assert not student_attn.sinks.requires_grad
+    assert torch.all(student_attn.sinks == torch.finfo(student_attn.sinks.dtype).min)
+
+    kernel = fake_cute.flash_attn_varlen_func.__wrapped__
+    student_attn.forward()
+    assert kernel.calls[-1][1]["learnable_sink"] is None
+
+    teacher_attn.forward()
+    assert kernel.calls[-1][1]["learnable_sink"] is teacher_attn.sinks
+
+    monkeypatch.setenv("HALO_SM100_FA4_SLIDING_OPT", "0")
+    student_attn.forward()
+    assert kernel.calls[-1][1]["learnable_sink"] is student_attn.sinks
 
 
 if __name__ == "__main__":

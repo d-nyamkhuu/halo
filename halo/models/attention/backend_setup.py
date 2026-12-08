@@ -14,8 +14,10 @@ from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations import sdpa_attention as _sdpa_mod
 from transformers.integrations.flex_attention import WrappedFlexAttention, flex_attention
 
-from halo.env import env_pinned
-from halo.hardware import is_hopper_gpu
+from halo.env import env_flag, env_pinned
+from halo.hardware import is_datacenter_blackwell_gpu, is_hopper_gpu
+from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
+from halo.log import report_backend
 from halo.models.attention.fa4_entry_points import install_fa4_entry_point_wrapper
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import attention_calls, non_causal_attention_calls
@@ -39,6 +41,8 @@ _FA4_QUERY_TILE_ROWS = 128
 # FA4's switch for its SM100 backward's query-head packing, read at each backward: "0" or "1" pins it, unset or "auto"
 # leaves it to a heuristic over the call's batch, heads, lengths and SM count.
 FA4_BWD_PACK_GQA_ENV = "FLASH_ATTENTION_BWD_PACK_GQA"
+FA4_SM100_SLIDING_OPT_ENV = "HALO_SM100_FA4_SLIDING_OPT"
+_FA4_CLC_ENV = "FA_CLC"
 
 _FA4_VARLEN_SOFTCAP_ATTR = "_halo_fa4_varlen_softcap_refusal"
 # On the padding mask, as ``(version, set)``.
@@ -125,6 +129,86 @@ def install_fa4_varlen_softcap_refusal() -> bool:
     return install_fa4_entry_point_wrapper(
         _FA4_VARLEN_SOFTCAP_ATTR, _with_varlen_softcap_refusal, "the softcap refusal on the varlen kernel"
     )
+
+
+def sm100_fa4_sliding_opt_enabled() -> bool:
+    return is_datacenter_blackwell_gpu() and env_flag(FA4_SM100_SLIDING_OPT_ENV, True)
+
+
+def install_fa4_sm100_sliding_optimizations() -> bool:
+    """Enable SM100/SM103 FA4 sliding-window backward GQA packing and forward CLC scheduling.
+
+    Targets ``flash-attn-4==4.0.0b37``:
+    - ``_bwd_pack_gqa_heuristic`` divides its packing gain by full ``seqlen_q`` even for ``local=True`` sliding
+      windows, disabling backward packing on 4k/16k batch-1 sliding layers while full-causal calls already pick the
+      right mode; returning ``True`` for ``local=True`` recovers sliding backward packing without regressing full
+      causal.
+    - ``utils._get_use_clc_scheduler_default`` defaults to ``False`` in ``4.0.0b37`` (enabled upstream in FA#3062)
+      and FA4 already guards ``use_clc_scheduler`` away from varlen MHA, dense non-causal, and hd256 2CTA.
+
+    Both hooks are attribute/signature checked, idempotent, gated on datacenter Blackwell (SM100/SM103/SM110), and
+    respect ``HALO_SM100_FA4_SLIDING_OPT=0`` and explicit ``FA_CLC``/``FLASH_ATTENTION_BWD_PACK_GQA`` overrides."""
+    if not sm100_fa4_sliding_opt_enabled():
+        return False
+    ensure_fa4_kernel_cache_env()
+    try:
+        import flash_attn.cute.interface as cute_interface  # noqa: PLC0415
+        import flash_attn.cute.utils as cute_utils  # noqa: PLC0415
+    except ImportError:
+        return False
+
+    patched_heuristic = False
+    orig_heuristic = getattr(cute_interface, "_bwd_pack_gqa_heuristic", None)
+    if callable(orig_heuristic):
+        if getattr(orig_heuristic, "_halo_local_bwd_pack_gqa", False):
+            patched_heuristic = True
+        else:
+            params = list(inspect.signature(orig_heuristic).parameters)
+            if "local" in params:
+                local_idx = params.index("local")
+
+                def _window_aware_bwd_pack_gqa_heuristic(*args, **kwargs) -> bool:
+                    if sm100_fa4_sliding_opt_enabled():
+                        is_local = (
+                            kwargs["local"]
+                            if "local" in kwargs
+                            else (args[local_idx] if len(args) > local_idx else False)
+                        )
+                        if is_local:
+                            return True
+                    return orig_heuristic(*args, **kwargs)
+
+                _window_aware_bwd_pack_gqa_heuristic._halo_local_bwd_pack_gqa = True
+                cute_interface._bwd_pack_gqa_heuristic = _window_aware_bwd_pack_gqa_heuristic
+                patched_heuristic = True
+
+    patched_clc = False
+    orig_clc_getter = getattr(cute_utils, "_get_use_clc_scheduler_default", None)
+    if callable(orig_clc_getter):
+        if getattr(orig_clc_getter, "_halo_sm100_clc", False):
+            patched_clc = True
+        else:
+
+            def _clc_scheduler_default() -> bool:
+                raw = os.environ.get(_FA4_CLC_ENV)
+                if raw is not None and raw != "":
+                    return raw == "1"
+                if sm100_fa4_sliding_opt_enabled():
+                    return True
+                return bool(orig_clc_getter())
+
+            _clc_scheduler_default._halo_sm100_clc = True
+            cute_utils._get_use_clc_scheduler_default = _clc_scheduler_default
+            patched_clc = True
+
+    if patched_heuristic or patched_clc:
+        report_backend(
+            "attention.fa4_sm100",
+            "sliding_opt",
+            local_bwd_pack=patched_heuristic,
+            clc=patched_clc,
+        )
+    return patched_heuristic or patched_clc
 
 
 def patch_sdpa_for_wide_heads() -> None:
@@ -242,6 +326,7 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
             return
         if effective_attn_implementation(config) != "flash_attention_4":
             return
+        install_fa4_sm100_sliding_optimizations()
 
         # With and without the window, as a row no longer than it dispatches the windowless kernel. transformers' flash
         # path pads the value up to the query/key width, so the value width keys no kernel of its own.

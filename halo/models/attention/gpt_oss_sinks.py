@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import enum
 import functools
 import logging
@@ -12,6 +13,8 @@ import torch
 from transformers import AutoConfig, AutoModelForCausalLM, PreTrainedModel
 from transformers.models.gpt_oss.modeling_gpt_oss import GptOssPreTrainedModel
 
+from halo.env import env_flag
+from halo.hardware import is_datacenter_blackwell_gpu
 from halo.models.attention.fa4_entry_points import install_fa4_entry_point_wrapper
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.model_classes import mapped_model_class
@@ -39,6 +42,13 @@ NEUTRALIZED_TEACHER_SINKS_COST = (
 )
 
 _FA4_RESCALE_ATTR = "_halo_trainable_sink_rescale"
+_NEUTRALIZED_FWD_ATTR = "_halo_neutralized_sinks_orig_forward"
+_FA4_SLIDING_OPT_ENV = "HALO_SM100_FA4_SLIDING_OPT"
+# Scoped to neutralized GptOssAttention forwards so FA4 can drop the no-op sink tensor (unlocking bwd_pack_gqa and
+# S ping-pong) without altering ``attn.sinks`` parameters, FSDP2 sharding, or a live teacher in the same process.
+_IN_NEUTRALIZED_SINKS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_halo_in_neutralized_sinks", default=False
+)
 
 # A fraction of the dtype's minimum, as a bf16 dtype-min sink loaded at fp32 sits just above fp32's own minimum.
 _NEUTRALIZED_SINK_FRACTION = 0.99
@@ -127,14 +137,47 @@ def _gpt_oss_sink_attentions(model, model_config=None):
             yield index, getattr(attn, "original_attention", attn)
 
 
+def _wrap_neutralized_sinks_forward(attn) -> None:
+    if hasattr(attn, _NEUTRALIZED_FWD_ATTR):
+        return
+    orig_forward = attn.forward
+
+    @functools.wraps(orig_forward)
+    def _forward_with_neutralized_sinks(*args, **kwargs):
+        if not env_flag(_FA4_SLIDING_OPT_ENV, True):
+            return orig_forward(*args, **kwargs)
+        token = _IN_NEUTRALIZED_SINKS.set(True)
+        try:
+            return orig_forward(*args, **kwargs)
+        finally:
+            _IN_NEUTRALIZED_SINKS.reset(token)
+
+    setattr(attn, _NEUTRALIZED_FWD_ATTR, orig_forward)
+    attn.forward = _forward_with_neutralized_sinks
+
+
+def _unwrap_neutralized_sinks_forward(attn) -> None:
+    orig_forward = getattr(attn, _NEUTRALIZED_FWD_ATTR, None)
+    if orig_forward is not None:
+        attn.forward = orig_forward
+        delattr(attn, _NEUTRALIZED_FWD_ATTR)
+
+
 def _reset_gpt_oss_sinks(
     model: PreTrainedModel,
     model_config: AutoConfig,
     attn_implementation: str | None = None,
 ) -> int:
     """``flash_attention_2`` gets ``sinks = None``, as its s_aux path rejects any tensor; every other backend reads the
-    parameter's shape, so it is filled with ``dtype.min`` and frozen."""
+    parameter's shape, so it is filled with ``dtype.min`` and frozen. On datacenter Blackwell ``flash_attention_4``,
+    each neutralized attention layer also scopes a ContextVar so the FA4 wrapper drops the no-op sink tensor at call
+    time while keeping ``attn.sinks`` intact for parameters, weight-sync and checkpoints."""
     use_none = attn_implementation == "flash_attention_2"
+    bypass_fa4_sink = (
+        attn_implementation == "flash_attention_4"
+        and is_datacenter_blackwell_gpu()
+        and env_flag(_FA4_SLIDING_OPT_ENV, True)
+    )
     reset_count = 0
     with torch.no_grad():
         for _, attn in _gpt_oss_sink_attentions(model, model_config):
@@ -149,10 +192,17 @@ def _reset_gpt_oss_sinks(
             else:
                 attn.sinks.fill_(neutralized_sink_value(attn.sinks.dtype))
                 attn.sinks.requires_grad_(False)
+                if bypass_fa4_sink:
+                    _wrap_neutralized_sinks_forward(attn)
             reset_count += 1
 
     if reset_count > 0:
-        mode = "set to None (FA2)" if use_none else "filled with dtype min, frozen"
+        if use_none:
+            mode = "set to None (FA2)"
+        elif bypass_fa4_sink:
+            mode = "filled with dtype min, frozen (FA4 sink-less bypass active)"
+        else:
+            mode = "filled with dtype min, frozen"
         if is_global_main_process():
             logger.info(f"Disabled attention sinks in {reset_count} GptOss layers ({mode})")
     return reset_count
@@ -161,6 +211,7 @@ def _reset_gpt_oss_sinks(
 def _set_gpt_oss_sinks_trainable(model: PreTrainedModel, model_config: AutoConfig, *, trainable: bool) -> int:
     touched = 0
     for _, attn in _gpt_oss_sink_attentions(model, model_config):
+        _unwrap_neutralized_sinks_forward(attn)
         sinks = getattr(attn, "sinks", None)
         if isinstance(sinks, torch.nn.Parameter):
             sinks.requires_grad_(trainable)
@@ -191,11 +242,13 @@ def _with_sink_grad(fn, varlen: bool):
 
     @functools.wraps(fn)
     def wrapped(q, k, v, *args, learnable_sink=None, return_lse=False, **kwargs):
-        if not _sink_trains(learnable_sink):
-            return fn(q, k, v, *args, learnable_sink=learnable_sink, return_lse=return_lse, **kwargs)
-        # return_lse=True makes the backward consume dlse.
-        out, lse = fn(q, k, v, *args, learnable_sink=None, return_lse=True, **kwargs)
-        return _rescale(out, lse, learnable_sink, head_dim=lse_head_dim)
+        if _sink_trains(learnable_sink):
+            # return_lse=True makes the backward consume dlse.
+            out, lse = fn(q, k, v, *args, learnable_sink=None, return_lse=True, **kwargs)
+            return _rescale(out, lse, learnable_sink, head_dim=lse_head_dim)
+        if learnable_sink is not None and _IN_NEUTRALIZED_SINKS.get():
+            learnable_sink = None
+        return fn(q, k, v, *args, learnable_sink=learnable_sink, return_lse=return_lse, **kwargs)
 
     return wrapped
 
