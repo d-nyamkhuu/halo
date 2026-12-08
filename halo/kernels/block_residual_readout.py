@@ -11,8 +11,13 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.env import env_flag
+from halo.hardware import device_capability
+
 _MAX_QUERIES = 8
 _MAX_STATES = 64
+_SPLIT_H_MAX_MAIN = 2048
+_SPLIT_H_DEFAULT_OFF_CAPS = frozenset({(12, 0), (12, 1)})
 
 _FWD_NO_SPECIALIZE = [
     "stride_b_tok",
@@ -33,6 +38,25 @@ _BWD_NO_SPECIALIZE = [
     "num_blocks",
     "num_states",
 ]
+
+
+def block_residual_split_h_enabled(device_index: int | None = None) -> bool:
+    """Split non-power-of-2 Q=1 hidden dimensions into ``(H_main, H_tail)`` tiles (default off on SM120/121)."""
+    default = not torch.cuda.is_available() or device_capability(device_index) not in _SPLIT_H_DEFAULT_OFF_CAPS
+    return env_flag("HALO_BLOCK_RESIDUAL_SPLIT_H", default=default)
+
+
+def _split_h_dims(hidden_size: int) -> tuple[int, int] | None:
+    """Return ``(h_main, h_tail)`` power-of-two tiles when ``hidden_size`` would waste >=25% lanes if padded."""
+    if hidden_size <= 64 or (hidden_size & (hidden_size - 1)) == 0:
+        return None
+    h_main = 1 << (hidden_size.bit_length() - 1)
+    if h_main > _SPLIT_H_MAX_MAIN:
+        return None
+    h_tail = max(64, triton.next_power_of_2(hidden_size - h_main))
+    if h_tail > h_main // 2:
+        return None
+    return h_main, h_tail
 
 
 def _block_h(hidden_size: int, num_queries: int) -> int:
@@ -74,6 +98,8 @@ def _block_residual_fwd_q1_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_H: tl.constexpr,
     SINGLE_TILE: tl.constexpr,
+    HAS_TAIL: tl.constexpr,
+    H_TAIL: tl.constexpr,
 ):
     tok = tl.program_id(0).to(tl.int64)
     if tok >= num_tokens:
@@ -86,15 +112,29 @@ def _block_residual_fwd_q1_kernel(
 
     if SINGLE_TILE:
         h_offs = tl.arange(0, BLOCK_H)
-        h_mask = h_offs < hidden_size
-        q_vec = tl.load(query_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+        if HAS_TAIL:
+            h_mask = None
+            h_other = None
+            t_offs = BLOCK_H + tl.arange(0, H_TAIL)
+            t_mask = t_offs < hidden_size
+        else:
+            h_mask = h_offs < hidden_size
+            h_other = 0.0
+        q_vec = tl.load(query_ptr + h_offs, mask=h_mask, other=h_other).to(tl.float32)
+        if HAS_TAIL:
+            q_t = tl.load(query_ptr + t_offs, mask=t_mask, other=0.0).to(tl.float32)
 
     for n in range(num_blocks):
         s_base = block_ptr + tok * stride_b_tok + n * stride_b_blk
         if SINGLE_TILE:
-            s_vec = tl.load(s_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+            s_vec = tl.load(s_base + h_offs, mask=h_mask, other=h_other).to(tl.float32)
+            if HAS_TAIL:
+                s_t = tl.load(s_base + t_offs, mask=t_mask, other=0.0).to(tl.float32)
             sq_sum = tl.sum(s_vec * s_vec, axis=0)
             dot_raw = tl.sum(q_vec * s_vec, axis=0)
+            if HAS_TAIL:
+                sq_sum += tl.sum(s_t * s_t, axis=0)
+                dot_raw += tl.sum(q_t * s_t, axis=0)
         else:
             sq_sum = tl.full((), 0.0, dtype=tl.float32)
             dot_raw = tl.full((), 0.0, dtype=tl.float32)
@@ -112,9 +152,14 @@ def _block_residual_fwd_q1_kernel(
 
     p_base = partial_ptr + tok * stride_p_tok
     if SINGLE_TILE:
-        p_vec = tl.load(p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+        p_vec = tl.load(p_base + h_offs, mask=h_mask, other=h_other).to(tl.float32)
+        if HAS_TAIL:
+            p_t = tl.load(p_base + t_offs, mask=t_mask, other=0.0).to(tl.float32)
         p_sq = tl.sum(p_vec * p_vec, axis=0)
         p_dot = tl.sum(q_vec * p_vec, axis=0)
+        if HAS_TAIL:
+            p_sq += tl.sum(p_t * p_t, axis=0)
+            p_dot += tl.sum(q_t * p_t, axis=0)
     else:
         p_sq = tl.full((), 0.0, dtype=tl.float32)
         p_dot = tl.full((), 0.0, dtype=tl.float32)
@@ -142,13 +187,21 @@ def _block_residual_fwd_q1_kernel(
 
     if SINGLE_TILE:
         out_vec = p_coeff * p_vec
+        if HAS_TAIL:
+            out_t = p_coeff * p_t
         for n in range(num_blocks):
-            s_vec = tl.load(block_ptr + tok * stride_b_tok + n * stride_b_blk + h_offs, mask=h_mask, other=0.0).to(
-                tl.float32
-            )
+            s_base = block_ptr + tok * stride_b_tok + n * stride_b_blk
+            s_vec = tl.load(s_base + h_offs, mask=h_mask, other=h_other).to(tl.float32)
+            if HAS_TAIL:
+                s_t = tl.load(s_base + t_offs, mask=t_mask, other=0.0).to(tl.float32)
             coeff = tl.sum(tl.where(n_offs == n, coeff_vec, 0.0), axis=0)
             out_vec += coeff * s_vec
-        tl.store(out_ptr + tok * hidden_size + h_offs, out_vec, mask=h_mask)
+            if HAS_TAIL:
+                out_t += coeff * s_t
+        out_base = out_ptr + tok * hidden_size
+        tl.store(out_base + h_offs, out_vec, mask=h_mask)
+        if HAS_TAIL:
+            tl.store(out_base + t_offs, out_t, mask=t_mask)
     else:
         for start in range(0, hidden_size, BLOCK_H):
             h = start + tl.arange(0, BLOCK_H)
@@ -294,6 +347,8 @@ def _block_residual_bwd_q1_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_H: tl.constexpr,
     SINGLE_TILE: tl.constexpr,
+    HAS_TAIL: tl.constexpr,
+    H_TAIL: tl.constexpr,
 ):
     tok = tl.program_id(0).to(tl.int64)
     if tok >= num_tokens:
@@ -308,16 +363,32 @@ def _block_residual_bwd_q1_kernel(
 
     if SINGLE_TILE:
         h_offs = tl.arange(0, BLOCK_H)
-        h_mask = h_offs < hidden_size
-        q_vec = tl.load(query_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
-        g_vec = tl.load(grad_out_ptr + tok * hidden_size + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+        g_base = grad_out_ptr + tok * hidden_size
+        if HAS_TAIL:
+            h_mask = None
+            h_other = None
+            t_offs = BLOCK_H + tl.arange(0, H_TAIL)
+            t_mask = t_offs < hidden_size
+        else:
+            h_mask = h_offs < hidden_size
+            h_other = 0.0
+        q_vec = tl.load(query_ptr + h_offs, mask=h_mask, other=h_other).to(tl.float32)
+        g_vec = tl.load(g_base + h_offs, mask=h_mask, other=h_other).to(tl.float32)
+        if HAS_TAIL:
+            q_t = tl.load(query_ptr + t_offs, mask=t_mask, other=0.0).to(tl.float32)
+            g_t = tl.load(g_base + t_offs, mask=t_mask, other=0.0).to(tl.float32)
 
     for n in range(num_blocks):
         s_base = block_ptr + tok * stride_b_tok + n * stride_b_blk
         if SINGLE_TILE:
-            s_vec = tl.load(s_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+            s_vec = tl.load(s_base + h_offs, mask=h_mask, other=h_other).to(tl.float32)
+            if HAS_TAIL:
+                s_t = tl.load(s_base + t_offs, mask=t_mask, other=0.0).to(tl.float32)
             gs = tl.sum(g_vec * s_vec, axis=0)
             qs = tl.sum(q_vec * s_vec, axis=0)
+            if HAS_TAIL:
+                gs += tl.sum(g_t * s_t, axis=0)
+                qs += tl.sum(q_t * s_t, axis=0)
         else:
             gs = tl.full((), 0.0, dtype=tl.float32)
             qs = tl.full((), 0.0, dtype=tl.float32)
@@ -334,9 +405,14 @@ def _block_residual_bwd_q1_kernel(
 
     p_base = partial_ptr + tok * stride_p_tok
     if SINGLE_TILE:
-        p_vec = tl.load(p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+        p_vec = tl.load(p_base + h_offs, mask=h_mask, other=h_other).to(tl.float32)
+        if HAS_TAIL:
+            p_t = tl.load(p_base + t_offs, mask=t_mask, other=0.0).to(tl.float32)
         p_gs = tl.sum(g_vec * p_vec, axis=0)
         p_qs = tl.sum(q_vec * p_vec, axis=0)
+        if HAS_TAIL:
+            p_gs += tl.sum(g_t * p_t, axis=0)
+            p_qs += tl.sum(q_t * p_t, axis=0)
     else:
         p_gs = tl.full((), 0.0, dtype=tl.float32)
         p_qs = tl.full((), 0.0, dtype=tl.float32)
@@ -370,8 +446,11 @@ def _block_residual_bwd_q1_kernel(
             s_base = block_ptr + tok * stride_b_tok + n * stride_b_blk
             ds_base = dblock_ptr + tok * stride_db_tok + n * stride_db_blk
             if SINGLE_TILE:
-                s_vec = tl.load(s_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                s_vec = tl.load(s_base + h_offs, mask=h_mask, other=h_other).to(tl.float32)
                 tl.store(ds_base + h_offs, rstd * (w * g_vec + alpha_dz * q_vec - c_n * s_vec), mask=h_mask)
+                if HAS_TAIL:
+                    s_t = tl.load(s_base + t_offs, mask=t_mask, other=0.0).to(tl.float32)
+                    tl.store(ds_base + t_offs, rstd * (w * g_t + alpha_dz * q_t - c_n * s_t), mask=t_mask)
             else:
                 for start in range(0, hidden_size, BLOCK_H):
                     h = start + tl.arange(0, BLOCK_H)
@@ -389,6 +468,8 @@ def _block_residual_bwd_q1_kernel(
         dp_base = dpartial_ptr + tok * stride_dp_tok
         if SINGLE_TILE:
             tl.store(dp_base + h_offs, p_rstd * (p_w * g_vec + p_alpha_dz * q_vec - p_c * p_vec), mask=h_mask)
+            if HAS_TAIL:
+                tl.store(dp_base + t_offs, p_rstd * (p_w * g_t + p_alpha_dz * q_t - p_c * p_t), mask=t_mask)
         else:
             for start in range(0, hidden_size, BLOCK_H):
                 h = start + tl.arange(0, BLOCK_H)
@@ -607,6 +688,12 @@ class _BlockResidualReadout(torch.autograd.Function):
             block_n = _block_n(num_states)
             warps = _num_warps(block_h, num_queries)
             if num_queries == 1:
+                split_dims = _split_h_dims(hidden) if block_residual_split_h_enabled(partial.device.index) else None
+                if split_dims is not None:
+                    block_h, h_tail = split_dims
+                    single_tile, has_tail, warps = True, True, 4
+                else:
+                    h_tail, single_tile, has_tail = 64, hidden <= block_h, False
                 _block_residual_fwd_q1_kernel[(num_tokens,)](
                     b_flat,
                     p_flat,
@@ -625,7 +712,9 @@ class _BlockResidualReadout(torch.autograd.Function):
                     scale,
                     BLOCK_N=block_n,
                     BLOCK_H=block_h,
-                    SINGLE_TILE=hidden <= block_h,
+                    SINGLE_TILE=single_tile,
+                    HAS_TAIL=has_tail,
+                    H_TAIL=h_tail,
                     num_warps=warps,
                 )
             else:
@@ -686,6 +775,12 @@ class _BlockResidualReadout(torch.autograd.Function):
             block_n = _block_n(num_states)
             warps = _num_warps(block_h, num_queries)
             if num_queries == 1:
+                split_dims = _split_h_dims(hidden) if block_residual_split_h_enabled(p_flat.device.index) else None
+                if split_dims is not None:
+                    block_h, h_tail = split_dims
+                    single_tile, has_tail, warps = True, True, 4
+                else:
+                    h_tail, single_tile, has_tail = 64, hidden <= block_h, False
                 _block_residual_bwd_q1_kernel[(num_tokens,)](
                     b_flat,
                     p_flat,
@@ -712,7 +807,9 @@ class _BlockResidualReadout(torch.autograd.Function):
                     WRITE_DZ_RSTD=needs_queries,
                     BLOCK_N=block_n,
                     BLOCK_H=block_h,
-                    SINGLE_TILE=hidden <= block_h,
+                    SINGLE_TILE=single_tile,
+                    HAS_TAIL=has_tail,
+                    H_TAIL=h_tail,
                     num_warps=warps,
                 )
             else:

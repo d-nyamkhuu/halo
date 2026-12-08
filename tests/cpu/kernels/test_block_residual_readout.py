@@ -5,7 +5,13 @@ from __future__ import annotations
 import pytest
 import torch
 
-from halo.kernels.block_residual_readout import block_residual_readout
+import halo.kernels.block_residual_readout as block_residual_mod
+from halo.distributed.rank_uniform_env import rank_uniform_settings
+from halo.kernels.block_residual_readout import (
+    _split_h_dims,
+    block_residual_readout,
+    block_residual_split_h_enabled,
+)
 
 
 def _eager_readout(
@@ -46,6 +52,47 @@ def test_cpu_fallback_matches_eager_forward_and_backward(num_queries, num_blocks
     assert torch.allclose(partial.grad, ref_p.grad, atol=1e-5, rtol=1e-5)
     if train_q:
         assert torch.allclose(queries.grad, ref_q.grad, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("hidden", "expected"),
+    [
+        (64, None),
+        (1024, None),
+        (2048, None),
+        (4096, None),
+        (2304, (2048, 256)),
+        (2240, (2048, 256)),
+        (2560, (2048, 512)),
+        (3072, (2048, 1024)),
+        (3584, None),
+        (1280, (1024, 256)),
+        (4608, None),
+    ],
+)
+def test_split_h_dims_selection(hidden, expected):
+    assert _split_h_dims(hidden) == expected
+
+
+def test_split_h_kill_switch_and_rank_uniform(monkeypatch):
+    monkeypatch.delenv("HALO_BLOCK_RESIDUAL_SPLIT_H", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert block_residual_split_h_enabled() is True
+    assert rank_uniform_settings()["HALO_BLOCK_RESIDUAL_SPLIT_H"] is True
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    for cap, expected in [((9, 0), True), ((10, 0), True), ((10, 3), True), ((12, 0), False), ((12, 1), False)]:
+        monkeypatch.setattr(block_residual_mod, "device_capability", lambda _dev=None, c=cap: c)
+        assert block_residual_split_h_enabled() is expected
+
+    monkeypatch.setattr(block_residual_mod, "device_capability", lambda _dev=None: (12, 0))
+    monkeypatch.setenv("HALO_BLOCK_RESIDUAL_SPLIT_H", "1")
+    assert block_residual_split_h_enabled() is True
+    assert rank_uniform_settings()["HALO_BLOCK_RESIDUAL_SPLIT_H"] is True
+
+    monkeypatch.setenv("HALO_BLOCK_RESIDUAL_SPLIT_H", "0")
+    assert block_residual_split_h_enabled() is False
+    assert rank_uniform_settings()["HALO_BLOCK_RESIDUAL_SPLIT_H"] is False
 
 
 if __name__ == "__main__":
