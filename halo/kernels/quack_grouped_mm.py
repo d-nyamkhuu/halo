@@ -18,6 +18,7 @@ import torch.nn.functional as F
 from halo.env import env_flag, env_str, parse_flag
 from halo.hardware import device_capability
 from halo.kernels.moe_route_sort import get_cu_seqlens
+from halo.kernels.triton_fast_launch import fast_dispatch_enabled
 from halo.log import report_backend
 
 logger = logging.getLogger(__name__)
@@ -58,6 +59,29 @@ class QuackScheduleConfig:
     max_swizzle_size: int = 8
 
 
+# Pre-allocated schedule singletons so hot-path grouped GEMM dispatch avoids per-call dataclass construction.
+_SCHED_SM120 = QuackScheduleConfig(
+    tile_m=128, tile_n=128, cluster_m=1, cluster_n=1, pingpong=True, persistent=True, dynamic_scheduler=True
+)
+_SCHED_SM90_STATIC = QuackScheduleConfig(
+    tile_m=128, tile_n=192, cluster_m=2, cluster_n=1, pingpong=True, persistent=True, dynamic_scheduler=False
+)
+_SCHED_SM90_DYNAMIC = QuackScheduleConfig(
+    tile_m=128, tile_n=192, cluster_m=2, cluster_n=1, pingpong=True, persistent=True, dynamic_scheduler=True
+)
+_SCHED_SM100_CLC = QuackScheduleConfig(
+    tile_m=256, tile_n=256, cluster_m=2, cluster_n=1, pingpong=False, persistent=True, dynamic_scheduler=True
+)
+_SCHED_SM100_STATIC = QuackScheduleConfig(
+    tile_m=256, tile_n=256, cluster_m=2, cluster_n=1, pingpong=False, persistent=True, dynamic_scheduler=False
+)
+_SCHED_FALLBACK = QuackScheduleConfig(
+    tile_m=128, tile_n=128, cluster_m=1, cluster_n=1, pingpong=False, persistent=True, dynamic_scheduler=False
+)
+
+_get_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+
+
 # Shape-invariant thin-dispatch cache:
 # key -> (compiled_fn, epi_args, sched_args, launch_arity, make_varlen, sem_cfg)
 # where sem_cfg is None for static/CLC plans or (max_clusters, max_swizzle, make_scheduler_args, sem_sched_cache)
@@ -85,6 +109,8 @@ def clear_quack_fast_cache() -> None:
 
 
 def _current_cuda_stream_id(device_index: int) -> int:
+    if _get_raw_stream is not None:
+        return int(_get_raw_stream(device_index))
     return int(torch.cuda.current_stream(device_index).cuda_stream)
 
 
@@ -300,9 +326,37 @@ def use_quack_grouped_mm(device_index: int, *, ep_size: int = 1) -> bool:
     cap = device_capability(device_index)
     if cap not in _SUPPORTED_CAPS:
         return False
-    if not quack_grouped_mm_enabled(device_index):
+    if not env_flag("HALO_QUACK_GROUPED_MM", default=cap in _DEFAULT_ON_CAPS):
         return False
-    return _ensure_quack_064_ragged_tma_patch(device_index) != PATCH_STATE_UNUSABLE
+    return _patch_state_fast(device_index, cap) != PATCH_STATE_UNUSABLE
+
+
+def _patch_state_fast(device_index: int, cap: tuple[int, int]) -> str:
+    if (
+        fast_dispatch_enabled()
+        and _ensure_quack_064_ragged_tma_patch is _DEFAULT_ENSURE_PATCH
+        and _quack_064_ragged_tma_state is not None
+        and cap in _SUPPORTED_CAPS
+    ):
+        return _quack_064_ragged_tma_state
+    return _ensure_quack_064_ragged_tma_patch(device_index)
+
+
+def _use_quack_for_cuda_device(device_index: int) -> bool:
+    """Fast eligibility check for tensors already known to reside on CUDA (skips repeated ``is_available``)."""
+    if not fast_dispatch_enabled():
+        return use_quack_grouped_mm(device_index)
+    if _import_quack_gemm() is None:
+        return False
+    cap = device_capability(device_index)
+    if cap not in _SUPPORTED_CAPS:
+        return False
+    if not env_flag("HALO_QUACK_GROUPED_MM", default=cap in _DEFAULT_ON_CAPS):
+        return False
+    return _patch_state_fast(device_index, cap) != PATCH_STATE_UNUSABLE
+
+
+_DEFAULT_ENSURE_PATCH = _ensure_quack_064_ragged_tma_patch
 
 
 def quack_sm90_dynamic_mode() -> str:
@@ -364,6 +418,25 @@ def needs_sm90_dynamic_warmup(device_index: int, *, ep_size: int = 1) -> bool:
     return quack_sm90_dynamic_mode() == "auto"
 
 
+def _resolve_schedule_for_cap(
+    cap: tuple[int, int],
+    *,
+    total_rows: int | None = None,
+    num_experts: int | None = None,
+) -> QuackScheduleConfig:
+    if cap in ((12, 0), (12, 1)):
+        return _SCHED_SM120
+    if cap == (9, 0):
+        return (
+            _SCHED_SM90_DYNAMIC
+            if _resolve_sm90_dynamic_scheduler(total_rows=total_rows, num_experts=num_experts)
+            else _SCHED_SM90_STATIC
+        )
+    if cap in ((10, 0), (10, 3)):
+        return _SCHED_SM100_CLC if quack_clc_scheduler_enabled() else _SCHED_SM100_STATIC
+    return _SCHED_FALLBACK
+
+
 def resolve_quack_schedule(
     device_index: int,
     *,
@@ -374,51 +447,10 @@ def resolve_quack_schedule(
 ) -> QuackScheduleConfig:
     """Pick the QuACK tile/cluster/persistence schedule from ``(major, minor)`` and workload shape."""
     del varlen_m, ep_size
-    cap = device_capability(device_index)
-
-    if cap in ((12, 0), (12, 1)):
-        return QuackScheduleConfig(
-            tile_m=128,
-            tile_n=128,
-            cluster_m=1,
-            cluster_n=1,
-            pingpong=True,
-            persistent=True,
-            dynamic_scheduler=True,
-        )
-
-    if cap == (9, 0):
-        sm90_dyn = _resolve_sm90_dynamic_scheduler(total_rows=total_rows, num_experts=num_experts)
-        return QuackScheduleConfig(
-            tile_m=128,
-            tile_n=192,
-            cluster_m=2,
-            cluster_n=1,
-            pingpong=True,
-            persistent=True,
-            dynamic_scheduler=sm90_dyn,
-        )
-
-    if cap in ((10, 0), (10, 3)):
-        return QuackScheduleConfig(
-            tile_m=256,
-            tile_n=256,
-            cluster_m=2,
-            cluster_n=1,
-            pingpong=False,
-            persistent=True,
-            dynamic_scheduler=_use_dynamic_scheduler(device_index),
-        )
-
-    # Portable fallback for any future capability added to _SUPPORTED_CAPS.
-    return QuackScheduleConfig(
-        tile_m=128,
-        tile_n=128,
-        cluster_m=1,
-        cluster_n=1,
-        pingpong=False,
-        persistent=True,
-        dynamic_scheduler=False,
+    return _resolve_schedule_for_cap(
+        device_capability(device_index),
+        total_rows=total_rows,
+        num_experts=num_experts,
     )
 
 
@@ -471,7 +503,7 @@ def can_run_quack_grouped_mm(
     dtype = mat_a.dtype
     if (dtype is not torch.bfloat16 and dtype is not torch.float16) or mat_b.dtype is not dtype:
         return False
-    if not use_quack_grouped_mm(mat_a.device.index, ep_size=ep_size):
+    if not _use_quack_for_cuda_device(mat_a.device.index):
         return False
     if mat_a.ndim != 2:
         return False
@@ -535,22 +567,16 @@ def _launch_quack_fast(
 ) -> bool:
     """Run QuACK via a shape-invariant cached TVM-FFI plan; returns False if upstream fast API is unavailable."""
     dev_idx = mat_a.device.index
-    patch_state = _ensure_quack_064_ragged_tma_patch(dev_idx)
+    cap = device_capability(dev_idx)
+    patch_state = _patch_state_fast(dev_idx, cap)
     if patch_state == PATCH_STATE_UNUSABLE:
         raise RuntimeError(
             "QuACK ragged-TMA patch state is UNUSABLE; refusing to launch unpatched QuACK kernel. "
             "Set HALO_QUACK_GROUPED_MM=0 for rank-uniform fallback to F.grouped_mm."
         )
-    ep_key = ep_size if ep_size > 1 else 1
     rows = total_rows if total_rows is not None else (out.shape[0] if varlen_m else mat_a.shape[1])
     experts = num_experts if num_experts is not None else (mat_b_kern.shape[0] if varlen_m else out.shape[0])
-    sched = resolve_quack_schedule(
-        dev_idx,
-        varlen_m=varlen_m,
-        ep_size=ep_key,
-        total_rows=rows,
-        num_experts=experts,
-    )
+    sched = _resolve_schedule_for_cap(cap, total_rows=rows, num_experts=experts)
     # fast_key includes the frozen QuackScheduleConfig (including sched.dynamic_scheduler), so SM90 STATIC
     # and DYNAMIC plans stay resident in _fast_plan_cache concurrently and never recompile when M/E_local
     # crosses SM90_DYNAMIC_MIN_ROWS_PER_EXPERT between calls or layers.
