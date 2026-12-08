@@ -294,8 +294,11 @@ def test_launch_cache_is_order_independent(device: torch.device) -> None:
     for name, ref_tensors in refs.items():
         for idx, (ref, got_f, got_r) in enumerate(zip(ref_tensors, fwd[name], rev[name], strict=True)):
             assert torch.equal(got_f, got_r), f"{name}[{idx}] differed between forward and reverse arrival order"
-            err = fro_rel_err(got_f, ref)
-            assert err <= _CACHE_ORDER_TOL, f"{name}[{idx}] fro_rel_err={err:.2e} > {_CACHE_ORDER_TOL}"
+            if ref.abs().max().item() == 0.0:
+                assert got_f.abs().max().item() == 0.0, f"{name}[{idx}] non-zero against zero reference"
+            else:
+                err = fro_rel_err(got_f, ref)
+                assert err <= _CACHE_ORDER_TOL, f"{name}[{idx}] fro_rel_err={err:.2e} > {_CACHE_ORDER_TOL}"
 
 
 def _layer_milliseconds(device: torch.device, lengths: tuple[int, ...] | None) -> float:
