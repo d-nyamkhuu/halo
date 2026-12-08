@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from halo.kernels.fused_glu import softcapped_silu_mul_eager
+from halo.kernels.grouped_mm import grouped_mm
 from halo.kernels.quack_gated_epilogue import (
     can_run_quack_softcapped_ffn,
     clear_quack_gated_epilogue_cache,
@@ -14,7 +15,6 @@ from halo.kernels.quack_gated_epilogue import (
     interleave_gate_up_inplace,
     quack_frozen_softcapped_ffn,
 )
-from halo.kernels.quack_grouped_mm import quack_grouped_mm_2d3d
 from tests.common.harness import gpu_test_main, record_check
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -52,10 +52,10 @@ def test_quack_frozen_softcapped_ffn_fwd_bwd_and_nograd_parity(gate_cap: float, 
 
     # Eager FP32-GLU reference
     x_ref = x_base.clone().requires_grad_(True)
-    pre_ref = quack_grouped_mm_2d3d(x_ref, w_gu, offs)
+    pre_ref = grouped_mm(x_ref, w_gu, offs=offs)
     g_ref, u_ref = pre_ref.chunk(2, dim=-1)
     post_ref = softcapped_silu_mul_eager(g_ref, u_ref, gate_cap, up_cap)
-    out_ref = quack_grouped_mm_2d3d(post_ref, w_dn, offs)
+    out_ref = grouped_mm(post_ref, w_dn, offs=offs)
     (dx_ref,) = torch.autograd.grad(out_ref, x_ref, dout)
 
     # Fused QuACK epilogue (grad enabled + no_grad checkpoint forward)
