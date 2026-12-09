@@ -359,6 +359,88 @@ def check_loop_fused_padded_packed_and_seq_idx() -> None:
     )
 
 
+@contextmanager
+def _env_var(name: str, value: str):
+    prev = os.environ.get(name)
+    os.environ[name] = value
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = prev
+
+
+def check_block_residual_fused_norm_parity() -> None:
+    """Fused Q=1 BlockResidual+RMSNorm (``HALO_BLOCK_RESIDUAL_FUSED_NORM=1``) matches ``=0`` on frozen-norm
+    un-gated sites (forward, input grads, and parameter grads including ``br.query``)."""
+    model = _build_loop_model()
+    for layer in model.layers:
+        for norm_name in ("input_layernorm", "post_attention_layernorm"):
+            norm = getattr(layer, norm_name, None)
+            if norm is not None and hasattr(norm, "weight") and norm.weight is not None:
+                norm.weight.requires_grad_(False)
+    vocab = TINY_INKLING2_LOOP_TEXT["vocab_size"]
+    gen = torch.Generator(device=DEV).manual_seed(40)
+    ids = torch.randint(0, vocab, (2, 24), device=DEV, generator=gen)
+    mask = torch.ones(2, 24, device=DEV, dtype=torch.long)
+    mask[1, 18:] = 0
+    calls = _capture_layer_calls(model, ids, attention_mask=mask)
+
+    orig_br_norm = inkling2_family.block_residual_readout_rms_norm
+    fused_hits = 0
+    checked = 0
+    for call_i, (idx, layer, args, kwargs) in enumerate(calls):
+        has_msg = (len(args) == 3 and args[2] is not None) or (kwargs.get("messages") is not None)
+        if has_msg:
+            continue
+        checked += 1
+        probe = torch.randn(args[0].shape, device=DEV, dtype=torch.float32, generator=gen)
+        pin_state: dict[str, torch.Tensor | None] = {"idx": None}
+        results = {}
+        for flag in ("0", "1"):
+            hits = 0
+
+            def _spy(*s_args, **s_kwargs):
+                nonlocal hits
+                hits += 1
+                return orig_br_norm(*s_args, **s_kwargs)
+
+            with (
+                _env_var("HALO_BLOCK_RESIDUAL_FUSED_NORM", flag),
+                patch.object(inkling2_family, "block_residual_readout_rms_norm", side_effect=_spy),
+            ):
+                layer.zero_grad(set_to_none=True)
+                c_args, c_kwargs = _clone_call(args, kwargs, requires_grad=True)
+                with _pinned_router(layer, pin_state, record=(flag == "0")), _env_fused(True):
+                    out = layer(*c_args, **c_kwargs)
+                (out.float() * probe).sum().backward()
+                results[flag] = (
+                    out.detach().clone(),
+                    [
+                        a.grad.detach().clone() if isinstance(a, torch.Tensor) and a.grad is not None else None
+                        for a in c_args
+                    ],
+                    {name: p.grad.detach().clone() for name, p in layer.named_parameters() if p.grad is not None},
+                    hits,
+                )
+        ref_out, ref_ag, ref_pg, ref_hits = results["0"]
+        fus_out, fus_ag, fus_pg, fus_hits = results["1"]
+        assert ref_hits == 0, f"call {call_i} L{idx}: fused BR+RMSNorm ran when flag=0"
+        fused_hits += fus_hits
+        torch.testing.assert_close(fus_out, ref_out, rtol=2e-2, atol=2e-2)
+        for i, (fg, rg) in enumerate(zip(fus_ag, ref_ag, strict=True)):
+            assert (fg is None) == (rg is None), f"call {call_i} L{idx} arg[{i}] grad presence mismatch"
+            if fg is not None:
+                torch.testing.assert_close(fg.float(), rg.float(), rtol=2e-2, atol=2e-2)
+        assert set(fus_pg) == set(ref_pg), f"call {call_i} L{idx} param grad keys mismatch"
+        for name in ref_pg:
+            torch.testing.assert_close(fus_pg[name].float(), ref_pg[name].float(), rtol=2e-2, atol=2e-2)
+    assert checked > 0 and fused_hits > 0, f"Expected fused BR+RMSNorm calls, got checked={checked}, hits={fused_hits}"
+    log(f"  block_residual_fused_norm: {checked} un-gated calls ({fused_hits} fused sites) matched fwd+bwd")
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_fused_layer", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
@@ -366,6 +448,7 @@ def run(ctx) -> dict:
     record_check(checks, "non_loop_padded_and_packed_bitwise", check_non_loop_padded_and_packed_bitwise)
     record_check(checks, "loop_subfusions_forced_eager_bitwise", check_loop_subfusions_forced_eager_bitwise)
     record_check(checks, "loop_fused_padded_packed_and_seq_idx", check_loop_fused_padded_packed_and_seq_idx)
+    record_check(checks, "block_residual_fused_norm_parity", check_block_residual_fused_norm_parity)
     return {"checks": checks}
 
 

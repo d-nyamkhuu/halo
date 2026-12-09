@@ -5,7 +5,12 @@ NVFP4 banks at Muse Spark's widths with a global scale per expert and gate/up ha
 same kernel with their own scales, on the binaries the warm-up compiles; and it times both paths on a real bank and
 the fused one on Spark's banks at EP8 and EP4."""
 
+import gc
+import os
+from contextlib import contextmanager
+
 import torch
+from torch.utils.checkpoint import checkpoint
 
 from halo.kernels.lowp.dequant_triton import (
     _mxfp8_bank_kernel,
@@ -13,7 +18,7 @@ from halo.kernels.lowp.dequant_triton import (
     dequantize_bank_triton,
     supports_fused_dequant,
 )
-from halo.kernels.lowp.frozen_bank import FrozenExpertBank, warm_fused_dequant_kernels
+from halo.kernels.lowp.frozen_bank import FrozenExpertBank, frozen_bank_grouped_mm, warm_fused_dequant_kernels
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
@@ -225,6 +230,142 @@ def check_spark_speed(metrics: dict[str, float]) -> None:
         log(f"  Spark layer at {experts} local experts: {layer_ms:.2f} ms per dequant of both banks")
 
 
+@contextmanager
+def _env_fast(enabled: bool):
+    prev = os.environ.get("HALO_FROZEN_BANK_FAST")
+    os.environ["HALO_FROZEN_BANK_FAST"] = "1" if enabled else "0"
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop("HALO_FROZEN_BANK_FAST", None)
+        else:
+            os.environ["HALO_FROZEN_BANK_FAST"] = prev
+
+
+def check_offs_zero_token_skip_bitwise() -> None:
+    """``dequantize_bank_triton(offs=...)`` skips zero-token experts without host sync and matches eager bit-for-bit
+    on every active expert, without compiling extra binaries beyond ``warm_fused_dequant_kernels``."""
+    generator = torch.Generator(device=DEV).manual_seed(7)
+    experts = 8
+    count_patterns = (
+        [5, 0, 12, 0, 0, 7, 0, 3],
+        [0, 4, 0, 9, 0, 0, 2, 0],  # expert 0 and last expert both empty
+        [0] * experts,  # all experts empty
+    )
+    for quant_format in ("nvfp4", "mxfp8"):
+        for n, k in SHAPES:
+            data, scales, global_scale = _bank(quant_format, experts, n, k, generator)
+            eager = _eager(data, scales, global_scale, quant_format)
+            bank = FrozenExpertBank(quant_format, data, scales, global_scale)
+            warm_fused_dequant_kernels([bank])
+            warmed = _compiled_binaries()
+            with _env_fast(True):
+                for counts in count_patterns:
+                    offs = torch.tensor(counts, dtype=torch.int32, device=DEV).cumsum(0)
+                    got = dequantize_bank_triton(data, scales, global_scale, quant_format, offs=offs)
+                    for e, c in enumerate(counts):
+                        if c > 0:
+                            diff = _bitwise_difference(got[e], eager[e])
+                            assert diff == 0, f"{quant_format} [{n},{k}] active expert {e}: {diff} bits differ"
+            after = _compiled_binaries()
+            assert after == warmed, f"{quant_format} [{n},{k}] offs path compiled {after - warmed} extra binaries"
+            log(f"  offs zero-skip {quant_format} [{n}, {k}]: active experts bit-identical, 0 extra compiles")
+
+
+def check_reentrant_checkpoint_reuse_and_no_leak() -> None:
+    """2-step GPU test of ``_FrozenBankGroupedMM`` under ``checkpoint(..., use_reentrant=True)`` (C1):
+    grads equal the unstashed path, dequants drop 3x -> 2x per step, and post-backward memory matches no-stash."""
+    generator = torch.Generator(device=DEV).manual_seed(11)
+    experts, h_dim, i_dim = 8, 512, 512
+    bank_gu = FrozenExpertBank("nvfp4", *_bank("nvfp4", experts, 2 * i_dim, h_dim, generator))
+    bank_dn = FrozenExpertBank("nvfp4", *_bank("nvfp4", experts, h_dim, i_dim, generator))
+    # Include empty experts to exercise offs-skip + ctx reuse together.
+    counts = [16, 0, 24, 0, 8, 16, 0, 16]
+    offs = torch.tensor(counts, dtype=torch.int32, device=DEV).cumsum(0)
+    total_tokens = sum(counts)
+    x_src = torch.randn((total_tokens, h_dim), device=DEV, dtype=torch.bfloat16, generator=generator) * 0.25
+    probe = torch.randn((total_tokens, h_dim), device=DEV, dtype=torch.bfloat16, generator=generator)
+
+    def _block(x_in: torch.Tensor) -> torch.Tensor:
+        gu = frozen_bank_grouped_mm(x_in, bank_gu, offs=offs)
+        act = torch.nn.functional.silu(gu[:, :i_dim]) * gu[:, i_dim:]
+        return frozen_bank_grouped_mm(act, bank_dn, offs=offs)
+
+    # Warm kernels before comparing memory_allocated().
+    for fast in (False, True):
+        with _env_fast(fast):
+            xw = x_src.detach().clone().requires_grad_(True)
+            yw = checkpoint(_block, xw, use_reentrant=True)
+            (yw * probe).sum().backward()
+            del xw, yw
+    gc.collect()
+    torch.cuda.synchronize()
+
+    grads: dict[str, list[torch.Tensor]] = {}
+    post_mem: dict[str, list[int]] = {}
+    deq_counts: dict[str, int] = {}
+    orig_deq = FrozenExpertBank.dequantize_linear
+
+    for label, fast, use_ckpt in (
+        ("no_stash_ckpt", False, True),
+        ("fast_ckpt", True, True),
+        ("fast_nockpt", True, False),
+    ):
+        calls = 0
+
+        def _count_deq(self, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return orig_deq(self, *args, **kwargs)
+
+        grads[label] = []
+        post_mem[label] = []
+        # Plain method swap (not MagicMock) so call_args_list never retains GPU tensors in memory_allocated().
+        FrozenExpertBank.dequantize_linear = _count_deq
+        try:
+            with _env_fast(fast):
+                for _step in range(2):
+                    x = x_src.detach().clone().requires_grad_(True)
+                    y = checkpoint(_block, x, use_reentrant=True) if use_ckpt else _block(x)
+                    loss = (y * probe).sum()
+                    loss.backward()
+                    g = x.grad.detach().cpu()
+                    del x, y, loss
+                    gc.collect()
+                    torch.cuda.synchronize()
+                    grads[label].append(g)
+                    post_mem[label].append(torch.cuda.memory_allocated())
+        finally:
+            FrozenExpertBank.dequantize_linear = orig_deq
+        deq_counts[label] = calls
+
+    # 2 projections x 2 steps: 3x dequant = 12 calls without stash, 2x dequant = 8 calls with ctx reuse.
+    assert deq_counts["no_stash_ckpt"] == 12, f"expected 12 dequants without stash, got {deq_counts['no_stash_ckpt']}"
+    assert deq_counts["fast_ckpt"] == 8, f"expected 8 dequants with ctx reuse, got {deq_counts['fast_ckpt']}"
+    assert deq_counts["fast_nockpt"] == 8, f"expected 8 dequants without checkpoint, got {deq_counts['fast_nockpt']}"
+    for step_i in range(2):
+        # Fast checkpointed vs fast uncheckpointed must match bitwise (same kernel & weight).
+        assert torch.equal(grads["fast_ckpt"][step_i], grads["fast_nockpt"][step_i]), (
+            f"step {step_i}: fast reentrant ckpt grad != uncheckpointed grad"
+        )
+        # Fast vs no-stash (QuACK vs F.grouped_mm) differ only by bf16 TensorCore accumulation order.
+        g_fast = grads["fast_ckpt"][step_i].float()
+        g_base = grads["no_stash_ckpt"][step_i].float()
+        cos = float(torch.nn.functional.cosine_similarity(g_fast.reshape(-1), g_base.reshape(-1), dim=0).item())
+        rel_l2 = float((g_fast - g_base).norm().item() / max(g_base.norm().item(), 1e-12))
+        assert cos >= 0.9999 and rel_l2 <= 5e-3, f"step {step_i}: fast vs no-stash cos={cos:.6f}, rel_l2={rel_l2:.3e}"
+        # Post-backward allocated memory must equal the no-stash arm to the exact byte (0 bytes leaked).
+        assert post_mem["fast_ckpt"][step_i] == post_mem["no_stash_ckpt"][step_i], (
+            f"step {step_i}: memory leak fast={post_mem['fast_ckpt'][step_i]} vs "
+            f"no_stash={post_mem['no_stash_ckpt'][step_i]}"
+        )
+    log(
+        f"  reentrant checkpoint C1: dequants {deq_counts['no_stash_ckpt']} -> {deq_counts['fast_ckpt']} "
+        f"(2 steps), grads matched, post-bwd mem {post_mem['fast_ckpt']} == {post_mem['no_stash_ckpt']}"
+    )
+
+
 @gpu_test_main(exact_world_size=1, prefix="frozen_bank_fused_dequant", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -233,6 +374,8 @@ def run(ctx) -> dict:
     record_check(checks, "bank_slices", check_bank_slices)
     record_check(checks, "per_half_global_bitwise", check_per_half_global_bitwise)
     record_check(checks, "warm_up_leaves_no_compile", check_warm_up_leaves_no_compile)
+    record_check(checks, "offs_zero_token_skip_bitwise", check_offs_zero_token_skip_bitwise)
+    record_check(checks, "reentrant_checkpoint_reuse_and_no_leak", check_reentrant_checkpoint_reuse_and_no_leak)
     record_check(checks, "speed", check_speed)
     record_check(checks, "spark_speed", lambda: check_spark_speed(metrics))
     return {"checks": checks, "metrics": metrics}

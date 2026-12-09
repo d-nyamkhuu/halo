@@ -13,6 +13,8 @@ from halo.callbacks.gradient_checkpointing_plan import MemoryReader, StepMemoryP
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.gradient_checkpointing_plan import (
     CHECKPOINTING_OFF,
+    RUN_PLAN_VERSION,
+    GradientCheckpointingPlan,
     PlanContext,
     StepMemory,
     apply_checkpointing_policy,
@@ -20,7 +22,9 @@ from halo.models.gradient_checkpointing_plan import (
     plan_budget_bytes,
     predict_peak,
     resolve_fractional_unchecked_layers,
+    resolve_per_pass_unchecked,
     resolve_plan_policy,
+    resolve_plan_policy_per_pass,
 )
 
 
@@ -552,6 +556,182 @@ def test_auto_gc_plan_runs_below_75_gib(monkeypatch, tmp_path):
     )
     assert cb is not None
     assert cb.total_device_bytes == 32 * 1024**3
+
+
+def test_per_pass_unchecked_selection_policy_and_apply(monkeypatch):
+    gib = 1024**3
+    monkeypatch.setenv("HALO_AUTO_GC_PER_LAYER", "1")
+    monkeypatch.setenv("HALO_AUTO_GC_PER_PASS", "1")
+    monkeypatch.setenv("HALO_AUTO_GC_FRACTIONAL", "1")
+    # 8-layer looped model (2 outer + 4x3-pass loop + 2 outer = 16 passes): Pass-0 is ~2 GiB, Pass-1/2 ~3.5 GiB.
+    layer_passes = (1, 1, 3, 3, 3, 3, 1, 1)
+    pass_costs = (
+        int(2.1 * gib),
+        int(2.1 * gib),
+        int(2.0 * gib),
+        int(3.5 * gib),
+        int(3.5 * gib),
+        int(2.0 * gib),
+        int(3.5 * gib),
+        int(3.5 * gib),
+        int(2.0 * gib),
+        int(3.5 * gib),
+        int(3.5 * gib),
+        int(2.0 * gib),
+        int(3.5 * gib),
+        int(3.5 * gib),
+        int(2.1 * gib),
+        int(2.1 * gib),
+    )
+    per_layer = (
+        int(2.1 * gib),
+        int(2.1 * gib),
+        int(9.0 * gib),
+        int(9.0 * gib),
+        int(9.0 * gib),
+        int(9.0 * gib),
+        int(2.1 * gib),
+        int(2.1 * gib),
+    )
+    step = StepMemory(
+        peak=int(12.0 * gib),
+        head_phase_peak=int(12.0 * gib),
+        backward_peak=int(11.5 * gib),
+        layer_recompute_bytes=int(3.5 * gib),
+        layer_input_bytes=int(0.1 * gib),
+        reserved_peak=int(12.2 * gib),
+        non_torch_bytes=int(1.0 * gib),
+        layer_recompute_bytes_per_layer=per_layer,
+        pass_recompute_bytes=pass_costs,
+    )
+    # +14 GiB headroom: physical-layer can only uncheck the 4 outer layers (4 passes = 8 GiB, can't afford a 9 GiB
+    # 3-pass looped layer), whereas per-pass can uncheck 4 Pass-0s + 3 outer layers = 7 passes (~13.6 GiB).
+    budget = int(26.0 * gib)
+    pp_unchecked, pp_pred = resolve_per_pass_unchecked(step, 8, budget, layer_passes)
+    assert len(pp_unchecked) == 7
+    assert pp_pred <= budget
+    assert all(pass_idx == 0 for _, pass_idx in pp_unchecked)
+
+    every_n, unchecked_layers, unchecked_passes, pred = resolve_plan_policy_per_pass(
+        step, 8, budget, layer_passes=layer_passes
+    )
+    assert every_n == 1
+    assert unchecked_layers == ()
+    assert unchecked_passes == pp_unchecked
+    assert pred == pp_pred
+
+    # Applying unchecked_passes clears checkpointing on 1-pass unchecked layers and annotates looped layers.
+    model = _DummyModel(8)
+    ckpt_count = apply_checkpointing_policy(model, 1, unchecked_passes=unchecked_passes, layer_passes=layer_passes)
+    assert ckpt_count == 5  # 4 looped layers (partially unchecked) + 1 remaining outer layer
+    for li in (2, 3, 4, 5):
+        assert model.layers[li].gradient_checkpointing is True
+        assert getattr(model.layers[li], "_halo_unchecked_passes", None) == frozenset({0})
+
+    # Kill-switch disables per-pass relaxation and falls back to physical-layer selection (4 outer layers).
+    monkeypatch.setenv("HALO_AUTO_GC_PER_PASS", "0")
+    _, ul_off, up_off, _ = resolve_plan_policy_per_pass(step, 8, budget, layer_passes=layer_passes)
+    assert up_off == ()
+    assert len(ul_off) == 4
+
+
+def test_per_pass_moe_equalization_and_ep_gt_2(monkeypatch):
+    gib = 1024**3
+    monkeypatch.setenv("HALO_AUTO_GC_PER_LAYER", "1")
+    monkeypatch.setenv("HALO_AUTO_GC_PER_PASS", "1")
+    monkeypatch.setenv("HALO_AUTO_GC_FRACTIONAL", "1")
+    # 4 layers: layer 0 dense (1 pass), layers 1..2 looped MoE (2 passes each), layer 3 dense (1 pass).
+    layer_passes = (1, 2, 2, 1)
+    layer_is_moe = (False, True, True, False)
+    # Layer 1 Pass-0 looks cheap (1.0 GiB), Layer 2 Pass-0 is heavy (2.5 GiB) -> EP=2 must equalize both to 2.5 GiB.
+    pass_costs = (
+        int(1.2 * gib),
+        int(1.0 * gib),
+        int(4.0 * gib),
+        int(2.5 * gib),
+        int(4.0 * gib),
+        int(1.2 * gib),
+    )
+    per_layer = (int(1.2 * gib), int(5.0 * gib), int(6.5 * gib), int(1.2 * gib))
+    step = StepMemory(
+        peak=int(10.0 * gib),
+        head_phase_peak=int(10.0 * gib),
+        backward_peak=int(9.5 * gib),
+        layer_recompute_bytes=int(4.0 * gib),
+        layer_input_bytes=0,
+        reserved_peak=int(10.0 * gib),
+        non_torch_bytes=0,
+        layer_recompute_bytes_per_layer=per_layer,
+        pass_recompute_bytes=pass_costs,
+    )
+    # Budget +4.9 GiB: both dense layers (2.4 GiB) + one equalized MoE Pass-0 (2.5 GiB) = 4.9 GiB; NOT two MoE Pass-0s.
+    chosen_ep2, pred_ep2 = resolve_per_pass_unchecked(
+        step, 4, int(14.9 * gib), layer_passes, layer_is_moe=layer_is_moe, ep_group_size=2
+    )
+    assert (0, 0) in chosen_ep2 and (3, 0) in chosen_ep2
+    assert sum(1 for li, _ in chosen_ep2 if layer_is_moe[li]) == 1
+    assert pred_ep2 == step.peak + 2 * int(1.2 * gib) + int(2.5 * gib)
+
+    # EP=4 excludes MoE passes completely, leaving only the 2 dense outer passes.
+    chosen_ep4, pred_ep4 = resolve_per_pass_unchecked(
+        step, 4, int(20.0 * gib), layer_passes, layer_is_moe=layer_is_moe, ep_group_size=4
+    )
+    assert chosen_ep4 == ((0, 0), (3, 0))
+    assert pred_ep4 == step.peak + 2 * int(1.2 * gib)
+
+
+def test_per_pass_length_mismatch_fallback_and_version(monkeypatch, tmp_path):
+    gib = 1024**3
+    monkeypatch.setenv("HALO_AUTO_GC_PER_LAYER", "1")
+    monkeypatch.setenv("HALO_AUTO_GC_PER_PASS", "1")
+    monkeypatch.setenv("HALO_AUTO_GC_FRACTIONAL", "1")
+    layer_passes = (1, 3, 3, 1)
+    # Deliberately wrong pass_recompute_bytes length (16 instead of 8).
+    step = StepMemory(
+        peak=int(10.0 * gib),
+        head_phase_peak=int(10.0 * gib),
+        backward_peak=int(9.5 * gib),
+        layer_recompute_bytes=int(2.0 * gib),
+        layer_input_bytes=0,
+        reserved_peak=int(10.0 * gib),
+        non_torch_bytes=0,
+        layer_recompute_bytes_per_layer=(int(1.0 * gib), int(6.0 * gib), int(6.0 * gib), int(1.0 * gib)),
+        pass_recompute_bytes=(int(1.0 * gib),) * 16,
+    )
+    pp_unchecked, pp_pred = resolve_per_pass_unchecked(step, 4, int(14.0 * gib), layer_passes)
+    assert pp_unchecked == ()
+    assert pp_pred == step.peak
+
+    # Callback must log per_pass="fallback" on length mismatch instead of failing silently.
+    model = _DummyModel(4)
+    ctx = PlanContext(
+        num_layers=4,
+        gradient_checkpointing=True,
+        every_n_layers_configured=False,
+        offload=False,
+        pp_size=1,
+        torch_compile=False,
+        trains_on_generated_rollouts=False,
+        auto_find_batch_size=False,
+        packed_rows=True,
+        multimodal_rows=False,
+        ep_group_size=1,
+        looped_layers=True,
+        layer_passes=layer_passes,
+        layer_is_moe=(False, False, False, False),
+        fingerprint={"num_layers": 4},
+    )
+    cb = gcp_cb.GradientCheckpointingPlanCallback(ctx, total_device_bytes=int(32.0 * gib))
+    cb._probe = SimpleNamespace(close=lambda: step)
+    reported = []
+    monkeypatch.setattr(gcp_cb, "report_backend", lambda *a, **kw: reported.append((a, kw)))
+    cb.on_step_end(SimpleNamespace(output_dir=str(tmp_path)), SimpleNamespace(global_step=2), None, model=model)
+    assert len(reported) == 1
+    assert reported[0][1]["per_pass"] == "fallback"
+
+    # m3: RUN_PLAN_VERSION bumped to 2 so v1 records with no unchecked_passes schema set floor 0.
+    assert RUN_PLAN_VERSION == 2
+    assert GradientCheckpointingPlan(every_n_layers=1, fingerprint={}).version == 2
 
 
 if __name__ == "__main__":

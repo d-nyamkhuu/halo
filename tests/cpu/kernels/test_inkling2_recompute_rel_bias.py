@@ -164,5 +164,29 @@ def test_tma_tiles_and_kill_switch(monkeypatch):
         rel_attn.device_smem_optin_bytes.cache_clear()
 
 
+def test_direct_bias_ring_build_capability_gate(monkeypatch):
+    try:
+        monkeypatch.delenv("HALO_INKLING2_BIAS_RING_DIRECT", raising=False)
+        for cap, exp_large_l in (
+            ((10, 0), True),
+            ((10, 3), True),
+            ((12, 0), False),
+            ((12, 1), False),
+            ((9, 0), False),
+        ):
+            rel_attn.device_capability.cache_clear()
+            with patch.object(torch.cuda, "get_device_capability", return_value=cap):
+                assert rel_attn._use_direct_bias_ring_build(0, 1024) is True
+                assert rel_attn._use_direct_bias_ring_build(0, 4096) is exp_large_l
+                assert rel_attn._use_direct_bias_ring_build(0, 16384) is exp_large_l
+        monkeypatch.setenv("HALO_INKLING2_BIAS_RING_DIRECT", "0")
+        rel_attn.device_capability.cache_clear()
+        with patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)):
+            assert rel_attn._use_direct_bias_ring_build(0, 1024) is False
+            assert rel_attn._use_direct_bias_ring_build(0, 4096) is False
+    finally:
+        rel_attn.device_capability.cache_clear()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
