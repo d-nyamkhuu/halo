@@ -29,11 +29,7 @@ from halo.kernels.inkling2_relative_attention import (
     inkling2_triton_attn_tma_enabled,
 )
 from halo.kernels.lowp.dequant_triton import frozen_bank_fast_enabled
-from halo.kernels.message_gate import (
-    inkling2_fused_layer_enabled,
-    message_gate_fast_tanh_enabled,
-    message_gate_split_h_enabled,
-)
+from halo.kernels.message_gate import inkling2_fused_layer_enabled, message_gate_split_h_enabled
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
@@ -109,7 +105,6 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_BLOCK_RESIDUAL_SPLIT_H": block_residual_split_h_enabled(),
         "HALO_BLOCK_RESIDUAL_FUSED_NORM": block_residual_fused_norm_enabled(),
         "HALO_MESSAGE_GATE_SPLIT_H": message_gate_split_h_enabled(),
-        "HALO_MESSAGE_GATE_FAST_TANH": message_gate_fast_tanh_enabled(),
         "HALO_SOFTCAP_INV_MUL": softcap_inv_mul_enabled(),
         "HALO_SOFTCAP_FAST_TANH": softcap_fast_tanh_enabled(),
         "HALO_FROZEN_BANK_FAST": frozen_bank_fast_enabled(),

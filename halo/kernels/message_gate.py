@@ -12,7 +12,6 @@ import triton.language as tl
 from halo.env import env_flag
 from halo.hardware import device_capability
 from halo.kernels.block_residual_readout import _SPLIT_H_DEFAULT_OFF_CAPS, _split_h_dims
-from halo.kernels.fused_glu import _use_fast_tanh, ptx_tanh_approx
 
 _MIX_BLOCK_H = 1024
 _DW_MAX_CTAS = 256
@@ -27,11 +26,6 @@ def message_gate_split_h_enabled(device_index: int | None = None) -> bool:
     """Split non-power-of-2 MessageGate hidden dimensions into ``(H_main, H_tail)`` tiles (default off on SM120/121)."""
     default = not torch.cuda.is_available() or device_capability(device_index) not in _SPLIT_H_DEFAULT_OFF_CAPS
     return env_flag("HALO_MESSAGE_GATE_SPLIT_H", default=default)
-
-
-def message_gate_fast_tanh_enabled() -> bool:
-    """Use PTX ``tanh.approx.f32`` in MessageGate Triton kernels (default OFF; opt-in for user-approved numerics)."""
-    return env_flag("HALO_MESSAGE_GATE_FAST_TANH", default=False)
 
 
 def _resolve_mg_tile(
@@ -89,10 +83,8 @@ def _flatten_rows(tensor: torch.Tensor, last_dim: int) -> torch.Tensor:
 
 
 @triton.jit
-def _tanh(x, USE_FAST_TANH: tl.constexpr = False):
-    """Overflow-free ``tanh(x)`` using pure ``tl.*`` ops (default) or opt-in SM75+ PTX ``tanh.approx.f32``."""
-    if USE_FAST_TANH:
-        return ptx_tanh_approx(x)
+def _tanh(x):
+    """Overflow-free ``tanh(x)`` using pure ``tl.*`` ops for CUDA and ``TRITON_INTERPRET=1``."""
     e2x = tl.exp(-2.0 * tl.abs(x))
     t = (1.0 - e2x) / (1.0 + e2x)
     return tl.where(x < 0.0, -t, t)
@@ -294,7 +286,6 @@ def _message_gate_packed_fwd_kernel(
     num_rows,
     hidden_size,
     BLOCK_H: tl.constexpr,
-    USE_FAST_TANH: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     if row >= num_rows:
@@ -307,8 +298,8 @@ def _message_gate_packed_fwd_kernel(
     fp = tl.load(packed_ptr + row * stride_p_row + cols, mask=mask, other=0.0).to(tl.float32)
     mp = tl.load(packed_ptr + row * stride_p_row + hidden_size + cols, mask=mask, other=0.0).to(tl.float32)
 
-    fg = _tanh(fp, USE_FAST_TANH)
-    mg = _tanh(mp, USE_FAST_TANH)
+    fg = _tanh(fp)
+    mg = _tanh(mp)
     tl.store(out_ptr + row * hidden_size + cols, (1.0 - fg) * h + mg * m, mask=mask)
 
 
@@ -331,7 +322,6 @@ def _message_gate_packed_bwd_kernel(
     WRITE_M: tl.constexpr,
     WRITE_P: tl.constexpr,
     BLOCK_H: tl.constexpr,
-    USE_FAST_TANH: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     if row >= num_rows:
@@ -343,8 +333,8 @@ def _message_gate_packed_bwd_kernel(
     fp = tl.load(packed_ptr + row * stride_p_row + cols, mask=mask, other=0.0).to(tl.float32)
     mp = tl.load(packed_ptr + row * stride_p_row + hidden_size + cols, mask=mask, other=0.0).to(tl.float32)
 
-    fg = _tanh(fp, USE_FAST_TANH)
-    mg = _tanh(mp, USE_FAST_TANH)
+    fg = _tanh(fp)
+    mg = _tanh(mp)
 
     if WRITE_H:
         tl.store(grad_hidden_ptr + row * hidden_size + cols, go * (1.0 - fg), mask=mask)
@@ -377,7 +367,6 @@ def _message_gate_packed_rms_fwd_kernel(
     SINGLE_TILE: tl.constexpr,
     HAS_TAIL: tl.constexpr,
     H_TAIL: tl.constexpr,
-    USE_FAST_TANH: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     if row >= num_rows:
@@ -398,17 +387,17 @@ def _message_gate_packed_rms_fwd_kernel(
         # Stage loads so h/fp die before loading m/mp, and load w only after the reduction (peak 3 vectors vs 6).
         h = tl.load(h_base + cols, mask=mask, other=other).to(tl.float32)
         fp = tl.load(p_base + cols, mask=mask, other=other).to(tl.float32)
-        mix = (1.0 - _tanh(fp, USE_FAST_TANH)) * h
+        mix = (1.0 - _tanh(fp)) * h
         m = tl.load(m_base + cols, mask=mask, other=other).to(tl.float32)
         mp = tl.load(p_base + hidden_size + cols, mask=mask, other=other).to(tl.float32)
-        mix = mix + _tanh(mp, USE_FAST_TANH) * m
+        mix = mix + _tanh(mp) * m
         if HAS_TAIL:
             h_t = tl.load(h_base + t_cols, mask=t_mask, other=0.0).to(tl.float32)
             fp_t = tl.load(p_base + t_cols, mask=t_mask, other=0.0).to(tl.float32)
-            mix_t = (1.0 - _tanh(fp_t, USE_FAST_TANH)) * h_t
+            mix_t = (1.0 - _tanh(fp_t)) * h_t
             m_t = tl.load(m_base + t_cols, mask=t_mask, other=0.0).to(tl.float32)
             mp_t = tl.load(p_base + hidden_size + t_cols, mask=t_mask, other=0.0).to(tl.float32)
-            mix_t = mix_t + _tanh(mp_t, USE_FAST_TANH) * m_t
+            mix_t = mix_t + _tanh(mp_t) * m_t
         sq = tl.sum(mix * mix, axis=0)
         if HAS_TAIL:
             sq += tl.sum(mix_t * mix_t, axis=0)
@@ -428,7 +417,7 @@ def _message_gate_packed_rms_fwd_kernel(
             m = tl.load(m_base + cols, mask=mask, other=0.0).to(tl.float32)
             fp = tl.load(p_base + cols, mask=mask, other=0.0).to(tl.float32)
             mp = tl.load(p_base + hidden_size + cols, mask=mask, other=0.0).to(tl.float32)
-            mix = (1.0 - _tanh(fp, USE_FAST_TANH)) * h + _tanh(mp, USE_FAST_TANH) * m
+            mix = (1.0 - _tanh(fp)) * h + _tanh(mp) * m
             sq += tl.sum(mix * mix, axis=0)
         rstd = tl.rsqrt(sq / hidden_size + eps)
         tl.store(rstd_ptr + row, rstd)
@@ -440,7 +429,7 @@ def _message_gate_packed_rms_fwd_kernel(
             fp = tl.load(p_base + cols, mask=mask, other=0.0).to(tl.float32)
             mp = tl.load(p_base + hidden_size + cols, mask=mask, other=0.0).to(tl.float32)
             w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-            mix = (1.0 - _tanh(fp, USE_FAST_TANH)) * h + _tanh(mp, USE_FAST_TANH) * m
+            mix = (1.0 - _tanh(fp)) * h + _tanh(mp) * m
             tl.store(o_base + cols, (mix * rstd) * w, mask=mask)
 
 
@@ -470,7 +459,6 @@ def _message_gate_packed_rms_bwd_kernel(
     SINGLE_TILE: tl.constexpr,
     HAS_TAIL: tl.constexpr,
     H_TAIL: tl.constexpr,
-    USE_FAST_TANH: tl.constexpr = False,
 ):
     pid = tl.program_id(0).to(tl.int64)
     stride_pid = tl.num_programs(0).to(tl.int64)
@@ -495,8 +483,8 @@ def _message_gate_packed_rms_bwd_kernel(
                 h = tl.load(hidden_ptr + row * stride_h_row + cols, mask=mask, other=other).to(tl.float32)
                 m = tl.load(message_ptr + row * stride_m_row + cols, mask=mask, other=other).to(tl.float32)
                 p_base = packed_ptr + row * stride_p_row
-                fg = _tanh(tl.load(p_base + cols, mask=mask, other=other).to(tl.float32), USE_FAST_TANH)
-                mg = _tanh(tl.load(p_base + hidden_size + cols, mask=mask, other=other).to(tl.float32), USE_FAST_TANH)
+                fg = _tanh(tl.load(p_base + cols, mask=mask, other=other).to(tl.float32))
+                mg = _tanh(tl.load(p_base + hidden_size + cols, mask=mask, other=other).to(tl.float32))
                 rstd = tl.load(rstd_ptr + row).to(tl.float32)
                 mix = (1.0 - fg) * h + mg * m
                 dw_acc += go * (mix * rstd)
@@ -504,10 +492,8 @@ def _message_gate_packed_rms_bwd_kernel(
                     go_t = tl.load(grad_out_ptr + row * stride_go_row + t_cols, mask=t_mask, other=0.0).to(tl.float32)
                     h_t = tl.load(hidden_ptr + row * stride_h_row + t_cols, mask=t_mask, other=0.0).to(tl.float32)
                     m_t = tl.load(message_ptr + row * stride_m_row + t_cols, mask=t_mask, other=0.0).to(tl.float32)
-                    fg_t = _tanh(tl.load(p_base + t_cols, mask=t_mask, other=0.0).to(tl.float32), USE_FAST_TANH)
-                    mg_t = _tanh(
-                        tl.load(p_base + hidden_size + t_cols, mask=t_mask, other=0.0).to(tl.float32), USE_FAST_TANH
-                    )
+                    fg_t = _tanh(tl.load(p_base + t_cols, mask=t_mask, other=0.0).to(tl.float32))
+                    mg_t = _tanh(tl.load(p_base + hidden_size + t_cols, mask=t_mask, other=0.0).to(tl.float32))
                     mix_t = (1.0 - fg_t) * h_t + mg_t * m_t
                     dw_t += go_t * (mix_t * rstd)
                 if WRITE_H or WRITE_M or WRITE_P:
@@ -550,9 +536,9 @@ def _message_gate_packed_rms_bwd_kernel(
             ).to(tl.float32)
             p_base = packed_ptr + row * stride_p_row
             h = tl.load(hidden_ptr + row * stride_h_row + cols, mask=mask, other=other).to(tl.float32)
-            fg = _tanh(tl.load(p_base + cols, mask=mask, other=other).to(tl.float32), USE_FAST_TANH)
+            fg = _tanh(tl.load(p_base + cols, mask=mask, other=other).to(tl.float32))
             m = tl.load(message_ptr + row * stride_m_row + cols, mask=mask, other=other).to(tl.float32)
-            mg = _tanh(tl.load(p_base + hidden_size + cols, mask=mask, other=other).to(tl.float32), USE_FAST_TANH)
+            mg = _tanh(tl.load(p_base + hidden_size + cols, mask=mask, other=other).to(tl.float32))
             rstd = tl.load(rstd_ptr + row).to(tl.float32)
             mix = (1.0 - fg) * h + mg * m
             if HAS_TAIL:
@@ -560,11 +546,9 @@ def _message_gate_packed_rms_bwd_kernel(
                     tl.float32
                 ) * tl.load(w_ptr + t_cols, mask=t_mask, other=0.0).to(tl.float32)
                 h_t = tl.load(hidden_ptr + row * stride_h_row + t_cols, mask=t_mask, other=0.0).to(tl.float32)
-                fg_t = _tanh(tl.load(p_base + t_cols, mask=t_mask, other=0.0).to(tl.float32), USE_FAST_TANH)
+                fg_t = _tanh(tl.load(p_base + t_cols, mask=t_mask, other=0.0).to(tl.float32))
                 m_t = tl.load(message_ptr + row * stride_m_row + t_cols, mask=t_mask, other=0.0).to(tl.float32)
-                mg_t = _tanh(
-                    tl.load(p_base + hidden_size + t_cols, mask=t_mask, other=0.0).to(tl.float32), USE_FAST_TANH
-                )
+                mg_t = _tanh(tl.load(p_base + hidden_size + t_cols, mask=t_mask, other=0.0).to(tl.float32))
                 mix_t = (1.0 - fg_t) * h_t + mg_t * m_t
             dot = tl.sum(gw * mix, axis=0)
             if HAS_TAIL:
@@ -606,7 +590,7 @@ def _message_gate_packed_rms_bwd_kernel(
                     fp = tl.load(p_base + cols, mask=mask, other=0.0).to(tl.float32)
                     mp = tl.load(p_base + hidden_size + cols, mask=mask, other=0.0).to(tl.float32)
                     w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-                    mix = (1.0 - _tanh(fp, USE_FAST_TANH)) * h + _tanh(mp, USE_FAST_TANH) * m
+                    mix = (1.0 - _tanh(fp)) * h + _tanh(mp) * m
                     dot += tl.sum((go * w) * mix, axis=0)
             c = (rstd * rstd * inv_h) * dot
             for start in range(0, hidden_size, BLOCK_H):
@@ -617,8 +601,8 @@ def _message_gate_packed_rms_bwd_kernel(
                 m = tl.load(m_base + cols, mask=mask, other=0.0).to(tl.float32)
                 fp = tl.load(p_base + cols, mask=mask, other=0.0).to(tl.float32)
                 mp = tl.load(p_base + hidden_size + cols, mask=mask, other=0.0).to(tl.float32)
-                fg = _tanh(fp, USE_FAST_TANH)
-                mg = _tanh(mp, USE_FAST_TANH)
+                fg = _tanh(fp)
+                mg = _tanh(mp)
                 mix = (1.0 - fg) * h + mg * m
                 if WRITE_W:
                     prev = tl.load(dw_part_ptr + pid * hidden_size + cols, mask=mask, other=0.0)
@@ -735,7 +719,6 @@ class _FusedPackedMessageGateMix(torch.autograd.Function):
                 num_rows,
                 hidden_size,
                 BLOCK_H=block_h,
-                USE_FAST_TANH=_use_fast_tanh(hidden.device.index, message_gate_fast_tanh_enabled()),
             )
         ctx.save_for_backward(h_flat, m_flat, p_flat)
         ctx.orig_shape = hidden.shape
@@ -774,7 +757,6 @@ class _FusedPackedMessageGateMix(torch.autograd.Function):
                 WRITE_M=need_m,
                 WRITE_P=need_p,
                 BLOCK_H=block_h,
-                USE_FAST_TANH=_use_fast_tanh(h_flat.device.index, message_gate_fast_tanh_enabled()),
             )
         return (
             grad_h.view(ctx.orig_shape) if grad_h is not None else None,
@@ -824,7 +806,6 @@ class _FusedPackedMessageGateMixRMSNorm(torch.autograd.Function):
                 SINGLE_TILE=single_tile,
                 HAS_TAIL=has_tail,
                 H_TAIL=h_tail,
-                USE_FAST_TANH=_use_fast_tanh(hidden.device.index, message_gate_fast_tanh_enabled()),
                 num_warps=warps,
             )
         ctx.save_for_backward(h_flat, m_flat, p_flat, w, rstd)
@@ -878,7 +859,6 @@ class _FusedPackedMessageGateMixRMSNorm(torch.autograd.Function):
                 SINGLE_TILE=single_tile,
                 HAS_TAIL=has_tail,
                 H_TAIL=h_tail,
-                USE_FAST_TANH=_use_fast_tanh(h_flat.device.index, message_gate_fast_tanh_enabled()),
                 num_warps=warps,
             )
         dw = dw_part.sum(0).to(w.dtype) if dw_part is not None else (torch.zeros_like(w) if need_w else None)
