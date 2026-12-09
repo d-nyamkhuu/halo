@@ -28,7 +28,7 @@ from halo.kernels.inkling2_relative_attention import (
     inkling2_triton_attn_enabled,
     inkling2_triton_attn_tma_enabled,
 )
-from halo.kernels.message_gate import inkling2_fused_layer_enabled
+from halo.kernels.message_gate import inkling2_fused_layer_enabled, message_gate_split_h_enabled
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
@@ -102,6 +102,7 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_INKLING2_CUDA_GRAPHS": inkling2_cuda_graphs_enabled(),
         "HALO_INKLING2_RECOMPUTE_MESSAGES": inkling2_recompute_messages_enabled(),
         "HALO_BLOCK_RESIDUAL_SPLIT_H": block_residual_split_h_enabled(),
+        "HALO_MESSAGE_GATE_SPLIT_H": message_gate_split_h_enabled(),
         "HALO_SOFTCAP_INV_MUL": softcap_inv_mul_enabled(),
         "HALO_SOFTCAP_FAST_TANH": softcap_fast_tanh_enabled(),
         "HALO_EP_CAPACITY_DEDUP": EP_CAPACITY_DEDUP,

@@ -237,6 +237,9 @@ def _block_residual_fwd_multi_kernel(
     BLOCK_Q: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    SINGLE_TILE: tl.constexpr,
+    HAS_TAIL: tl.constexpr,
+    H_TAIL: tl.constexpr,
 ):
     tok = tl.program_id(0).to(tl.int64)
     if tok >= num_tokens:
@@ -249,40 +252,84 @@ def _block_residual_fwd_multi_kernel(
     rstd_vec = tl.zeros((BLOCK_N,), dtype=tl.float32)
     logit_mat = tl.full((BLOCK_N, BLOCK_Q), -float("inf"), dtype=tl.float32)
 
-    for n in range(num_blocks):
-        s_base = block_ptr + tok * stride_b_tok + n * stride_b_blk
-        sq_sum = tl.full((), 0.0, dtype=tl.float32)
-        dot_raw = tl.zeros((BLOCK_Q,), dtype=tl.float32)
-        for start in range(0, hidden_size, BLOCK_H):
-            h = start + tl.arange(0, BLOCK_H)
-            m = h < hidden_size
-            s_vec = tl.load(s_base + h, mask=m, other=0.0).to(tl.float32)
-            sq_sum += tl.sum(s_vec * s_vec, axis=0)
+    if SINGLE_TILE:
+        h_offs = tl.arange(0, BLOCK_H)
+        if HAS_TAIL:
+            h_mask, h_other = None, None
+            t_offs = BLOCK_H + tl.arange(0, H_TAIL)
+            t_mask = t_offs < hidden_size
             q_mat = tl.load(
-                queries_ptr + q_offs[:, None] * hidden_size + h[None, :],
-                mask=q_mask[:, None] & m[None, :],
+                queries_ptr + q_offs[:, None] * hidden_size + h_offs[None, :],
+                mask=q_mask[:, None],
                 other=0.0,
             ).to(tl.float32)
-            dot_raw += tl.sum(q_mat * s_vec[None, :], axis=1)
+            q_t = tl.load(
+                queries_ptr + q_offs[:, None] * hidden_size + t_offs[None, :],
+                mask=q_mask[:, None] & t_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+        else:
+            h_mask, h_other = h_offs < hidden_size, 0.0
+            q_mat = tl.load(
+                queries_ptr + q_offs[:, None] * hidden_size + h_offs[None, :],
+                mask=q_mask[:, None] & h_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+
+    for n in range(num_blocks):
+        s_base = block_ptr + tok * stride_b_tok + n * stride_b_blk
+        if SINGLE_TILE:
+            s_vec = tl.load(s_base + h_offs, mask=h_mask, other=h_other).to(tl.float32)
+            if HAS_TAIL:
+                s_t = tl.load(s_base + t_offs, mask=t_mask, other=0.0).to(tl.float32)
+            sq_sum = tl.sum(s_vec * s_vec, axis=0)
+            dot_raw = tl.sum(q_mat * s_vec[None, :], axis=1)
+            if HAS_TAIL:
+                sq_sum += tl.sum(s_t * s_t, axis=0)
+                dot_raw += tl.sum(q_t * s_t[None, :], axis=1)
+        else:
+            sq_sum = tl.full((), 0.0, dtype=tl.float32)
+            dot_raw = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+            for start in range(0, hidden_size, BLOCK_H):
+                h = start + tl.arange(0, BLOCK_H)
+                m = h < hidden_size
+                s_vec = tl.load(s_base + h, mask=m, other=0.0).to(tl.float32)
+                sq_sum += tl.sum(s_vec * s_vec, axis=0)
+                q_tile = tl.load(
+                    queries_ptr + q_offs[:, None] * hidden_size + h[None, :],
+                    mask=q_mask[:, None] & m[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                dot_raw += tl.sum(q_tile * s_vec[None, :], axis=1)
         rstd = tl.rsqrt(sq_sum / hidden_size + eps)
         logits = dot_raw * (rstd * scale)
         rstd_vec = tl.where(n_offs == n, rstd, rstd_vec)
         logit_mat = tl.where(n_offs[:, None] == n, logits[None, :], logit_mat)
 
     p_base = partial_ptr + tok * stride_p_tok
-    p_sq = tl.full((), 0.0, dtype=tl.float32)
-    p_dot = tl.zeros((BLOCK_Q,), dtype=tl.float32)
-    for start in range(0, hidden_size, BLOCK_H):
-        h = start + tl.arange(0, BLOCK_H)
-        m = h < hidden_size
-        p_vec = tl.load(p_base + h, mask=m, other=0.0).to(tl.float32)
-        p_sq += tl.sum(p_vec * p_vec, axis=0)
-        q_mat = tl.load(
-            queries_ptr + q_offs[:, None] * hidden_size + h[None, :],
-            mask=q_mask[:, None] & m[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        p_dot += tl.sum(q_mat * p_vec[None, :], axis=1)
+    if SINGLE_TILE:
+        p_vec = tl.load(p_base + h_offs, mask=h_mask, other=h_other).to(tl.float32)
+        if HAS_TAIL:
+            p_t = tl.load(p_base + t_offs, mask=t_mask, other=0.0).to(tl.float32)
+        p_sq = tl.sum(p_vec * p_vec, axis=0)
+        p_dot = tl.sum(q_mat * p_vec[None, :], axis=1)
+        if HAS_TAIL:
+            p_sq += tl.sum(p_t * p_t, axis=0)
+            p_dot += tl.sum(q_t * p_t[None, :], axis=1)
+    else:
+        p_sq = tl.full((), 0.0, dtype=tl.float32)
+        p_dot = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+        for start in range(0, hidden_size, BLOCK_H):
+            h = start + tl.arange(0, BLOCK_H)
+            m = h < hidden_size
+            p_tile = tl.load(p_base + h, mask=m, other=0.0).to(tl.float32)
+            p_sq += tl.sum(p_tile * p_tile, axis=0)
+            q_tile = tl.load(
+                queries_ptr + q_offs[:, None] * hidden_size + h[None, :],
+                mask=q_mask[:, None] & m[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            p_dot += tl.sum(q_tile * p_tile[None, :], axis=1)
     p_rstd = tl.rsqrt(p_sq / hidden_size + eps)
     p_logits = p_dot * (p_rstd * scale)
     rstd_vec = tl.where(n_offs == num_blocks, p_rstd, rstd_vec)
@@ -303,20 +350,41 @@ def _block_residual_fwd_multi_kernel(
     coeff_mat = w_mat * rstd_vec[:, None]
     p_coeff = tl.sum(tl.where(n_offs[:, None] == num_blocks, coeff_mat, 0.0), axis=0)
 
-    for start in range(0, hidden_size, BLOCK_H):
-        h = start + tl.arange(0, BLOCK_H)
-        m = h < hidden_size
-        p_vec = tl.load(p_base + h, mask=m, other=0.0).to(tl.float32)
+    if SINGLE_TILE:
         out_mat = p_coeff[:, None] * p_vec[None, :]
+        if HAS_TAIL:
+            out_t = p_coeff[:, None] * p_t[None, :]
         for n in range(num_blocks):
-            s_vec = tl.load(block_ptr + tok * stride_b_tok + n * stride_b_blk + h, mask=m, other=0.0).to(tl.float32)
+            s_base = block_ptr + tok * stride_b_tok + n * stride_b_blk
+            s_vec = tl.load(s_base + h_offs, mask=h_mask, other=h_other).to(tl.float32)
+            if HAS_TAIL:
+                s_t = tl.load(s_base + t_offs, mask=t_mask, other=0.0).to(tl.float32)
             c_vec = tl.sum(tl.where(n_offs[:, None] == n, coeff_mat, 0.0), axis=0)
             out_mat += c_vec[:, None] * s_vec[None, :]
-        tl.store(
-            out_ptr + (tok * NUM_QUERIES + q_offs[:, None]) * hidden_size + h[None, :],
-            out_mat,
-            mask=q_mask[:, None] & m[None, :],
-        )
+            if HAS_TAIL:
+                out_t += c_vec[:, None] * s_t[None, :]
+        out_base = out_ptr + (tok * NUM_QUERIES + q_offs[:, None]) * hidden_size
+        out_mask = q_mask[:, None] if HAS_TAIL else (q_mask[:, None] & h_mask[None, :])
+        tl.store(out_base + h_offs[None, :], out_mat, mask=out_mask)
+        if HAS_TAIL:
+            tl.store(out_base + t_offs[None, :], out_t, mask=q_mask[:, None] & t_mask[None, :])
+    else:
+        for start in range(0, hidden_size, BLOCK_H):
+            h = start + tl.arange(0, BLOCK_H)
+            m = h < hidden_size
+            p_tile = tl.load(p_base + h, mask=m, other=0.0).to(tl.float32)
+            out_mat = p_coeff[:, None] * p_tile[None, :]
+            for n in range(num_blocks):
+                s_vec = tl.load(block_ptr + tok * stride_b_tok + n * stride_b_blk + h, mask=m, other=0.0).to(
+                    tl.float32
+                )
+                c_vec = tl.sum(tl.where(n_offs[:, None] == n, coeff_mat, 0.0), axis=0)
+                out_mat += c_vec[:, None] * s_vec[None, :]
+            tl.store(
+                out_ptr + (tok * NUM_QUERIES + q_offs[:, None]) * hidden_size + h[None, :],
+                out_mat,
+                mask=q_mask[:, None] & m[None, :],
+            )
 
 
 @triton.jit(do_not_specialize=_BWD_NO_SPECIALIZE)
@@ -509,6 +577,9 @@ def _block_residual_bwd_multi_kernel(
     WRITE_DZ_RSTD: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    SINGLE_TILE: tl.constexpr,
+    HAS_TAIL: tl.constexpr,
+    H_TAIL: tl.constexpr,
 ):
     tok = tl.program_id(0).to(tl.int64)
     if tok >= num_tokens:
@@ -528,48 +599,90 @@ def _block_residual_bwd_multi_kernel(
     gs_mat = tl.zeros((BLOCK_N, BLOCK_Q), dtype=tl.float32)
     qs_mat = tl.zeros((BLOCK_N, BLOCK_Q), dtype=tl.float32)
 
+    if SINGLE_TILE:
+        h_offs = tl.arange(0, BLOCK_H)
+        g_row_base = grad_out_ptr + (tok * NUM_QUERIES + q_offs[:, None]) * hidden_size
+        q_row_base = queries_ptr + q_offs[:, None] * hidden_size
+        if HAS_TAIL:
+            h_mask, h_other = None, None
+            t_offs = BLOCK_H + tl.arange(0, H_TAIL)
+            t_mask = t_offs < hidden_size
+            q_mat = tl.load(q_row_base + h_offs[None, :], mask=q_mask[:, None], other=0.0).to(tl.float32)
+            g_mat = tl.load(g_row_base + h_offs[None, :], mask=q_mask[:, None], other=0.0).to(tl.float32)
+            q_t = tl.load(q_row_base + t_offs[None, :], mask=q_mask[:, None] & t_mask[None, :], other=0.0).to(
+                tl.float32
+            )
+            g_t = tl.load(g_row_base + t_offs[None, :], mask=q_mask[:, None] & t_mask[None, :], other=0.0).to(
+                tl.float32
+            )
+        else:
+            h_mask, h_other = h_offs < hidden_size, 0.0
+            qh_mask = q_mask[:, None] & h_mask[None, :]
+            q_mat = tl.load(q_row_base + h_offs[None, :], mask=qh_mask, other=0.0).to(tl.float32)
+            g_mat = tl.load(g_row_base + h_offs[None, :], mask=qh_mask, other=0.0).to(tl.float32)
+
     for n in range(num_blocks):
         s_base = block_ptr + tok * stride_b_tok + n * stride_b_blk
-        gs = tl.zeros((BLOCK_Q,), dtype=tl.float32)
-        qs = tl.zeros((BLOCK_Q,), dtype=tl.float32)
-        for start in range(0, hidden_size, BLOCK_H):
-            h = start + tl.arange(0, BLOCK_H)
-            m = h < hidden_size
-            s_vec = tl.load(s_base + h, mask=m, other=0.0).to(tl.float32)
-            q_mat = tl.load(
-                queries_ptr + q_offs[:, None] * hidden_size + h[None, :],
-                mask=q_mask[:, None] & m[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            g_mat = tl.load(
-                grad_out_ptr + (tok * NUM_QUERIES + q_offs[:, None]) * hidden_size + h[None, :],
-                mask=q_mask[:, None] & m[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            gs += tl.sum(g_mat * s_vec[None, :], axis=1)
-            qs += tl.sum(q_mat * s_vec[None, :], axis=1)
+        if SINGLE_TILE:
+            s_vec = tl.load(s_base + h_offs, mask=h_mask, other=h_other).to(tl.float32)
+            if HAS_TAIL:
+                s_t = tl.load(s_base + t_offs, mask=t_mask, other=0.0).to(tl.float32)
+            gs = tl.sum(g_mat * s_vec[None, :], axis=1)
+            qs = tl.sum(q_mat * s_vec[None, :], axis=1)
+            if HAS_TAIL:
+                gs += tl.sum(g_t * s_t[None, :], axis=1)
+                qs += tl.sum(q_t * s_t[None, :], axis=1)
+        else:
+            gs = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+            qs = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+            for start in range(0, hidden_size, BLOCK_H):
+                h = start + tl.arange(0, BLOCK_H)
+                m = h < hidden_size
+                s_vec = tl.load(s_base + h, mask=m, other=0.0).to(tl.float32)
+                q_tile = tl.load(
+                    queries_ptr + q_offs[:, None] * hidden_size + h[None, :],
+                    mask=q_mask[:, None] & m[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                g_tile = tl.load(
+                    grad_out_ptr + (tok * NUM_QUERIES + q_offs[:, None]) * hidden_size + h[None, :],
+                    mask=q_mask[:, None] & m[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                gs += tl.sum(g_tile * s_vec[None, :], axis=1)
+                qs += tl.sum(q_tile * s_vec[None, :], axis=1)
         gs_mat = tl.where(n_offs[:, None] == n, gs[None, :], gs_mat)
         qs_mat = tl.where(n_offs[:, None] == n, qs[None, :], qs_mat)
 
     p_base = partial_ptr + tok * stride_p_tok
-    p_gs = tl.zeros((BLOCK_Q,), dtype=tl.float32)
-    p_qs = tl.zeros((BLOCK_Q,), dtype=tl.float32)
-    for start in range(0, hidden_size, BLOCK_H):
-        h = start + tl.arange(0, BLOCK_H)
-        m = h < hidden_size
-        p_vec = tl.load(p_base + h, mask=m, other=0.0).to(tl.float32)
-        q_mat = tl.load(
-            queries_ptr + q_offs[:, None] * hidden_size + h[None, :],
-            mask=q_mask[:, None] & m[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        g_mat = tl.load(
-            grad_out_ptr + (tok * NUM_QUERIES + q_offs[:, None]) * hidden_size + h[None, :],
-            mask=q_mask[:, None] & m[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        p_gs += tl.sum(g_mat * p_vec[None, :], axis=1)
-        p_qs += tl.sum(q_mat * p_vec[None, :], axis=1)
+    if SINGLE_TILE:
+        p_vec = tl.load(p_base + h_offs, mask=h_mask, other=h_other).to(tl.float32)
+        if HAS_TAIL:
+            p_t = tl.load(p_base + t_offs, mask=t_mask, other=0.0).to(tl.float32)
+        p_gs = tl.sum(g_mat * p_vec[None, :], axis=1)
+        p_qs = tl.sum(q_mat * p_vec[None, :], axis=1)
+        if HAS_TAIL:
+            p_gs += tl.sum(g_t * p_t[None, :], axis=1)
+            p_qs += tl.sum(q_t * p_t[None, :], axis=1)
+    else:
+        p_gs = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+        p_qs = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+        for start in range(0, hidden_size, BLOCK_H):
+            h = start + tl.arange(0, BLOCK_H)
+            m = h < hidden_size
+            p_tile = tl.load(p_base + h, mask=m, other=0.0).to(tl.float32)
+            q_tile = tl.load(
+                queries_ptr + q_offs[:, None] * hidden_size + h[None, :],
+                mask=q_mask[:, None] & m[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            g_tile = tl.load(
+                grad_out_ptr + (tok * NUM_QUERIES + q_offs[:, None]) * hidden_size + h[None, :],
+                mask=q_mask[:, None] & m[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            p_gs += tl.sum(g_tile * p_tile[None, :], axis=1)
+            p_qs += tl.sum(q_tile * p_tile[None, :], axis=1)
     gs_mat = tl.where(n_offs[:, None] == num_blocks, p_gs[None, :], gs_mat)
     qs_mat = tl.where(n_offs[:, None] == num_blocks, p_qs[None, :], qs_mat)
 
@@ -597,22 +710,31 @@ def _block_residual_bwd_multi_kernel(
             alpha_dz = tl.sum(tl.where(n_offs[:, None] == n, alpha_dz_mat, 0.0), axis=0)
             s_base = block_ptr + tok * stride_b_tok + n * stride_b_blk
             ds_base = dblock_ptr + tok * stride_db_tok + n * stride_db_blk
-            for start in range(0, hidden_size, BLOCK_H):
-                h = start + tl.arange(0, BLOCK_H)
-                m = h < hidden_size
-                s_vec = tl.load(s_base + h, mask=m, other=0.0).to(tl.float32)
-                q_mat = tl.load(
-                    queries_ptr + q_offs[:, None] * hidden_size + h[None, :],
-                    mask=q_mask[:, None] & m[None, :],
-                    other=0.0,
-                ).to(tl.float32)
-                g_mat = tl.load(
-                    grad_out_ptr + (tok * NUM_QUERIES + q_offs[:, None]) * hidden_size + h[None, :],
-                    mask=q_mask[:, None] & m[None, :],
-                    other=0.0,
-                ).to(tl.float32)
+            if SINGLE_TILE:
+                s_vec = tl.load(s_base + h_offs, mask=h_mask, other=h_other).to(tl.float32)
                 d_s_hat = tl.sum(w[:, None] * g_mat + alpha_dz[:, None] * q_mat, axis=0)
-                tl.store(ds_base + h, rstd * (d_s_hat - c_n * s_vec), mask=m)
+                tl.store(ds_base + h_offs, rstd * (d_s_hat - c_n * s_vec), mask=h_mask)
+                if HAS_TAIL:
+                    s_t = tl.load(s_base + t_offs, mask=t_mask, other=0.0).to(tl.float32)
+                    d_st = tl.sum(w[:, None] * g_t + alpha_dz[:, None] * q_t, axis=0)
+                    tl.store(ds_base + t_offs, rstd * (d_st - c_n * s_t), mask=t_mask)
+            else:
+                for start in range(0, hidden_size, BLOCK_H):
+                    h = start + tl.arange(0, BLOCK_H)
+                    m = h < hidden_size
+                    s_vec = tl.load(s_base + h, mask=m, other=0.0).to(tl.float32)
+                    q_tile = tl.load(
+                        queries_ptr + q_offs[:, None] * hidden_size + h[None, :],
+                        mask=q_mask[:, None] & m[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    g_tile = tl.load(
+                        grad_out_ptr + (tok * NUM_QUERIES + q_offs[:, None]) * hidden_size + h[None, :],
+                        mask=q_mask[:, None] & m[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    d_s_hat = tl.sum(w[:, None] * g_tile + alpha_dz[:, None] * q_tile, axis=0)
+                    tl.store(ds_base + h, rstd * (d_s_hat - c_n * s_vec), mask=m)
 
     if WRITE_PARTIAL:
         p_rstd = tl.sum(tl.where(n_offs == num_blocks, rstd_vec, 0.0), axis=0)
@@ -620,22 +742,29 @@ def _block_residual_bwd_multi_kernel(
         p_w = tl.sum(tl.where(n_offs[:, None] == num_blocks, w_mat, 0.0), axis=0)
         p_alpha_dz = tl.sum(tl.where(n_offs[:, None] == num_blocks, alpha_dz_mat, 0.0), axis=0)
         dp_base = dpartial_ptr + tok * stride_dp_tok
-        for start in range(0, hidden_size, BLOCK_H):
-            h = start + tl.arange(0, BLOCK_H)
-            m = h < hidden_size
-            p_vec = tl.load(p_base + h, mask=m, other=0.0).to(tl.float32)
-            q_mat = tl.load(
-                queries_ptr + q_offs[:, None] * hidden_size + h[None, :],
-                mask=q_mask[:, None] & m[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            g_mat = tl.load(
-                grad_out_ptr + (tok * NUM_QUERIES + q_offs[:, None]) * hidden_size + h[None, :],
-                mask=q_mask[:, None] & m[None, :],
-                other=0.0,
-            ).to(tl.float32)
+        if SINGLE_TILE:
             d_p_hat = tl.sum(p_w[:, None] * g_mat + p_alpha_dz[:, None] * q_mat, axis=0)
-            tl.store(dp_base + h, p_rstd * (d_p_hat - p_c * p_vec), mask=m)
+            tl.store(dp_base + h_offs, p_rstd * (d_p_hat - p_c * p_vec), mask=h_mask)
+            if HAS_TAIL:
+                d_pt = tl.sum(p_w[:, None] * g_t + p_alpha_dz[:, None] * q_t, axis=0)
+                tl.store(dp_base + t_offs, p_rstd * (d_pt - p_c * p_t), mask=t_mask)
+        else:
+            for start in range(0, hidden_size, BLOCK_H):
+                h = start + tl.arange(0, BLOCK_H)
+                m = h < hidden_size
+                p_tile = tl.load(p_base + h, mask=m, other=0.0).to(tl.float32)
+                q_tile = tl.load(
+                    queries_ptr + q_offs[:, None] * hidden_size + h[None, :],
+                    mask=q_mask[:, None] & m[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                g_tile = tl.load(
+                    grad_out_ptr + (tok * NUM_QUERIES + q_offs[:, None]) * hidden_size + h[None, :],
+                    mask=q_mask[:, None] & m[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                d_p_hat = tl.sum(p_w[:, None] * g_tile + p_alpha_dz[:, None] * q_tile, axis=0)
+                tl.store(dp_base + h, p_rstd * (d_p_hat - p_c * p_tile), mask=m)
 
 
 def _flatten_states(block_states: torch.Tensor, partial: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -718,6 +847,16 @@ class _BlockResidualReadout(torch.autograd.Function):
                     num_warps=warps,
                 )
             else:
+                split_dims = (
+                    _split_h_dims(hidden)
+                    if num_queries <= 4 and block_residual_split_h_enabled(partial.device.index)
+                    else None
+                )
+                if split_dims is not None:
+                    block_h, h_tail = split_dims
+                    single_tile, has_tail, warps = True, True, 8
+                else:
+                    h_tail, single_tile, has_tail = 64, False, False
                 _block_residual_fwd_multi_kernel[(num_tokens,)](
                     b_flat,
                     p_flat,
@@ -738,6 +877,9 @@ class _BlockResidualReadout(torch.autograd.Function):
                     BLOCK_Q=_block_q(num_queries),
                     BLOCK_N=block_n,
                     BLOCK_H=block_h,
+                    SINGLE_TILE=single_tile,
+                    HAS_TAIL=has_tail,
+                    H_TAIL=h_tail,
                     num_warps=warps,
                 )
 
@@ -813,6 +955,16 @@ class _BlockResidualReadout(torch.autograd.Function):
                     num_warps=warps,
                 )
             else:
+                split_dims = (
+                    _split_h_dims(hidden)
+                    if num_queries <= 4 and block_residual_split_h_enabled(p_flat.device.index)
+                    else None
+                )
+                if split_dims is not None:
+                    block_h, h_tail = split_dims
+                    single_tile, has_tail, warps = True, True, 8
+                else:
+                    h_tail, single_tile, has_tail = 64, False, False
                 _block_residual_bwd_multi_kernel[(num_tokens,)](
                     b_flat,
                     p_flat,
@@ -841,6 +993,9 @@ class _BlockResidualReadout(torch.autograd.Function):
                     WRITE_DZ_RSTD=needs_queries,
                     BLOCK_N=block_n,
                     BLOCK_H=block_h,
+                    SINGLE_TILE=single_tile,
+                    HAS_TAIL=has_tail,
+                    H_TAIL=h_tail,
                     num_warps=warps,
                 )
 
