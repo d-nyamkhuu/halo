@@ -97,8 +97,12 @@ class FrozenExpertBank:
             with torch.profiler.record_function(f"frozen_bank.dequantize_fused[{self.quant_format}]"):
                 global_scale = None if self.global_scale is None else self.global_scale[start:end]
                 use_offs = offs if (start == 0 and end == self.num_experts) else None
+                if use_offs is not None:
+                    return dequantize_bank_triton(
+                        self.data[start:end], self.scales[start:end], global_scale, self.quant_format, offs=use_offs
+                    )
                 return dequantize_bank_triton(
-                    self.data[start:end], self.scales[start:end], global_scale, self.quant_format, offs=use_offs
+                    self.data[start:end], self.scales[start:end], global_scale, self.quant_format
                 )
         if self.data.is_cuda:
             warn_once(
