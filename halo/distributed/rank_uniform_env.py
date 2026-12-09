@@ -37,7 +37,7 @@ from halo.kernels.message_gate import (
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
-from halo.models.families.inkling2 import inkling2_packed_qrgs_enabled, inkling2_recompute_messages_enabled
+from halo.models.families.inkling2 import inkling2_recompute_messages_enabled
 from halo.models.families.inkling2_cudagraph import inkling2_cuda_graphs_enabled
 from halo.models.gradient_checkpointing_plan import (
     auto_gc_fractional_setting,
@@ -106,7 +106,6 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_INKLING2_BIAS_RING_DIRECT": inkling2_bias_ring_direct_enabled(),
         "HALO_INKLING2_CUDA_GRAPHS": inkling2_cuda_graphs_enabled(),
         "HALO_INKLING2_RECOMPUTE_MESSAGES": inkling2_recompute_messages_enabled(),
-        "HALO_INKLING2_PACKED_QRGS": inkling2_packed_qrgs_enabled(),
         "HALO_BLOCK_RESIDUAL_SPLIT_H": block_residual_split_h_enabled(),
         "HALO_BLOCK_RESIDUAL_FUSED_NORM": block_residual_fused_norm_enabled(),
         "HALO_MESSAGE_GATE_SPLIT_H": message_gate_split_h_enabled(),
