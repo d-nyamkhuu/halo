@@ -7,7 +7,6 @@ weight no gradient: a bank is the frozen base under LoRA."""
 from __future__ import annotations
 
 import logging
-import threading
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -29,7 +28,6 @@ from halo.kernels.lowp.spec import QuantFormat
 from halo.log import warn_once
 
 logger = logging.getLogger(__name__)
-_recompute_bank_cache = threading.local()
 
 if TYPE_CHECKING:
     from halo.models.moe.family_specs import FrozenExpertSlot
@@ -174,10 +172,6 @@ def build_frozen_banks(
     return banks
 
 
-def _recompute_cache_key(bank: FrozenExpertBank) -> tuple[int, tuple[int, ...]]:
-    return (bank.data.data_ptr(), tuple(bank.data.shape))
-
-
 _RECOMPUTE_RESERVE_BYTES = 2 << 30
 
 
@@ -186,33 +180,9 @@ def _can_stash_recompute_weight(weight_nk: torch.Tensor) -> bool:
     if not weight_nk.is_cuda:
         return True
     dev = weight_nk.device
-    total = torch.cuda.get_device_properties(dev).total_memory
-    return (total - torch.cuda.memory_allocated(dev)) >= weight_nk.nbytes + _RECOMPUTE_RESERVE_BYTES
-
-
-def _stash_recompute_weight(task_id: int, bank: FrozenExpertBank, weight_nk: torch.Tensor) -> None:
-    if not _can_stash_recompute_weight(weight_nk):
-        return
-    if getattr(_recompute_bank_cache, "task_id", None) != task_id:
-        _recompute_bank_cache.task_id = task_id
-        _recompute_bank_cache.entries = {}
-    _recompute_bank_cache.entries.setdefault(_recompute_cache_key(bank), []).append(weight_nk)
-
-
-def _pop_recompute_weight(task_id: int, bank: FrozenExpertBank) -> torch.Tensor | None:
-    if getattr(_recompute_bank_cache, "task_id", None) != task_id:
-        return None
-    entries = getattr(_recompute_bank_cache, "entries", None)
-    if not entries:
-        return None
-    key = _recompute_cache_key(bank)
-    stack = entries.get(key)
-    if not stack:
-        return None
-    tensor = stack.pop()
-    if not stack:
-        entries.pop(key, None)
-    return tensor
+    free_bytes, _ = torch.cuda.mem_get_info(dev)
+    cached_free = torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)
+    return free_bytes + cached_free >= weight_nk.nbytes + _RECOMPUTE_RESERVE_BYTES
 
 
 class _FrozenBankGroupedMM(Function):
@@ -225,13 +195,20 @@ class _FrozenBankGroupedMM(Function):
         ctx.bank = bank
         ctx.ep_size = ep_size
         ctx.fast = fast
+        # With offs, zero-token experts stay uninitialized in weight_nk; safe because grouped GEMMs skip M=0 groups.
         weight_nk = bank.dequantize_linear(offs=offs if fast else None).to(mat_a.dtype)
-        # During activation-checkpoint recompute (inside a backward graph task), stash the active layer's
-        # dequantized bank in TLS so its immediate backward reuses it (3x -> 2x dequants) without changing
-        # ctx.save_for_backward metadata between forward and non-reentrant checkpoint recompute.
-        task_id = torch._C._current_graph_task_id()
-        if fast and task_id != -1 and ctx.needs_input_grad[0]:
-            _stash_recompute_weight(task_id, bank, weight_nk)
+        # Under reentrant checkpointing, recompute builds the graph that the immediate nested backward walks, so keeping
+        # weight_nk on ctx reuses the dequantized bank (3x -> 2x dequants) and frees it on backward with no TLS leak.
+        ctx.weight_nk = (
+            weight_nk
+            if (
+                fast
+                and torch._C._current_graph_task_id() != -1
+                and ctx.needs_input_grad[0]
+                and _can_stash_recompute_weight(weight_nk)
+            )
+            else None
+        )
         ctx.save_for_backward(offs)
         weight_kn = weight_nk.transpose(1, 2)
         if fast:
@@ -241,10 +218,10 @@ class _FrozenBankGroupedMM(Function):
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         (offs,) = ctx.saved_tensors
+        reused = getattr(ctx, "weight_nk", None)
+        ctx.weight_nk = None
         if not ctx.needs_input_grad[0]:
             return None, None, None, None
-        task_id = torch._C._current_graph_task_id()
-        reused = _pop_recompute_weight(task_id, ctx.bank) if ctx.fast else None
         weight_nk = (
             reused.to(grad_output.dtype)
             if reused is not None

@@ -18,8 +18,8 @@ _E8M0_NAN = tl.constexpr(E8M0_NAN)
 
 
 def frozen_bank_fast_enabled() -> bool:
-    """Enable vectorized multi-row frozen-bank dequant, zero-token skip, recompute reuse, QuACK dispatch, and direct
-    MXFP8 on Inkling-2-Small frozen expert banks (no effect on bf16/Mini models)."""
+    """Enable vectorized multi-row frozen-bank dequant, zero-token skip, recompute reuse, and QuACK dispatch on
+    frozen-quantized-expert models (Inkling-2-Small, Muse Spark via ``EPFrozenBankMixin``; no effect on bf16 models)."""
     return env_flag("HALO_FROZEN_BANK_FAST", default=True)
 
 
@@ -157,6 +157,8 @@ def dequantize_bank_triton(
             f"the fused dequant takes a CUDA bank at K a multiple of {FUSED_DEQUANT_BLOCK}, got K={in_features} on "
             f"{data.device}"
         )
+    # Skipped zero-token experts (when offs is given) are left uninitialized in torch.empty; only feed grouped GEMM
+    # consumers that skip M == 0 groups, never reductions over experts.
     out = torch.empty((num_experts, rows_per_expert, in_features), dtype=torch.bfloat16, device=data.device)
     total_rows = num_experts * rows_per_expert
     fast = frozen_bank_fast_enabled()
