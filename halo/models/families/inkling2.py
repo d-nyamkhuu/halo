@@ -22,7 +22,12 @@ from halo.kernels.attention_norm_gate import (
     fused_unweighted_rms_norm_transpose,
     warm_attention_norm_gate_kernels,
 )
-from halo.kernels.block_residual_readout import block_residual_readout, warm_block_residual_kernels
+from halo.kernels.block_residual_readout import (
+    block_residual_fused_norm_enabled,
+    block_residual_readout,
+    block_residual_readout_rms_norm,
+    warm_block_residual_kernels,
+)
 from halo.kernels.dynamic_short_convolution import dynamic_short_convolution, warm_dynamic_short_convolution_kernels
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.inkling2_relative_attention import inkling2_triton_attn_enabled
@@ -138,6 +143,34 @@ def _can_fuse_rms_norm(norm: nn.Module) -> bool:
         and hasattr(norm, "variance_epsilon")
         and getattr(norm, "offset", 0.0) == 0.0
     )
+
+
+def _apply_block_residual_rms_norm(
+    br_mod: nn.Module,
+    norm: nn.Module,
+    block_states: torch.Tensor,
+    hidden_states: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    if (
+        block_residual_fused_norm_enabled()
+        and hidden_states.is_cuda
+        and not _has_module_hooks(br_mod)
+        and type(br_mod.norm) in _UNWEIGHTED_RMS_NORMS
+        and not _has_custom_call(br_mod.norm)
+        and _can_fuse_rms_norm(norm)
+        and not norm.weight.requires_grad
+    ):
+        return block_residual_readout_rms_norm(
+            block_states,
+            hidden_states,
+            br_mod.query,
+            norm.weight,
+            br_eps=br_mod.norm.eps,
+            norm_eps=norm.variance_epsilon,
+            out_dtype=out_dtype,
+        )
+    return norm(br_mod(block_states, hidden_states)[0]).to(out_dtype)
 
 
 def _apply_message_gate_rms_norm(
@@ -509,9 +542,9 @@ def _run_fused_decoder_layer(self, args: tuple, kwargs: dict) -> torch.Tensor | 
             **extra,
         )
     else:
-        if self.attention_input is not None:
-            hidden_states = self.attention_input(block_states, hidden_states)[0]
         if messages is not None:
+            if self.attention_input is not None:
+                hidden_states = self.attention_input(block_states, hidden_states)[0]
             q_msg, k_msg, v_msg, mlp_msg = messages.unbind(-2)
             q_in = _apply_message_gate_rms_norm(self.q_message_gate, self.input_layernorm, hidden_states, q_msg, dtype)
             k_in = _apply_message_gate_rms_norm(self.k_message_gate, self.input_layernorm, hidden_states, k_msg, dtype)
@@ -527,12 +560,17 @@ def _run_fused_decoder_layer(self, args: tuple, kwargs: dict) -> torch.Tensor | 
                 **extra,
             )
         else:
-            attn_norm = self.input_layernorm(hidden_states)
+            if self.attention_input is not None:
+                attn_in = _apply_block_residual_rms_norm(
+                    self.attention_input, self.input_layernorm, block_states, hidden_states, dtype
+                )
+            else:
+                attn_in = self.input_layernorm(hidden_states).to(dtype)
             if is_loop:
                 attn_out, _ = self.self_attn(
-                    hidden_states=attn_norm.to(dtype),
-                    key_hidden_states=attn_norm.to(dtype),
-                    value_hidden_states=attn_norm.to(dtype),
+                    hidden_states=attn_in,
+                    key_hidden_states=attn_in,
+                    value_hidden_states=attn_in,
                     attention_mask=attention_mask,
                     relative_distance=relative_distance,
                     conv_mask=conv_mask,
@@ -541,7 +579,7 @@ def _run_fused_decoder_layer(self, args: tuple, kwargs: dict) -> torch.Tensor | 
                 )
             else:
                 attn_out, _ = self.self_attn(
-                    hidden_states=attn_norm.to(dtype),
+                    hidden_states=attn_in,
                     attention_mask=attention_mask,
                     relative_distance=relative_distance,
                     conv_mask=conv_mask,
@@ -569,13 +607,15 @@ def _run_fused_decoder_layer(self, args: tuple, kwargs: dict) -> torch.Tensor | 
             conv_kwargs=extra,
         )
 
-    hidden_states = self.mlp_input(block_states, hidden_states)[0]
     if messages is not None:
+        hidden_states = self.mlp_input(block_states, hidden_states)[0]
         mlp_in = _apply_message_gate_rms_norm(
             self.mlp_message_gate, self.post_attention_layernorm, hidden_states, mlp_msg, dtype
         )
     else:
-        mlp_in = self.post_attention_layernorm(hidden_states).to(dtype)
+        mlp_in = _apply_block_residual_rms_norm(
+            self.mlp_input, self.post_attention_layernorm, block_states, hidden_states, dtype
+        )
     hidden_states = self.mlp(mlp_in)
     return _apply_short_conv_residual(
         self.post_mlp_convolution,
