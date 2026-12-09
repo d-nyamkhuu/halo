@@ -190,12 +190,13 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # again in the checkpoint recompute.
     if is_flash_attn_implementation(attn_implementation):
         patch_transformers_flash_unpad_memo()
-        patch_transformers_flash_packed_memo()
     # Load recording for the native balancing buffer, the GC refusal, and the packed-document plumbing
     # its model forward lacks (it never passes position_ids down to attention or the CCA convs).
     if model_type_matches(model_config, "zaya"):
         apply_zaya_patches()
     if model_type_matches(model_config, "gpt_oss"):
+        if is_flash_attn_implementation(attn_implementation):
+            patch_transformers_flash_packed_memo()
         patch_gpt_oss_decoder()
     # Else its router matmuls fp32 hidden states against the weight the run dtype cast to bf16.
     if model_type_matches(model_config, "inkling2"):

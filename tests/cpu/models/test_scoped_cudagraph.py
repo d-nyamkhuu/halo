@@ -323,18 +323,42 @@ def test_packed_sequence_memo_caches_per_tensor_version(monkeypatch):
         calls["n"] += 1
         return bool((pos_ids[0, 1:] < pos_ids[0, :-1]).any())
 
+    monkeypatch.setattr(backend_setup, "_orig_is_packed_sequence", None)
     monkeypatch.setattr(backend_setup.flash_utils, "_is_packed_sequence", fake_is_packed)
+
+    # Unpatched behavior still delegates to flash_utils._is_packed_sequence without recursion.
+    pos_unpatched = torch.arange(8, dtype=torch.long).unsqueeze(0)
+    assert backend_setup.is_position_ids_packed(pos_unpatched, 1) is False
+    assert calls["n"] == 1
+
     backend_setup.patch_transformers_flash_packed_memo()
 
     pos = torch.arange(8, dtype=torch.long).unsqueeze(0)
     assert backend_setup.is_position_ids_packed(pos, 1) is False
     assert backend_setup.is_position_ids_packed(pos, 1) is False
     assert backend_setup.flash_utils._is_packed_sequence(pos, 1) is False
-    assert calls["n"] == 1
+    assert calls["n"] == 2
+
+    # Wrapping flash_utils._is_packed_sequence after the patch (e.g. test call counters) must not recurse.
+    outer = {"n": 0}
+    patched = backend_setup.flash_utils._is_packed_sequence
+
+    def counted(*args, **kwargs):
+        outer["n"] += 1
+        return patched(*args, **kwargs)
+
+    monkeypatch.setattr(backend_setup.flash_utils, "_is_packed_sequence", counted)
+    assert backend_setup.flash_utils._is_packed_sequence(pos, 1) is False
+    assert backend_setup.is_position_ids_packed(pos, 1) is False
+    assert outer["n"] == 1 and calls["n"] == 2
 
     pos[0, 4:] = torch.arange(4, dtype=torch.long)
     assert backend_setup.is_position_ids_packed(pos, 1) is True
     assert backend_setup.flash_utils._is_packed_sequence(pos, 1) is True
-    assert calls["n"] == 2
+    assert outer["n"] == 2 and calls["n"] == 3
     assert backend_setup.is_position_ids_packed(pos, 2) is False
     assert backend_setup.is_position_ids_packed(None, 1) is False
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

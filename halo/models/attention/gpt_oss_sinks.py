@@ -137,10 +137,10 @@ def _gpt_oss_sink_attentions(model, model_config=None):
             yield index, getattr(attn, "original_attention", attn)
 
 
-def _wrap_neutralized_sinks_forward(attn) -> None:
-    if hasattr(attn, _NEUTRALIZED_FWD_ATTR):
+def _wrap_neutralized_sinks_forward(module: torch.nn.Module) -> None:
+    if hasattr(module, _NEUTRALIZED_FWD_ATTR):
         return
-    orig_forward = attn.forward
+    orig_forward = module.forward
 
     @functools.wraps(orig_forward)
     def _forward_with_neutralized_sinks(*args, **kwargs):
@@ -152,15 +152,15 @@ def _wrap_neutralized_sinks_forward(attn) -> None:
         finally:
             _IN_NEUTRALIZED_SINKS.reset(token)
 
-    setattr(attn, _NEUTRALIZED_FWD_ATTR, orig_forward)
-    attn.forward = _forward_with_neutralized_sinks
+    setattr(module, _NEUTRALIZED_FWD_ATTR, orig_forward)
+    module.forward = _forward_with_neutralized_sinks
 
 
-def _unwrap_neutralized_sinks_forward(attn) -> None:
-    orig_forward = getattr(attn, _NEUTRALIZED_FWD_ATTR, None)
+def _unwrap_neutralized_sinks_forward(module: torch.nn.Module) -> None:
+    orig_forward = getattr(module, _NEUTRALIZED_FWD_ATTR, None)
     if orig_forward is not None:
-        attn.forward = orig_forward
-        delattr(attn, _NEUTRALIZED_FWD_ATTR)
+        module.forward = orig_forward
+        delattr(module, _NEUTRALIZED_FWD_ATTR)
 
 
 def _reset_gpt_oss_sinks(
