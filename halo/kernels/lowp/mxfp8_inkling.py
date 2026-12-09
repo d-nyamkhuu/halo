@@ -9,12 +9,6 @@ from torch.autograd import Function
 from triton.language.extra.libdevice import tanh
 
 from halo.hardware import device_capability
-from halo.kernels.fused_glu import (
-    _use_fast_tanh,
-    ptx_tanh_approx,
-    softcap_fast_tanh_enabled,
-    softcap_inv_mul_enabled,
-)
 from halo.kernels.grouped_mm import _materialize_grad_output
 from halo.kernels.lowp.mxfp8_grouped_mm import (
     _WARPS_4,
@@ -50,10 +44,6 @@ def _fused_softcapped_silu_mxfp8_fwd_kernel(
     rk,
     gate_cap,
     up_cap,
-    inv_gate_cap,
-    inv_up_cap,
-    USE_INV_MUL: tl.constexpr,
-    USE_FAST_TANH: tl.constexpr,
     ROWS: tl.constexpr,
     COLS: tl.constexpr,
 ):
@@ -67,11 +57,7 @@ def _fused_softcapped_silu_mxfp8_fwd_kernel(
     gate = tl.load(gu_ptr + r[:, None] * stride_gu + c[None, :], mask=m, other=0.0).to(tl.float32)
     up = tl.load(gu_ptr + r[:, None] * stride_gu + (inter + c[None, :]), mask=m, other=0.0).to(tl.float32)
 
-    g_arg = gate * inv_gate_cap if USE_INV_MUL else gate / gate_cap
-    u_arg = up * inv_up_cap if USE_INV_MUL else up / up_cap
-    tg = ptx_tanh_approx(g_arg) if USE_FAST_TANH else tanh(g_arg)
-    tu = ptx_tanh_approx(u_arg) if USE_FAST_TANH else tanh(u_arg)
-    out = (tg * gate_cap) * tl.sigmoid(gate) * (tu * up_cap)
+    out = (tanh(gate / gate_cap) * gate_cap) * tl.sigmoid(gate) * (tanh(up / up_cap) * up_cap)
     o3 = tl.reshape(out, (ROWS, 4, 32))
     exp_u8, inv = _e8m0_rceil_scale_inv(_amax_nan(o3, 2))
     tl.store(
@@ -94,10 +80,6 @@ def _fused_softcapped_silu_mxfp8_bwd_kernel(
     rk_full,
     gate_cap,
     up_cap,
-    inv_gate_cap,
-    inv_up_cap,
-    USE_INV_MUL: tl.constexpr,
-    USE_FAST_TANH: tl.constexpr,
     ROWS: tl.constexpr,
     COLS: tl.constexpr,
 ):
@@ -112,11 +94,7 @@ def _fused_softcapped_silu_mxfp8_bwd_kernel(
     up = tl.load(gu_ptr + r[:, None] * stride_gu + (inter + c[None, :]), mask=m, other=0.0).to(tl.float32)
     dout = tl.load(dout_ptr + r[:, None] * inter + c[None, :], mask=m, other=0.0).to(tl.float32)
 
-    g_arg = gate * inv_gate_cap if USE_INV_MUL else gate / gate_cap
-    u_arg = up * inv_up_cap if USE_INV_MUL else up / up_cap
-    tg = ptx_tanh_approx(g_arg) if USE_FAST_TANH else tanh(g_arg)
-    tu = ptx_tanh_approx(u_arg) if USE_FAST_TANH else tanh(u_arg)
-    s = tl.sigmoid(gate)
+    tg, tu, s = tanh(gate / gate_cap), tanh(up / up_cap), tl.sigmoid(gate)
     cg, cu = tg * gate_cap, tu * up_cap
     dgate = dout * cu * ((1.0 - tg * tg) * s + cg * s * (1.0 - s))
     dup = dout * (cg * s) * (1.0 - tu * tu)
@@ -152,9 +130,6 @@ def fused_softcapped_silu_mxfp8_fwd(
     inter = two_inter // 2
     q, sf_u8, rk = _alloc_varlen_m_out(raw_gate_up.device, n_rows, inter, cu_seqlens)
     if n_rows > 0:
-        dev_idx = _dev_idx(raw_gate_up)
-        use_inv = softcap_inv_mul_enabled()
-        use_fast = _use_fast_tanh(dev_idx, softcap_fast_tanh_enabled())
         args = (
             raw_gate_up,
             cu_seqlens,
@@ -166,19 +141,15 @@ def fused_softcapped_silu_mxfp8_fwd(
             rk,
             float(gate_cap),
             float(up_cap),
-            1.0 / float(gate_cap),
-            1.0 / float(up_cap),
-            use_inv,
-            use_fast,
             16,
             128,
         )
         launch_triton_fast(
             _fused_softcapped_silu_mxfp8_fwd_kernel,
             (rk * triton.cdiv(n_rows, 16),),
-            (raw_gate_up.dtype, sorted_expert_ids.dtype, inter, use_inv, use_fast, 16, 128),
+            (raw_gate_up.dtype, sorted_expert_ids.dtype, inter, 16, 128),
             args,
-            device_index=dev_idx,
+            device_index=_dev_idx(raw_gate_up),
             kwargs=_WARPS_4,
         )
     return q, sf_u8.view(torch.float8_e8m0fnu)
@@ -200,9 +171,6 @@ def fused_softcapped_silu_mxfp8_bwd(
     q_dgu, sf_u8, rk_full = _alloc_varlen_m_out(raw_gate_up.device, n_rows, two_inter, cu_seqlens)
     rk_half = inter // 128
     if n_rows > 0:
-        dev_idx = _dev_idx(raw_gate_up)
-        use_inv = softcap_inv_mul_enabled()
-        use_fast = _use_fast_tanh(dev_idx, softcap_fast_tanh_enabled())
         args = (
             raw_gate_up,
             grad_post,
@@ -216,19 +184,15 @@ def fused_softcapped_silu_mxfp8_bwd(
             rk_full,
             float(gate_cap),
             float(up_cap),
-            1.0 / float(gate_cap),
-            1.0 / float(up_cap),
-            use_inv,
-            use_fast,
             16,
             128,
         )
         launch_triton_fast(
             _fused_softcapped_silu_mxfp8_bwd_kernel,
             (rk_half * triton.cdiv(n_rows, 16),),
-            (raw_gate_up.dtype, grad_post.dtype, sorted_expert_ids.dtype, inter, use_inv, use_fast, 16, 128, 8),
+            (raw_gate_up.dtype, grad_post.dtype, sorted_expert_ids.dtype, inter, 16, 128, 8),
             args,
-            device_index=dev_idx,
+            device_index=_dev_idx(raw_gate_up),
             kwargs=_WARPS_8,
         )
     return q_dgu, sf_u8.view(torch.float8_e8m0fnu)

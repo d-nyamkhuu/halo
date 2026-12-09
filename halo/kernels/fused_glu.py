@@ -5,7 +5,6 @@ place and returns its gradient as one buffer, so the expert path copies on neith
 from __future__ import annotations
 
 import logging
-import os
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -15,39 +14,12 @@ import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
 from halo.env import env_flag
-from halo.hardware import device_capability
 from halo.kernels.triton_fast_launch import launch_triton_fast
 
 logger = logging.getLogger(__name__)
 
 # ``HALO_FUSED_GLU=0`` runs every combine eagerly on CUDA too, for a GPU where a GLU kernel fails to build.
 _FUSED_GLU_ENABLED = env_flag("HALO_FUSED_GLU", True)
-
-
-def softcap_inv_mul_enabled() -> bool:
-    """Multiply by ``1 / softcap`` instead of FP32 ``/ softcap`` in Inkling-2 softcapped-SwiGLU Triton kernels."""
-    return env_flag("HALO_SOFTCAP_INV_MUL", default=True)
-
-
-def softcap_fast_tanh_enabled() -> bool:
-    """Use PTX ``tanh.approx.f32`` in softcapped-SwiGLU kernels (default OFF; opt-in for user-approved numerics)."""
-    return env_flag("HALO_SOFTCAP_FAST_TANH", default=False)
-
-
-def _use_fast_tanh(device_index: int, enabled: bool) -> bool:
-    return (
-        enabled
-        and os.environ.get("TRITON_INTERPRET") != "1"
-        and torch.cuda.is_available()
-        and device_capability(device_index) >= (7, 5)
-    )
-
-
-@triton.jit
-def ptx_tanh_approx(x):
-    """Hardware SFU ``tanh.approx.f32`` (SM75+). Caller gates on capability and ``TRITON_INTERPRET != 1``."""
-    return tl.inline_asm_elementwise("tanh.approx.f32 $0, $1;", "=f,f", [x], dtype=tl.float32, is_pure=True, pack=1)
-
 
 _SILU = 0
 _GELU_TANH = 1
@@ -155,21 +127,10 @@ def _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED: tl.constexpr, UP
 
 
 @triton.jit
-def _softcapped_glu_terms(
-    gate,
-    up,
-    gate_softcap,
-    up_softcap,
-    inv_gate_softcap,
-    inv_up_softcap,
-    USE_INV_MUL: tl.constexpr,
-    USE_FAST_TANH: tl.constexpr,
-):
+def _softcapped_glu_terms(gate, up, gate_softcap, up_softcap):
     """The tanh of each softcap and the gate's sigmoid, which the derivative reuses."""
-    g_arg = gate * inv_gate_softcap if USE_INV_MUL else gate / gate_softcap
-    u_arg = up * inv_up_softcap if USE_INV_MUL else up / up_softcap
-    tanh_gate = ptx_tanh_approx(g_arg) if USE_FAST_TANH else tanh(g_arg)
-    tanh_up = ptx_tanh_approx(u_arg) if USE_FAST_TANH else tanh(u_arg)
+    tanh_gate = tanh(gate / gate_softcap)
+    tanh_up = tanh(up / up_softcap)
     return tanh_gate, tanh_up, tl.sigmoid(gate)
 
 
@@ -186,13 +147,9 @@ def _glu_fwd_kernel(
     stride_up,
     alpha,
     limit,
-    inv_alpha,
-    inv_limit,
     ACTIVATION: tl.constexpr,
     CLAMP_ACTIVATED: tl.constexpr,
     UP_PLUS_ONE: tl.constexpr,
-    USE_INV_MUL: tl.constexpr,
-    USE_FAST_TANH: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
 ):
@@ -214,9 +171,7 @@ def _glu_fwd_kernel(
             activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
             out = activated * up_g
         else:
-            tanh_gate, tanh_up, s = _softcapped_glu_terms(
-                gate, up, alpha, limit, inv_alpha, inv_limit, USE_INV_MUL, USE_FAST_TANH
-            )
+            tanh_gate, tanh_up, s = _softcapped_glu_terms(gate, up, alpha, limit)
             out = tanh_gate * alpha * s * (tanh_up * limit)
         tl.store(out_ptr + row * width + cols, out, mask=mask)
 
@@ -236,13 +191,9 @@ def _glu_bwd_kernel(
     stride_dup,
     alpha,
     limit,
-    inv_alpha,
-    inv_limit,
     ACTIVATION: tl.constexpr,
     CLAMP_ACTIVATED: tl.constexpr,
     UP_PLUS_ONE: tl.constexpr,
-    USE_INV_MUL: tl.constexpr,
-    USE_FAST_TANH: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
 ):
@@ -275,9 +226,7 @@ def _glu_bwd_kernel(
             dgate = dout * up_g * dglu * gate_in
             dup = dout * activated * up_in
         else:
-            tanh_gate, tanh_up, s = _softcapped_glu_terms(
-                gate, up, alpha, limit, inv_alpha, inv_limit, USE_INV_MUL, USE_FAST_TANH
-            )
+            tanh_gate, tanh_up, s = _softcapped_glu_terms(gate, up, alpha, limit)
             capped_gate, capped_up = tanh_gate * alpha, tanh_up * limit
             # d(cap * tanh(x / cap)) / dx = 1 - tanh², saturating to 0 as torch's tanh backward does.
             dgate = dout * capped_up * ((1.0 - tanh_gate * tanh_gate) * s + capped_gate * s * (1.0 - s))
@@ -292,19 +241,6 @@ def _as_rows(t: torch.Tensor) -> torch.Tensor:
     return t.reshape(-1, t.shape[-1])
 
 
-def _softcap_dispatch_args(combine: GluCombine, dev_idx: int) -> tuple[float, float, bool, bool]:
-    if combine.activation != _SOFTCAPPED_SILU:
-        return 0.0, 0.0, False, False
-    use_inv = softcap_inv_mul_enabled()
-    use_fast = _use_fast_tanh(dev_idx, softcap_fast_tanh_enabled())
-    return (
-        (1.0 / combine.alpha if combine.alpha else 0.0),
-        (1.0 / combine.limit if combine.limit else 0.0),
-        use_inv,
-        use_fast,
-    )
-
-
 def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
     n_rows, width = gate.shape
     out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
@@ -314,7 +250,6 @@ def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> t
     block_m, rows = tile["BLOCK_M"], tile["ROWS"]
     sg, su = gate.stride(0), up.stride(0)
     dev_idx = gate.device.index if gate.device.index is not None else torch.cuda.current_device()
-    inv_alpha, inv_limit, use_inv, use_fast = _softcap_dispatch_args(combine, dev_idx)
     launch_triton_fast(
         _glu_fwd_kernel,
         grid,
@@ -326,8 +261,6 @@ def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> t
             combine.activation,
             combine.clamp_activated,
             combine.up_plus_one,
-            use_inv,
-            use_fast,
             block_m,
             rows,
         ),
@@ -341,13 +274,9 @@ def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> t
             su,
             combine.alpha,
             combine.limit,
-            inv_alpha,
-            inv_limit,
             combine.activation,
             combine.clamp_activated,
             combine.up_plus_one,
-            use_inv,
-            use_fast,
             block_m,
             rows,
         ),
@@ -372,7 +301,6 @@ def _glu_backward(
     sg, su, sdg, sdu = gate.stride(0), up.stride(0), dgate.stride(0), dup.stride(0)
     dout = grad_out.contiguous().view(n_rows, width)
     dev_idx = gate.device.index if gate.device.index is not None else torch.cuda.current_device()
-    inv_alpha, inv_limit, use_inv, use_fast = _softcap_dispatch_args(combine, dev_idx)
     launch_triton_fast(
         _glu_bwd_kernel,
         grid,
@@ -386,8 +314,6 @@ def _glu_backward(
             combine.activation,
             combine.clamp_activated,
             combine.up_plus_one,
-            use_inv,
-            use_fast,
             block_m,
             rows,
         ),
@@ -405,13 +331,9 @@ def _glu_backward(
             sdu,
             combine.alpha,
             combine.limit,
-            inv_alpha,
-            inv_limit,
             combine.activation,
             combine.clamp_activated,
             combine.up_plus_one,
-            use_inv,
-            use_fast,
             block_m,
             rows,
         ),
