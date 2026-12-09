@@ -1,6 +1,6 @@
 """Scoped per-layer CUDA graph capture for sync-free sub-blocks between EP dispatch/combine boundaries.
 
-Shares one graph pool per shape and single-layer parameter/gradient staging slabs so FSDP2 address churn
+Shares one graph pool per shape and per-variant static parameter/gradient buffers so FSDP2 address churn
 causes zero recaptures and peak memory overhead stays well below 1 GiB."""
 
 from __future__ import annotations
@@ -9,7 +9,6 @@ import contextlib
 import gc
 import logging
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -23,40 +22,18 @@ from halo.models.gradient_checkpointing import in_backward_pass
 logger = logging.getLogger(__name__)
 
 DEFAULT_SCOPED_CUDA_GRAPH_MAX_TOKENS = 4096
-# Exact compute-capability gate: SM90 (H100/H200) and SM100/SM103 (B200/B300); SM120 stays eager (GPU-bound).
 _SUPPORTED_CAPS = frozenset({(9, 0), (10, 0), (10, 3)})
-_MIN_FREE_BYTES, _SMALL_GPU_BYTES, _PER_LAYER_OUT_MAX_BYTES = 2 * 2**30, 32 * 2**30, 1 << 20
-_MAX_SHAPE_CHANGES = 2
+_MIN_FREE_BYTES, _SMALL_GPU_BYTES, _SMALL_GRAD_BYTES = 2 * 2**30, 32 * 2**30, 1 << 20
 _GROUP_ATTR, _LAYER_IDX_ATTR = "_halo_scoped_graph_group", "_halo_scoped_graph_layer_idx"
 _BENIGN_HOOK_MODULES = frozenset({"halo.models.moe.router_aux_gradient", "halo.callbacks.moe_metrics"})
 BENIGN_DECODER_KWARGS = frozenset(
-    [
-        "cache_position",
-        "output_attentions",
-        "output_hidden_states",
-        "output_router_logits",
-        "use_cache",
-        "cu_seq_lens_q",
-        "cu_seq_lens_k",
-        "max_length_q",
-        "max_length_k",
-        "num_items_in_batch",
-        "return_token_accuracy",
-        "use_token_scaling",
-        "ignore_index",
-        "lse_square_scale",
-        "label_smoothing",
-        "accum_dtype",
-        "ce_weight",
-        "return_z_loss",
-        "ce_impl",
-        "ce_mode",
-        "reduction",
-        "logits_to_keep",
-        "skip_logits",
-    ]
+    str.split(
+        "cache_position output_attentions output_hidden_states output_router_logits use_cache cu_seq_lens_q "
+        "cu_seq_lens_k max_length_q max_length_k num_items_in_batch return_token_accuracy use_token_scaling "
+        "ignore_index lse_square_scale label_smoothing accum_dtype ce_weight return_z_loss ce_impl ce_mode "
+        "reduction logits_to_keep skip_logits labels"
+    )
 )
-_CopyPlan = tuple[tuple[list[torch.Tensor], tuple[int, ...]], ...]
 
 
 def scoped_cuda_graphs_enabled() -> bool:
@@ -69,64 +46,43 @@ def device_supports_scoped_cuda_graphs(device: torch.device) -> bool:
     return device.type == "cuda" and device_capability(device) in _SUPPORTED_CAPS
 
 
-def _has_global_hooks() -> bool:
+def _scan_submodules(submodules: Sequence[nn.Module], allowed: Sequence[nn.Module] = ()) -> bool:
     h = nn.modules.module
-    return bool(
+    if (
         h._global_forward_hooks
         or h._global_forward_pre_hooks
         or h._global_backward_hooks
         or h._global_backward_pre_hooks
-    )
-
-
-def _submodule_hooks_ok(mod: nn.Module, allow_rec: bool) -> bool:
-    if mod._forward_pre_hooks or mod._backward_hooks or mod._backward_pre_hooks:
+    ):
         return False
-    if not mod._forward_hooks:
-        return True
-    if not allow_rec:
-        return False
-    return all(
-        (
-            (m := getattr(getattr(h, "func", h), "__module__", "") or "").startswith("transformers.")
-            or m in _BENIGN_HOOK_MODULES
-        )
-        for h in mod._forward_hooks.values()
-    )
-
-
-def _scan_submodules(
-    submodules: Sequence[nn.Module], allowed: Sequence[nn.Module] = ()
-) -> tuple[tuple[tuple[nn.Module, bool], ...], tuple[nn.Dropout, ...]] | None:
-    if _has_global_hooks():
-        return None
     allowed_ids = {id(m) for m in allowed}
-    checked, dropouts = [], []
     for root in submodules:
         for sub in root.modules():
-            if hasattr(sub, "_get_fsdp_state"):
-                return None
-            if isinstance(sub, nn.Dropout):
-                if sub.p > 0.0 and sub.training:
-                    return None
-                dropouts.append(sub)
-            allow = id(sub) in allowed_ids
-            if not _submodule_hooks_ok(sub, allow):
-                return None
-            checked.append((sub, allow))
-    return tuple(checked), tuple(dropouts)
+            if (
+                hasattr(sub, "_get_fsdp_state")
+                or (isinstance(sub, nn.Dropout) and sub.p > 0.0 and sub.training)
+                or sub._forward_pre_hooks
+                or sub._backward_hooks
+                or sub._backward_pre_hooks
+            ):
+                return False
+            if sub._forward_hooks and (
+                id(sub) not in allowed_ids
+                or any(
+                    not (m := getattr(getattr(fn, "func", fn), "__module__", "") or "").startswith("transformers.")
+                    and m not in _BENIGN_HOOK_MODULES
+                    for fn in sub._forward_hooks.values()
+                )
+            ):
+                return False
+    return True
 
 
-def submodules_graph_eligible(
-    submodules: Sequence[nn.Module], *, allowed_forward_hook_modules: Sequence[nn.Module] = ()
-) -> bool:
-    """Verify no global hooks, disallowed module hooks, nested FSDP modules, or active dropout exist."""
-    return _scan_submodules(submodules, allowed_forward_hook_modules) is not None
-
-
-def _view(buf: torch.Tensor, offset: int, shape: torch.Size) -> torch.Tensor:
+def _view(buf: torch.Tensor, offset: int, shape: torch.Size, stride: tuple[int, ...] | None = None) -> torch.Tensor:
     out = torch.empty(0, dtype=buf.dtype, device=buf.device)
-    out.set_(buf.untyped_storage(), offset, shape)
+    out.set_(buf.untyped_storage(), offset, shape) if stride is None else out.set_(
+        buf.untyped_storage(), offset, shape, stride
+    )
     return out
 
 
@@ -154,164 +110,122 @@ def _swap_params(slots: Sequence[tuple[nn.Module, str]], repls: Sequence[torch.T
             mod._parameters[name] = orig
 
 
-def _copy_plan(dsts: Sequence[torch.Tensor], srcs: Sequence[torch.Tensor]) -> _CopyPlan:
-    by_dt: dict[tuple[torch.dtype, torch.dtype], tuple[list[torch.Tensor], list[int]]] = {}
-    for i, (d, s) in enumerate(zip(dsts, srcs, strict=True)):
-        pair = by_dt.setdefault((d.dtype, s.dtype), ([], []))
-        pair[0].append(d)
-        pair[1].append(i)
-    return tuple((d_list, tuple(idxs)) for d_list, idxs in by_dt.values())
-
-
-def _run_plan(plan: _CopyPlan, srcs: Sequence[torch.Tensor]) -> None:
+def _copy_tensors(dsts: Sequence[torch.Tensor], srcs: Sequence[torch.Tensor]) -> None:
+    by_dt: dict[tuple[torch.dtype, torch.dtype], tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
+    for d, s in zip(dsts, srcs, strict=True):
+        if d.data_ptr() != s.data_ptr():
+            pair = by_dt.setdefault((d.dtype, s.dtype), ([], []))
+            pair[0].append(d)
+            pair[1].append(s)
     with torch.no_grad():
-        for dsts, idxs in plan:
-            if len(dsts) == 1:
-                dsts[0].copy_(srcs[idxs[0]])
-            else:
-                torch._foreach_copy_(dsts, [srcs[i] for i in idxs])
+        for d_list, s_list in by_dt.values():
+            torch._foreach_copy_(d_list, s_list)
 
 
-def _copy_grouped(dsts: Sequence[torch.Tensor], srcs: Sequence[torch.Tensor]) -> None:
-    if dsts:
-        _run_plan(_copy_plan(dsts, srcs), srcs)
+def _pack_grads_for_graph(param_grads, trainable_indices, grad_bufs):
+    buckets: dict[tuple[torch.dtype, bool], list[tuple[int, torch.Tensor]]] = {}
+    for slot_i, gr in enumerate(param_grads):
+        if gr is not None:
+            buckets.setdefault((gr.dtype, gr.nbytes <= _SMALL_GRAD_BYTES), []).append((trainable_indices[slot_i], gr))
+    flats, specs, dst_by_dt, src_by_dt = [], [], {}, {}
+    for buf_i, ((dtype, is_small), items) in enumerate(buckets.items()):
+        flat, off = grad_bufs[(dtype, is_small)], 0
+        for p_idx, gr in items:
+            n = gr.numel()
+            dst_by_dt.setdefault(dtype, []).append(flat.narrow(0, off, n).view(gr.shape))
+            src_by_dt.setdefault(dtype, []).append(gr)
+            specs.append((p_idx, buf_i, off, n, gr.shape))
+            off += n
+        flats.append((flat, off))
+    with torch.no_grad():
+        for dt, dsts in dst_by_dt.items():
+            torch._foreach_copy_(dsts, src_by_dt[dt])
+    return tuple(flats), tuple(specs)
 
 
-@dataclass
+def _eager_bwd_fallback(r: _RegionState, bwd_outs, bwd_gin, diff_r, tr_r, diff_idx, tr_idx, needs_grad):
+    with torch.amp.autocast("cuda", enabled=False):
+        raw = torch.autograd.grad(bwd_outs, (*diff_r, *tr_r), grad_outputs=bwd_gin, allow_unused=True)
+    n_di = len(diff_r)
+    in_g: list[torch.Tensor | None] = [None] * len(r.in_writers)
+    for i, orig_i in enumerate(diff_idx):
+        if raw[i] is not None and needs_grad[2 + orig_i]:
+            in_g[orig_i] = raw[i]
+    p_g: list[torch.Tensor | None] = [None] * len(r.param_slots)
+    for i, p_idx in enumerate(tr_idx):
+        p_g[p_idx] = raw[n_di + i]
+    return (None, None, *in_g, *p_g)
+
+
 class _RegionState:
-    group: ScopedGraphGroup
-    layer_idx: int
-    param_slots: tuple[tuple[nn.Module, str], ...]
-    param_ptrs: tuple[int, ...]
-    checked_submodules: tuple[tuple[nn.Module, bool], ...]
-    dropout_modules: tuple[nn.Dropout, ...]
-    fwd_graph: torch.cuda.CUDAGraph
-    in_writers: tuple[torch.Tensor, ...]
-    in_shared_const: tuple[bool, ...]
-    in_diff_plan: _CopyPlan
-    out_readers: tuple[torch.Tensor, ...]
-    out_requires_grad: tuple[bool, ...]
-    out_clone_mask: tuple[bool, ...]
-    param_copy_plan: _CopyPlan
-    device: torch.device
-    in_readers: tuple[torch.Tensor, ...] = ()
-    diff_in_indices: tuple[int, ...] = ()
-    outs_live: tuple[torch.Tensor, ...] = ()
-    param_readers: tuple[torch.Tensor, ...] = ()
-    trainable_indices: tuple[int, ...] = ()
-    bwd_graph: torch.cuda.CUDAGraph | None = None
-    bwd_out_indices: tuple[int, ...] = ()
-    grad_out_writers: tuple[torch.Tensor, ...] = ()
-    in_grad_readers: tuple[torch.Tensor | None, ...] = ()
-    grad_out_plans: _CopyPlan = ()
-
-    def fast_eligible(self) -> bool:
-        return not (_has_global_hooks() or any(d.p > 0.0 and d.training for d in self.dropout_modules)) and all(
-            _submodule_hooks_ok(sub, allow) for sub, allow in self.checked_submodules
+    def __init__(
+        self, group, layer_idx, vkey, component, slots, p_writers, fwd_graph, in_w, outs_live, device, cap_ctx
+    ):
+        self.group, self.layer_idx, self.vkey, self.component = group, layer_idx, vkey, component
+        self.param_slots, self.param_writers, self.fwd_graph, self.in_writers = (
+            tuple(slots),
+            p_writers,
+            fwd_graph,
+            in_w,
         )
+        self.out_readers = tuple(_view(t, t.storage_offset(), t.shape, t.stride()) for t in outs_live)
+        self.out_requires_grad = tuple(bool(o.requires_grad) for o in outs_live)
+        self.device, self.capture_ctx, self.bwd = device, cap_ctx, None
 
-    def clone_param_grads(self) -> list[torch.Tensor | None]:
-        grads: list[torch.Tensor | None] = [None] * len(self.param_slots)
+    def bwd_returns(self, needs_grad: tuple[bool, ...]) -> tuple[torch.Tensor | None, ...]:
+        _, _, _, ig_readers, flat_bufs, grad_specs = self.bwd
+        in_g = tuple(t.clone() if t is not None and needs_grad[2 + i] else None for i, t in enumerate(ig_readers))
+        p_g: list[torch.Tensor | None] = [None] * len(self.param_slots)
         with torch.no_grad():
-            for src_views, p_idxs in self.grad_out_plans:
-                fresh = [torch.empty_like(v) for v in src_views]
-                fresh[0].copy_(src_views[0]) if len(fresh) == 1 else torch._foreach_copy_(fresh, src_views)
-                for p_idx, g in zip(p_idxs, fresh, strict=True):
-                    grads[p_idx] = g
-        return grads
+            clones = [buf.narrow(0, 0, sz).clone() for buf, sz in flat_bufs]
+        for p_idx, buf_i, off, n, shape in grad_specs:
+            p_g[p_idx] = clones[buf_i].narrow(0, off, n).view(shape)
+        return (None, None, *in_g, *p_g)
 
 
 class ScopedGraphGroup:
-    """Model-wide owner of one CUDA graph pool per shape and shared single-layer staging buffers."""
+    """Model-wide owner of one CUDA graph pool per shape and per-variant static parameter/gradient buffers."""
 
     def __init__(self, layers: Sequence[nn.Module] = ()):
         self.layers = tuple(layers)
-        self.shape_key: tuple[Any, ...] | None = None
-        self.shape_changes = self.capture_count = self.replay_count = self.recapture_count = self.data_ptr_changes = 0
-        self.disabled = self._reported_captured = False
-        self.pool: Any = None
-        self.capture_stream: torch.cuda.Stream | None = None
-        self.regions: dict[int, _RegionState] = {}
-        self.pending: dict[int, _RegionState] = {}
-        self.eager_calls: dict[int, int] = {}
-        self.param_staging: dict[torch.dtype, torch.Tensor] = {}
-        self.grad_staging: dict[torch.dtype, torch.Tensor] = {}
-        self.io_staging: dict[tuple[Any, ...], tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]] = {}
-        self.const_in_ptrs: dict[tuple[int, tuple[int, ...]], int] = {}
-        self.last_const_tokens: dict[tuple[int, tuple[int, ...]], tuple[int, int]] = {}
-        self._warmed_variants: dict[Any, tuple[tuple[Any, ...], ...]] = {}
+        self.shape_key = self.pool = self.capture_stream = self.disable_reason = None
+        self.capture_count, self.disabled, self._reported_captured = 0, False, False
+        self.regions, self.pending, self.eager_calls = {}, {}, {}
+        self.staging, self.grad_bufs, self._warmed_variants = {}, {}, set()
 
     def reset(self) -> None:
-        for d in (
-            self.regions,
-            self.pending,
-            self.param_staging,
-            self.grad_staging,
-            self.io_staging,
-            self.const_in_ptrs,
-            self.last_const_tokens,
-            self._warmed_variants,
-        ):
+        for d in (self.regions, self.pending, self.staging, self.grad_bufs, self._warmed_variants):
             d.clear()
         self.pool = self.shape_key = None
         self._reported_captured = False
 
-    def _ensure_slabs(
-        self,
-        device: torch.device,
-        live_params: Sequence[torch.Tensor],
-        probe: Callable[[nn.Module], Sequence[torch.Tensor]] | None,
-    ) -> None:
-        needed: dict[torch.dtype, int] = {}
-        for params in ([probe(layer) for layer in self.layers] if self.layers and probe else []) + [live_params]:
-            per_dt: dict[torch.dtype, int] = {}
-            for p in params:
-                per_dt[p.dtype] = per_dt.get(p.dtype, 0) + p.numel()
-            for dt, n in per_dt.items():
-                needed[dt] = max(needed.get(dt, 0), n)
-        for dt, numel in needed.items():
-            for store in (self.param_staging, self.grad_staging):
-                if store.get(dt) is None or store[dt].numel() < numel:
-                    store[dt] = torch.empty(numel, dtype=dt, device=device)
+    def disable(self, component: str, reason: str) -> None:
+        self.reset()
+        self.capture_stream = None
+        self.disabled, self.disable_reason = True, reason
+        report_backend(component, "eager", reason=reason)
 
-    def slab_views(
-        self,
-        store: dict[torch.dtype, torch.Tensor],
-        tensors: Sequence[torch.Tensor],
-        device: torch.device,
-        req_grad: bool = False,
-    ) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
-        offs: dict[torch.dtype, int] = {}
-        readers, writers = [], []
-        for t in tensors:
-            dt, n = t.dtype, t.numel()
-            off, slab = offs.get(dt, 0), store.get(dt)
-            if slab is None or off + n > slab.numel():
-                slab, off = torch.empty(n, dtype=dt, device=device), 0
-            else:
-                offs[dt] = off + n
-            readers.append(_view(slab, off, t.shape).requires_grad_(req_grad and t.requires_grad))
-            writers.append(_view(slab, off, t.shape))
-        return tuple(readers), tuple(writers)
-
-    def io_views(
-        self, role: str, tensors: Sequence[torch.Tensor], req_grad: bool = False
-    ) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
-        sig = (role, tuple((tuple(t.shape), t.dtype, t.device.index) for t in tensors))
-        cached = self.io_staging.get(sig)
-        if cached is not None:
-            r, w = cached
-            if req_grad:
-                r = tuple(
-                    _view(x, 0, t.shape).requires_grad_(t.requires_grad) for x, t in zip(w, tensors, strict=True)
-                )
-            return r, w
-        w = tuple(torch.empty_like(t, memory_format=torch.contiguous_format) for t in tensors)
-        r = tuple(
-            _view(x, 0, t.shape).requires_grad_(req_grad and t.requires_grad) for x, t in zip(w, tensors, strict=True)
+    def views(self, key: Any, tensors: Sequence[torch.Tensor], req_grad: bool = False):
+        if (writers := self.staging.get(key)) is None:
+            writers = self.staging[key] = tuple(
+                torch.empty_like(t, memory_format=torch.contiguous_format) for t in tensors
+            )
+        readers = tuple(
+            _view(w, 0, t.shape).requires_grad_(req_grad and t.requires_grad)
+            for w, t in zip(writers, tensors, strict=True)
         )
-        self.io_staging[sig] = (r, w)
-        return r, w
+        return readers, writers
+
+    def ensure_grad_bufs(self, vkey: Any, trainable: Sequence[torch.Tensor], device: torch.device):
+        needed: dict[tuple[torch.dtype, bool], int] = {}
+        for p in trainable:
+            k = (p.dtype, p.nbytes <= _SMALL_GRAD_BYTES)
+            needed[k] = needed.get(k, 0) + p.numel()
+        store = self.grad_bufs.setdefault(vkey, {})
+        for k, n in needed.items():
+            if store.get(k) is None or store[k].numel() < n:
+                store[k] = torch.empty(n, dtype=k[0], device=device)
+        return store
 
 
 def attach_scoped_graph_group(model: nn.Module, layers: Sequence[nn.Module]) -> ScopedGraphGroup:
@@ -327,69 +241,9 @@ def attach_scoped_graph_group(model: nn.Module, layers: Sequence[nn.Module]) -> 
     return group
 
 
-def _layer_group(layer: nn.Module) -> tuple[ScopedGraphGroup, int]:
-    g = getattr(layer, _GROUP_ATTR, None)
-    if isinstance(g, ScopedGraphGroup):
-        return g, int(getattr(layer, _LAYER_IDX_ATTR, 0))
-    g = ScopedGraphGroup((layer,))
-    setattr(layer, _GROUP_ATTR, g)
-    setattr(layer, _LAYER_IDX_ATTR, 0)
-    return g, 0
-
-
-def scoped_graph_stats(model: nn.Module) -> dict[str, int]:
-    """Return capture/replay/recapture counters for ``model`` (0s if never attached)."""
-    g = getattr(model, _GROUP_ATTR, None)
-    if not isinstance(g, ScopedGraphGroup):
-        g = next(
-            (
-                getattr(s, _GROUP_ATTR, None)
-                for s in model.modules()
-                if isinstance(getattr(s, _GROUP_ATTR, None), ScopedGraphGroup)
-            ),
-            None,
-        )
-    if not isinstance(g, ScopedGraphGroup):
-        return dict.fromkeys(
-            (
-                "capture_count",
-                "replay_count",
-                "recapture_count",
-                "data_ptr_changes",
-                "shape_changes",
-                "regions",
-                "disabled",
-            ),
-            0,
-        )
-    return {
-        "capture_count": g.capture_count,
-        "replay_count": g.replay_count,
-        "recapture_count": g.recapture_count,
-        "data_ptr_changes": g.data_ptr_changes,
-        "shape_changes": g.shape_changes,
-        "regions": len(g.regions),
-        "disabled": int(g.disabled),
-    }
-
-
-def reset_scoped_graphs(model: nn.Module) -> None:
-    """Release all captured scoped CUDA graphs and staging buffers attached to ``model``."""
-    g = getattr(model, _GROUP_ATTR, None)
-    if isinstance(g, ScopedGraphGroup):
-        g.reset()
-        g.eager_calls.clear()
-        g.disabled = False
-        g.shape_changes = g.capture_count = g.replay_count = g.recapture_count = g.data_ptr_changes = 0
-
-
 def _expose_outputs(r: _RegionState, ctx: Any) -> tuple[torch.Tensor, ...]:
-    outs = tuple(
-        t.clone() if c else _view(t, t.storage_offset(), t.shape)
-        for t, c in zip(r.out_readers, r.out_clone_mask, strict=True)
-    )
-    non_diff = tuple(o for o, req in zip(outs, r.out_requires_grad, strict=True) if not req)
-    if non_diff:
+    outs = tuple(_view(t, t.storage_offset(), t.shape, t.stride()) for t in r.out_readers)
+    if non_diff := tuple(o for o, req in zip(outs, r.out_requires_grad, strict=True) if not req):
         ctx.mark_non_differentiable(*non_diff)
     return outs
 
@@ -397,18 +251,8 @@ def _expose_outputs(r: _RegionState, ctx: Any) -> tuple[torch.Tensor, ...]:
 class _ReplayScopedRegion(torch.autograd.Function):
     @staticmethod
     def forward(ctx, r: _RegionState, n_in: int, *args: torch.Tensor):
-        live_in, live_p = args[:n_in], args[n_in:]
-        _run_plan(r.in_diff_plan, live_in)
-        last = r.group.last_const_tokens
-        with torch.no_grad():
-            for i, shared in enumerate(r.in_shared_const):
-                if shared:
-                    t = live_in[i]
-                    ckey, tok = (i, tuple(t.shape)), (t.data_ptr(), t._version)
-                    if last.get(ckey) != tok:
-                        r.in_writers[i].copy_(t)
-                        last[ckey] = tok
-        _run_plan(r.param_copy_plan, live_p)
+        _copy_tensors(r.in_writers, args[:n_in])
+        _copy_tensors(r.param_writers, args[n_in:])
         r.fwd_graph.replay()
         ctx.region = r
         return _expose_outputs(r, ctx)
@@ -416,22 +260,16 @@ class _ReplayScopedRegion(torch.autograd.Function):
     @staticmethod
     def backward(ctx, *grad_outs: torch.Tensor | None):
         r: _RegionState = ctx.region
-        active = set(r.bwd_out_indices)
-        for i, g in enumerate(grad_outs):
-            if g is not None and r.out_requires_grad[i] and i not in active:
-                raise RuntimeError(f"Scoped CUDA graph backward got unexpected grad for output {i}.")
+        bwd_graph, bwd_idx, go_w, _, _, _ = r.bwd
+        active = set(bwd_idx)
+        if any(g is not None and r.out_requires_grad[i] and i not in active for i, g in enumerate(grad_outs)):
+            raise RuntimeError("Scoped CUDA graph backward got unexpected gradient output.")
         with torch.no_grad():
-            for dst, out_i in zip(r.grad_out_writers, r.bwd_out_indices, strict=True):
-                g = grad_outs[out_i]
-                dst.zero_() if g is None else dst.copy_(g)
-        _run_plan(r.param_copy_plan, [m._parameters[n] for m, n in r.param_slots])
-        assert r.bwd_graph is not None
-        r.bwd_graph.replay()
-        in_grads = tuple(
-            t.clone() if t is not None and ctx.needs_input_grad[2 + i] else None
-            for i, t in enumerate(r.in_grad_readers)
-        )
-        return (None, None, *in_grads, *r.clone_param_grads())
+            for dst, out_i in zip(go_w, bwd_idx, strict=True):
+                dst.zero_() if (g := grad_outs[out_i]) is None else dst.copy_(g)
+        _copy_tensors(r.param_writers, [m._parameters[n] for m, n in r.param_slots])
+        bwd_graph.replay()
+        return r.bwd_returns(ctx.needs_input_grad)
 
 
 class _CaptureBwdScopedRegion(torch.autograd.Function):
@@ -446,70 +284,62 @@ class _CaptureBwdScopedRegion(torch.autograd.Function):
         live_p, ctx.region, ctx.live_params = ctx.live_params, None, None
         g = r.group
         g.pending.pop(r.layer_idx, None)
+        assert r.capture_ctx is not None
+        in_readers, diff_idx, outs_live, p_readers, tr_idx = r.capture_ctx
 
         bwd_idx = tuple(i for i, go in enumerate(grad_outs) if go is not None and r.out_requires_grad[i])
-        bwd_outs = tuple(r.outs_live[i] for i in bwd_idx)
-        bwd_gin = tuple(grad_outs[i] for i in bwd_idx)
-        go_r, go_w = g.io_views("bwd_grad_out", bwd_gin)
-        _copy_grouped(go_w, bwd_gin)
-        _run_plan(r.param_copy_plan, [m._parameters[n] for m, n in r.param_slots])
+        bwd_outs, bwd_gin = tuple(outs_live[i] for i in bwd_idx), tuple(grad_outs[i] for i in bwd_idx)
+        diff_r, tr_r = tuple(in_readers[i] for i in diff_idx), tuple(p_readers[i] for i in tr_idx)
+        _copy_tensors(r.param_writers, [m._parameters[n] for m, n in r.param_slots])
 
-        diff_r = tuple(r.in_readers[i] for i in r.diff_in_indices)
-        tr_r = tuple(r.param_readers[i] for i in r.trainable_indices)
-        _, grad_dsts = g.slab_views(g.grad_staging, tuple(live_p[i] for i in r.trainable_indices), r.device)
-        ig_r, ig_w = g.io_views("bwd_in_grad", diff_r)
+        if g.disabled or g.capture_stream is None:
+            r.capture_ctx = None
+            return _eager_bwd_fallback(r, bwd_outs, bwd_gin, diff_r, tr_r, diff_idx, tr_idx, ctx.needs_input_grad)
 
+        go_r, go_w = g.views(("bwd_go", tuple((t.shape, t.dtype, t.device.index) for t in bwd_gin)), bwd_gin)
+        _copy_tensors(go_w, bwd_gin)
+        ig_r, ig_w = g.views(("bwd_ig", tuple((t.shape, t.dtype, t.device.index) for t in diff_r)), diff_r)
+        grad_bufs = g.ensure_grad_bufs(r.vkey, tuple(live_p[i] for i in tr_idx), r.device)
         cur_s, cap_s = torch.cuda.current_stream(r.device), g.capture_stream
-        assert cap_s is not None
         cap_s.wait_stream(cur_s)
-        bwd_graph = torch.cuda.CUDAGraph()
-        n_di, in_pres = len(diff_r), [False] * len(diff_r)
-        pres_grads: dict[torch.dtype, tuple[list[torch.Tensor], list[int]]] = {}
+        bwd_graph, n_di, in_pres = torch.cuda.CUDAGraph(), len(diff_r), [False] * len(diff_r)
 
-        with torch.cuda.stream(cap_s):
-            bwd_graph.capture_begin(pool=g.pool, capture_error_mode="thread_local")
-            try:
-                with torch.amp.autocast("cuda", enabled=False):
-                    raw = torch.autograd.grad(bwd_outs, (*diff_r, *tr_r), grad_outputs=go_r, allow_unused=True)
-                    in_d, in_s, p_d, p_s = [], [], [], []
-                    for i, gr in enumerate(raw[:n_di]):
-                        if gr is not None:
-                            in_pres[i] = True
-                            in_d.append(ig_w[i])
-                            in_s.append(gr)
-                    for i, gr in enumerate(raw[n_di:]):
-                        if gr is not None:
-                            dst = grad_dsts[i]
-                            p_d.append(dst)
-                            p_s.append(gr)
-                            pair = pres_grads.setdefault(dst.dtype, ([], []))
-                            pair[0].append(_view(dst, dst.storage_offset(), dst.shape))
-                            pair[1].append(r.trainable_indices[i])
-                    _copy_grouped(in_d, in_s)
-                    _copy_grouped(p_d, p_s)
-            finally:
-                bwd_graph.capture_end()
+        try:
+            with torch.cuda.stream(cap_s):
+                bwd_graph.capture_begin(pool=g.pool, capture_error_mode="thread_local")
+                try:
+                    with torch.amp.autocast("cuda", enabled=False):
+                        raw = torch.autograd.grad(
+                            bwd_outs, (*diff_r, *tr_r), grad_outputs=go_r, allow_unused=True, retain_graph=True
+                        )
+                        pairs = [(ig_w[i], gr) for i, gr in enumerate(raw[:n_di]) if gr is not None]
+                        for i, gr in enumerate(raw[:n_di]):
+                            in_pres[i] = gr is not None
+                        if pairs:
+                            _copy_tensors(*zip(*pairs, strict=True))
+                        flat_bufs, grad_specs = _pack_grads_for_graph(raw[n_di:], tr_idx, grad_bufs)
+                finally:
+                    bwd_graph.capture_end()
+            cur_s.wait_stream(cap_s)
+            bwd_graph.replay()
+        except Exception as exc:
+            logger.warning(
+                f"Scoped CUDA graph bwd capture failed at layer {r.layer_idx} ({type(exc).__name__}: {exc}); eager fallback."
+            )
+            g.disable(r.component, reason="bwd_capture_failed")
+            r.capture_ctx = None
+            return _eager_bwd_fallback(r, bwd_outs, bwd_gin, diff_r, tr_r, diff_idx, tr_idx, ctx.needs_input_grad)
 
-        r.outs_live = r.in_readers = r.param_readers = ()
+        r.capture_ctx = None
         del bwd_outs, raw
-        cur_s.wait_stream(cap_s)
-        bwd_graph.replay()
-
         ig_readers: list[torch.Tensor | None] = [None] * len(r.in_writers)
-        for slot_i, orig_i in enumerate(r.diff_in_indices):
+        for slot_i, orig_i in enumerate(diff_idx):
             if in_pres[slot_i]:
                 ig_readers[orig_i] = ig_r[slot_i]
-        r.bwd_graph, r.bwd_out_indices, r.grad_out_writers = bwd_graph, bwd_idx, go_w
-        r.in_grad_readers = tuple(ig_readers)
-        r.grad_out_plans = tuple((views, tuple(idxs)) for views, idxs in pres_grads.values())
+        r.bwd = (bwd_graph, bwd_idx, go_w, tuple(ig_readers), flat_bufs, grad_specs)
         g.regions[r.layer_idx] = r
         g.capture_count += 1
-        g.replay_count += 1
-        in_grads = tuple(
-            t.clone() if t is not None and ctx.needs_input_grad[2 + i] else None
-            for i, t in enumerate(r.in_grad_readers)
-        )
-        return (None, None, *in_grads, *r.clone_param_grads())
+        return r.bwd_returns(ctx.needs_input_grad)
 
 
 def run_scoped_graph_region(
@@ -522,61 +352,43 @@ def run_scoped_graph_region(
     submodules: Sequence[nn.Module],
     region_fn: Callable[..., tuple[torch.Tensor, ...]],
     allowed_forward_hook_modules: Sequence[nn.Module] = (),
-    ephemeral_out_indices: tuple[int, ...] = (),
-    layer_param_probe: Callable[[nn.Module], Sequence[torch.Tensor]] | None = None,
     max_tokens: int = DEFAULT_SCOPED_CUDA_GRAPH_MAX_TOKENS,
     warmup_eager_calls: int = 1,
     component: str = "scoped_cudagraph",
 ) -> tuple[torch.Tensor, ...] | None:
     """Capture or replay a sync-free per-layer region; returns ``None`` when eager fallback should run."""
-    if not (scoped_cuda_graphs_enabled() and layer.training and torch.is_grad_enabled()):
-        return None
-    if torch.compiler.is_compiling() or in_backward_pass() or getattr(layer, "gradient_checkpointing", False):
-        return None
-    if not inputs or not inputs[0].is_cuda or not device_supports_scoped_cuda_graphs(inputs[0].device):
+    if (
+        not (scoped_cuda_graphs_enabled() and layer.training and torch.is_grad_enabled())
+        or torch.compiler.is_compiling()
+        or in_backward_pass()
+        or getattr(layer, "gradient_checkpointing", False)
+        or not inputs
+        or not device_supports_scoped_cuda_graphs(inputs[0].device)
+    ):
         return None
     device = inputs[0].device
     if batch_size != 1 or num_tokens <= 0 or num_tokens > max_tokens:
         if num_tokens > max_tokens:
             report_backend(component, "eager", reason="tokens_above_threshold", tokens=num_tokens)
         return None
-
-    group, layer_idx = _layer_group(layer)
-    if group.disabled:
+    group = getattr(layer, _GROUP_ATTR, None)
+    if not isinstance(group, ScopedGraphGroup) or group.disabled:
         return None
+    layer_idx = int(getattr(layer, _LAYER_IDX_ATTR, 0))
     if group.shape_key is not None and group.shape_key != shape_key:
-        group.reset()
-        group.shape_changes += 1
-        if group.shape_changes >= _MAX_SHAPE_CHANGES:
-            group.disabled = True
-            report_backend(component, "eager", reason="dynamic_shapes")
-            return None
+        group.disable(component, reason="dynamic_shapes")
+        return None
     if layer_idx in group.pending:
         group.reset()
-
-    region = group.regions.get(layer_idx)
-    if region is not None:
-        if not region.fast_eligible():
-            report_backend(component, "eager", reason="submodule_ineligible")
-            return None
+    if (region := group.regions.get(layer_idx)) is not None:
         live_params = [m._parameters[n] for m, n in region.param_slots]
         if all(p is not None for p in live_params):
-            ptrs = tuple(p.data_ptr() for p in live_params)
-            if ptrs != region.param_ptrs:
-                group.data_ptr_changes += 1
-                region.param_ptrs = ptrs
-            group.replay_count += 1
             return _ReplayScopedRegion.apply(region, len(inputs), *inputs, *live_params)
         group.reset()
-        group.recapture_count += 1
-
-    scanned = _scan_submodules(submodules, allowed_forward_hook_modules)
-    if scanned is None:
+    if not _scan_submodules(submodules, allowed_forward_hook_modules):
         report_backend(component, "eager", reason="submodule_ineligible")
         return None
-    checked_submodules, dropout_modules = scanned
     slots, live_params = _collect_param_slots(submodules)
-
     if (seen := group.eager_calls.get(layer_idx, 0)) < warmup_eager_calls:
         group.eager_calls[layer_idx] = seen + 1
         return None
@@ -585,134 +397,71 @@ def run_scoped_graph_region(
         free_b, total_b = torch.cuda.mem_get_info(device)
         slack = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
         if free_b + slack < (_MIN_FREE_BYTES if total_b >= _SMALL_GPU_BYTES else int(total_b * 0.15)):
-            report_backend(component, "eager", reason="low_memory_headroom")
+            group.disable(component, reason="low_memory_headroom")
             return None
         gc.collect()
         torch.cuda.empty_cache()
         group.pool, group.shape_key = torch.cuda.graph_pool_handle(), shape_key
         if group.capture_stream is None or group.capture_stream.device != device:
             group.capture_stream = torch.cuda.Stream(device=device)
-        group._ensure_slabs(device, live_params, layer_param_probe)
 
     ac_on = torch.is_autocast_enabled("cuda")
     ac_dt = torch.get_autocast_dtype("cuda") if ac_on else inputs[0].dtype
+    vkey = (
+        tuple((p.shape, p.dtype) for p in live_params),
+        getattr(layer, "attention_type", getattr(layer, "layer_type", None)),
+    )
 
     try:
-        in_r, in_w = (list(x) for x in group.io_views("fwd_in", inputs, req_grad=True))
-        in_shared, diff_d, diff_i = [], [], []
-        for idx, t in enumerate(inputs):
-            ckey = (idx, tuple(t.shape))
-            if t.requires_grad:
-                in_shared.append(False)
-                diff_d.append(in_w[idx])
-                diff_i.append(idx)
-            elif group.const_in_ptrs.setdefault(ckey, t.data_ptr()) == t.data_ptr():
-                in_shared.append(True)
-                group.last_const_tokens.pop(ckey, None)
-            else:
-                w = torch.empty_like(t, memory_format=torch.contiguous_format)
-                in_w[idx], in_r[idx] = w, _view(w, 0, t.shape)
-                in_shared.append(False)
-                diff_d.append(w)
-                diff_i.append(idx)
-        in_readers, in_writers = tuple(in_r), tuple(in_w)
-        in_diff_plan = tuple(
-            (dl, tuple(diff_i[i] for i in sub)) for dl, sub in _copy_plan(diff_d, [inputs[i] for i in diff_i])
+        in_readers, in_writers = group.views(
+            ("fwd_in", tuple((t.shape, t.dtype, t.device.index) for t in inputs)), inputs, req_grad=True
         )
-
-        p_readers, p_writers = group.slab_views(group.param_staging, live_params, device, req_grad=True)
-        p_plan = _copy_plan(p_writers, live_params)
-        diff_in_idx = tuple(i for i, t in enumerate(inputs) if t.requires_grad)
+        p_readers, p_writers = group.views(("param", vkey), live_params, req_grad=True)
+        diff_idx = tuple(i for i, t in enumerate(inputs) if t.requires_grad)
         tr_idx = tuple(i for i, p in enumerate(live_params) if p.requires_grad)
-        _copy_grouped(in_writers, inputs)
-        _run_plan(p_plan, live_params)
-
+        _copy_tensors(in_writers, inputs)
+        _copy_tensors(p_writers, live_params)
         cur_s, cap_s = torch.cuda.current_stream(device), group.capture_stream
         assert cap_s is not None
         cap_s.wait_stream(cur_s)
-        vkey = (
-            tuple((p.shape, p.dtype) for p in live_params),
-            getattr(layer, "attention_type", getattr(layer, "layer_type", None)),
-        )
+
+        def _exec():
+            with _swap_params(slots, p_readers), torch.amp.autocast("cuda", enabled=ac_on, dtype=ac_dt):
+                return region_fn(*(t.clone() if t.requires_grad else t for t in in_readers))
 
         with torch.cuda.stream(cap_s):
-            if (out_specs := group._warmed_variants.get(vkey)) is None:
-                with _swap_params(slots, p_readers), torch.amp.autocast("cuda", enabled=ac_on, dtype=ac_dt):
-                    w_outs = region_fn(*(t.clone() if t.requires_grad else t for t in in_readers))
+            if vkey not in group._warmed_variants:
+                w_outs = _exec()
                 w_diff = tuple(o for o in w_outs if o.requires_grad)
-                w_tgt = tuple(in_readers[i] for i in diff_in_idx) + tuple(p_readers[i] for i in tr_idx)
+                w_tgt = tuple(in_readers[i] for i in diff_idx) + tuple(p_readers[i] for i in tr_idx)
                 if w_diff and w_tgt:
                     with torch.amp.autocast("cuda", enabled=False):
                         torch.autograd.grad(
                             w_diff, w_tgt, grad_outputs=tuple(torch.ones_like(o) for o in w_diff), allow_unused=True
                         )
-                out_specs = tuple((o.shape, o.dtype, o.device, bool(o.requires_grad), o.nbytes) for o in w_outs)
-                group._warmed_variants[vkey] = out_specs
+                group._warmed_variants.add(vkey)
                 del w_outs, w_diff, w_tgt
                 cap_s.synchronize()
                 torch.cuda.empty_cache()
 
-            sh_r, sh_w = group.io_views(
-                "fwd_out", tuple(torch.empty(1, dtype=s[1], device=s[2]).expand(s[0]) for s in out_specs)
-            )
-            ephem = set(ephemeral_out_indices)
-            out_r, out_w, out_c = [], [], []
-            for idx, (s, sr, sw) in enumerate(zip(out_specs, sh_r, sh_w, strict=True)):
-                if idx in ephem:
-                    out_r.append(sr)
-                    out_w.append(sw)
-                    out_c.append(False)
-                elif s[4] <= _PER_LAYER_OUT_MAX_BYTES:
-                    w = torch.empty(s[0], dtype=s[1], device=s[2])
-                    out_w.append(w)
-                    out_r.append(_view(w, 0, s[0]))
-                    out_c.append(False)
-                else:
-                    out_r.append(sr)
-                    out_w.append(sw)
-                    out_c.append(True)
-
             fwd_graph = torch.cuda.CUDAGraph()
             fwd_graph.capture_begin(pool=group.pool, capture_error_mode="thread_local")
             try:
-                with _swap_params(slots, p_readers), torch.amp.autocast("cuda", enabled=ac_on, dtype=ac_dt):
-                    outs_live = region_fn(*(t.clone() if t.requires_grad else t for t in in_readers))
-                    _copy_grouped(out_w, outs_live)
+                outs_live = _exec()
             finally:
                 fwd_graph.capture_end()
-
         cur_s.wait_stream(cap_s)
         fwd_graph.replay()
-    except RuntimeError as exc:
+    except Exception as exc:
         logger.warning(
-            f"Scoped CUDA graph capture failed at layer {layer_idx} ({type(exc).__name__}: {exc}); falling back to eager."
+            f"Scoped CUDA graph capture failed at layer {layer_idx} ({type(exc).__name__}: {exc}); eager fallback."
         )
-        group.reset()
-        group.disabled = True
-        report_backend(component, "eager", reason="capture_failed")
+        group.disable(component, reason="capture_failed")
         return None
 
+    cap_ctx = (in_readers, diff_idx, outs_live, p_readers, tr_idx)
     pending = _RegionState(
-        group,
-        layer_idx,
-        tuple(slots),
-        tuple(p.data_ptr() for p in live_params),
-        checked_submodules,
-        dropout_modules,
-        fwd_graph,
-        in_writers,
-        tuple(in_shared),
-        in_diff_plan,
-        tuple(out_r),
-        tuple(s[3] for s in out_specs),
-        tuple(out_c),
-        p_plan,
-        device,
-        in_readers,
-        diff_in_idx,
-        outs_live,
-        p_readers,
-        tr_idx,
+        group, layer_idx, vkey, component, slots, p_writers, fwd_graph, in_writers, outs_live, device, cap_ctx
     )
     group.pending[layer_idx] = pending
     if not group._reported_captured:

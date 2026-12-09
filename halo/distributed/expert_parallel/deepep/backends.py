@@ -267,6 +267,13 @@ class DeepEPBackend(ABC):
     def combine_backward(self, grad_combined_x, handle):
         """A combine's backward, a dispatch reusing the routing layout ``handle`` carries → ``grad_x``."""
 
+    @property
+    def pre_padded_hidden(self) -> int:
+        return 0
+
+    def pad_wire(self, t: torch.Tensor) -> torch.Tensor:
+        return t
+
     def can_pad_strided(self, t: torch.Tensor) -> bool:
         """Whether :meth:`dispatch_forward` / :meth:`combine_forward` can copy a non-contiguous row-major ``t``
         directly into a padded wire buffer without an extra ``.contiguous()`` materialization."""
@@ -399,9 +406,17 @@ class _ElasticBackend(DeepEPBackend):
         )
         report_backend("deepep", "elastic", ep_size=d.ep_size, num_sms=self._resolved_num_sms)
 
+    @property
+    def pre_padded_hidden(self) -> int:
+        return self._padded_hidden if self._needs_pad else 0
+
+    def pad_wire(self, t: torch.Tensor) -> torch.Tensor:
+        return self._pad(t)
+
     def dispatch_forward(self, x, topk_idx, topk_weights):
+        wire_x = x if self._needs_pad and x.shape[-1] == self._padded_hidden else self._pad(x)
         recv_x, recv_topk_idx, recv_topk_weights, handle, _ = self.buffer.dispatch(
-            self._pad(x),
+            wire_x,
             topk_idx=topk_idx,
             topk_weights=topk_weights,
             num_experts=self._d.num_experts,
@@ -415,11 +430,11 @@ class _ElasticBackend(DeepEPBackend):
     # ``num_qps`` is passed on the combines too: a combine inherits only ``num_sms`` from the handle and
     # recomputes the QP count, so without it the knob would cover only the dispatch half.
 
-    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
+    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, *, pre_padded: bool = False):
         grad_x, grad_w, _ = self.buffer.combine(
             self._pad(grad_recv_x), handle=handle, topk_weights=grad_recv_topk_weights, num_qps=DEEPEP_NUM_QPS
         )
-        return self._slice(grad_x), grad_w
+        return (grad_x if pre_padded else self._slice(grad_x)), grad_w
 
     def combine_forward(self, x, topk_weights, handle):
         combined_x, _, _ = self.buffer.combine(

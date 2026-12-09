@@ -24,6 +24,7 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.fsdp import apply_fsdp2_for_dp
+from halo.log import configure_training_logging, reset_backend_reports
 from halo.model_loading.liger.dispatch import apply_liger_kernel
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
@@ -32,15 +33,33 @@ from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy
 from halo.models.attention.selection import preferred_flash_impl, select_supported_attn_implementation
 from halo.models.gradient_checkpointing import install_recompute_scopes
 from halo.models.kernel_warmups import warm_registered_kernels
-from halo.models.scoped_cudagraph import (
-    device_supports_scoped_cuda_graphs,
-    reset_scoped_graphs,
-    scoped_graph_stats,
-)
+from halo.models.scoped_cudagraph import _GROUP_ATTR, ScopedGraphGroup, device_supports_scoped_cuda_graphs
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
 
 DTYPE = torch.bfloat16
+
+
+def _graph_group(model: torch.nn.Module) -> ScopedGraphGroup | None:
+    g = getattr(model, _GROUP_ATTR, None)
+    return g if isinstance(g, ScopedGraphGroup) else None
+
+
+def _group_stats(model: torch.nn.Module) -> dict[str, int]:
+    g = _graph_group(model)
+    if g is None:
+        return {"capture_count": 0, "regions": 0, "disabled": 0}
+    return {"capture_count": g.capture_count, "regions": len(g.regions), "disabled": int(g.disabled)}
+
+
+def _reset_group(model: torch.nn.Module) -> None:
+    g = _graph_group(model)
+    if g is not None:
+        g.reset()
+        g.eager_calls.clear()
+        g.disabled = False
+        g.disable_reason = None
+        g.capture_count = 0
 
 
 @contextmanager
@@ -170,7 +189,7 @@ def _make_batch(ctx, seq_len: int, vocab_size: int, seed: int) -> tuple[torch.Te
 
 
 def _assert_rank_uniform_stats(ctx, model: torch.nn.Module) -> dict[str, int]:
-    st = scoped_graph_stats(model)
+    st = _group_stats(model)
     gathered = [None] * ctx.world_size
     dist.all_gather_object(gathered, st)
     assert gathered[0] == gathered[1], f"rank graph stats diverged: {gathered}"
@@ -181,6 +200,8 @@ def _assert_rank_uniform_stats(ctx, model: torch.nn.Module) -> dict[str, int]:
 def run(ctx) -> dict:
     checks: dict[str, str] = {}
     metrics: dict[str, float | int] = {}
+    configure_training_logging()
+    reset_backend_reports()
 
     if not device_supports_scoped_cuda_graphs(ctx.device):
         log(f"Skipping scoped CUDA graph capture assertions on unsupported arch {torch.cuda.get_device_capability()}")
@@ -225,18 +246,15 @@ def run(ctx) -> dict:
         st_end = _assert_rank_uniform_stats(ctx, m_g)
         assert st_end["capture_count"] == 4, f"expected 4 captures, got {st_end}"
         assert st_end["capture_count"] == cap_at_5, f"capture occurred in steps >= 6: {cap_at_5} -> {st_end}"
-        assert st_end["recapture_count"] == 0, f"unexpected recaptures: {st_end}"
-        assert st_end["replay_count"] == 4 * 6, f"expected 24 replays over steps 1..6, got {st_end}"
-        assert scoped_graph_stats(m_e)["capture_count"] == 0
+        assert st_end["regions"] == 4, f"expected 4 active regions, got {st_end}"
+        assert _group_stats(m_e)["capture_count"] == 0
         metrics["p1024_max_loss_rel"] = max_loss_rel
         metrics["p1024_max_grad_rel"] = max_grad_rel
         metrics["p1024_captures"] = st_end["capture_count"]
-        metrics["p1024_recaptures"] = st_end["recapture_count"]
-        metrics["p1024_data_ptr_changes"] = st_end["data_ptr_changes"]
         log(
             f"  1024x1 7-step EP2 parity PASS: loss_rel={max_loss_rel:.3e}, grad_rel={max_grad_rel:.3e}, stats={st_end}"
         )
-        reset_scoped_graphs(m_g)
+        _reset_group(m_g)
         _unregister_output_capturing(m_g)
         _unregister_output_capturing(m_e)
         del m_g, m_e
@@ -316,7 +334,7 @@ def run(ctx) -> dict:
         delta_alloc = graph_alloc_gib - eager_alloc_gib
         delta_res = graph_res_gib - eager_res_gib
         st = _assert_rank_uniform_stats(ctx, m_g)
-        assert st["capture_count"] == 4 and st["recapture_count"] == 0, f"unexpected 4096x1 stats: {st}"
+        assert st["capture_count"] == 4 and st["regions"] == 4, f"unexpected 4096x1 stats: {st}"
         assert delta_alloc <= 1.0, f"4096x1 peak alloc delta {delta_alloc:+.3f} GiB exceeds +1.0 GiB"
         assert delta_res <= 1.0, f"4096x1 peak reserved delta {delta_res:+.3f} GiB exceeds +1.0 GiB"
         metrics["p4096_max_loss_rel"] = max_loss_rel
@@ -328,7 +346,7 @@ def run(ctx) -> dict:
             f"alloc {eager_alloc_gib:.3f} -> {graph_alloc_gib:.3f} ({delta_alloc:+.3f} GiB), "
             f"res {eager_res_gib:.3f} -> {graph_res_gib:.3f} ({delta_res:+.3f} GiB)"
         )
-        reset_scoped_graphs(m_g)
+        _reset_group(m_g)
         _unregister_output_capturing(m_g)
         del m_g, e_grads, materialize
         gc.collect()
@@ -358,10 +376,10 @@ def run(ctx) -> dict:
             m_g.zero_grad(set_to_none=False)
             m_e.zero_grad(set_to_none=False)
         st_acc = _assert_rank_uniform_stats(ctx, m_g)
-        assert st_acc["capture_count"] == 2 and st_acc["recapture_count"] == 0, f"grad_accum stats={st_acc}"
+        assert st_acc["capture_count"] == 2 and st_acc["regions"] == 2, f"grad_accum stats={st_acc}"
 
         # 2) 8192x1 gate-off: 0 captures and 0 GiB pool delta
-        reset_scoped_graphs(m_g)
+        _reset_group(m_g)
         gc.collect()
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(ctx.device)
@@ -382,7 +400,7 @@ def run(ctx) -> dict:
         assert abs(res_8k_g - res_8k_e) <= 0.1, f"8192x1 unexpected reserved delta: {res_8k_e:.3f} vs {res_8k_g:.3f}"
 
         # 3) GC transition: layers with gradient_checkpointing=True stay eager, then capture once GC turns off.
-        reset_scoped_graphs(m_g)
+        _reset_group(m_g)
         m_g.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         install_recompute_scopes(m_g)
         ids_s, labels_s = _make_batch(ctx, 256, cfg.vocab_size, seed=600)
@@ -400,10 +418,78 @@ def run(ctx) -> dict:
         st_gc = _assert_rank_uniform_stats(ctx, m_g)
         assert st_gc["capture_count"] == 2, f"expected capture after GC off, got {st_gc}"
         log(f"  grad_accum + 8192x1 gate-off + GC transition PASS (8k delta={res_8k_g - res_8k_e:+.3f} GiB)")
+        _reset_group(m_g)
+        _unregister_output_capturing(m_g)
+        _unregister_output_capturing(m_e)
+        del m_g, m_e
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    def bwd_capture_failure_fallback():
+        """C1: inject a host-sync (.item()) inside backward capture on layer 1 (rank 0 only, asymmetric!);
+        assert eager fallback produces reference grads, group disables, no crash and no peer hang."""
+        m_g, m_e, cfg = _build_gpt_oss_ep2_pair(ctx, num_layers=2, real_width=False)
+
+        class _SyncInBwdCapture(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx_fn, x):
+                return x
+
+            @staticmethod
+            def backward(ctx_fn, grad_out):
+                if ctx.rank == 0 and torch.cuda.is_current_stream_capturing():
+                    _ = grad_out.flatten()[0].item()
+                return grad_out
+
+        norm = m_g.model.layers[1].input_layernorm
+        orig_fwd = norm.forward
+
+        def _wrapped_fwd(x):
+            return _SyncInBwdCapture.apply(orig_fwd(x))
+
+        norm.forward = _wrapped_fwd
+        try:
+            for step in range(3):
+                ids, labels = _make_batch(ctx, 256, cfg.vocab_size, seed=700 + step)
+                with _env_graphs(True):
+                    out_g = m_g(input_ids=ids, labels=labels, output_router_logits=True)
+                    out_g.loss.backward()
+                with _env_graphs(False):
+                    out_e = m_e(input_ids=ids, labels=labels, output_router_logits=True)
+                    out_e.loss.backward()
+                loss_rel = abs(float(out_g.loss.item()) - float(out_e.loss.item())) / max(
+                    abs(float(out_e.loss.item())), 1e-12
+                )
+                _, grad_rel, all_rel = _compare_grads(m_g, m_e)
+                assert loss_rel <= 1e-6, f"bwd_fallback step {step} loss_rel={loss_rel:.3e}"
+                assert grad_rel <= 1e-6, f"bwd_fallback step {step} graphed grad_rel={grad_rel:.3e}"
+                assert all_rel <= 1e-4, f"bwd_fallback step {step} all_rel={all_rel:.3e}"
+                _step_params(m_g)
+                _step_params(m_e)
+                m_g.zero_grad(set_to_none=True)
+                m_e.zero_grad(set_to_none=True)
+        finally:
+            norm.forward = orig_fwd
+
+        g = _graph_group(m_g)
+        assert g is not None
+        if ctx.rank == 0:
+            assert g.disabled is True and g.disable_reason == "bwd_capture_failed" and len(g.regions) == 0
+        else:
+            assert g.disabled is False and len(g.regions) == 2
+        dist.barrier()
+        log("  C1 bwd capture failure fallback (asymmetric rank-0 .item() in bwd) PASS: exact grads, no hang")
+        _reset_group(m_g)
+        _unregister_output_capturing(m_g)
+        _unregister_output_capturing(m_e)
+        del m_g, m_e
+        gc.collect()
+        torch.cuda.empty_cache()
 
     record_check(checks, "parity_and_lifecycle_1024", parity_and_lifecycle_1024)
     record_check(checks, "parity_and_memory_4096", parity_and_memory_4096)
     record_check(checks, "grad_accum_and_gate_off_and_gc", grad_accum_and_gate_off_and_gc)
+    record_check(checks, "bwd_capture_failure_fallback", bwd_capture_failure_fallback)
     return {"checks": checks, "metrics": metrics}
 
 

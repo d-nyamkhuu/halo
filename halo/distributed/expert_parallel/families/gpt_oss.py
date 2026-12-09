@@ -197,35 +197,42 @@ class EPGptOssMoELayer(EPMoELayerBase):
             or self._backward_pre_hooks
             or self._backward_hooks
             or any(
-                (getattr(h, "__module__", "") or "") != "halo.models.moe.router_aux_gradient"
+                getattr(h, "__module__", "") != "halo.models.moe.router_aux_gradient"
                 for h in self._forward_hooks.values()
             )
         ):
             return None
         return self.router
 
-    def _route_for_scoped_graph(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Pure sync-free routing math captured inside the decoder layer's CUDA graph."""
+    def _route_for_scoped_graph(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Pure sync-free routing + pre-dispatch prep captured inside the decoder layer's CUDA graph."""
         flat = hidden_states.view(-1, hidden_states.shape[-1])
         with torch.amp.autocast("cuda", enabled=False):
-            router_input = self._router_input(flat)
-            logits, weights, experts = self.router.forward(router_input)
-        return logits, weights.float(), experts.long()
+            logits, weights, experts = self.router.forward(self._router_input(flat))
+        idx_dtype = getattr(self.dispatcher, "_topk_idx_dtype", torch.long)
+        weights, experts = weights.float().contiguous(), experts.to(idx_dtype).contiguous()
+        self._record_expert_load(experts)
+        return self.dispatcher.pre_pad(flat), logits, weights, experts
 
     def _finish_from_scoped_graph(
         self,
-        hidden_states: torch.Tensor,
+        dispatch_x: torch.Tensor,
         logits: torch.Tensor,
         weights: torch.Tensor,
         experts: torch.Tensor,
+        out_shape: torch.Size,
     ) -> torch.Tensor:
         """Fire router output-recording hooks outside the graph, then run eager DeepEP dispatch/experts/combine."""
         if self.router._forward_hooks:
-            router_out = (logits, weights, experts)
+            raw_flat = dispatch_x[:, : self.hidden_dim] if dispatch_x.shape[-1] != self.hidden_dim else dispatch_x
+            router_in = self._router_input(raw_flat)
             for hook in self.router._forward_hooks.values():
-                hook(self.router, (hidden_states,), router_out)
-        flat = hidden_states.view(-1, hidden_states.shape[-1])
-        return self._dispatch_compute_combine(flat, experts, weights, hidden_states.dtype).view_as(hidden_states)
+                hook(self.router, (router_in,), (logits, weights, experts))
+        return self._dispatch_compute_combine(dispatch_x, experts, weights, dispatch_x.dtype, load_recorded=True).view(
+            out_shape
+        )
 
     def _expert_forward(self, idx: int, x: torch.Tensor) -> torch.Tensor:
         """One local expert from this rank's layout: ETP keeps gate/up de-interleaved, every other mode interleaved."""

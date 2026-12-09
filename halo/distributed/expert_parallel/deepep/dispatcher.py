@@ -48,6 +48,17 @@ def _release_uninitialized_memory_fill() -> None:
             )
 
 
+class _WirePad(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, backend: DeepEPBackend) -> torch.Tensor:
+        ctx.hidden = x.shape[-1]
+        return backend.pad_wire(x)
+
+    @staticmethod
+    def backward(ctx, grad_padded: torch.Tensor):
+        return grad_padded[..., : ctx.hidden], None
+
+
 def _prepare_wire_tensor(x: torch.Tensor, backend: DeepEPBackend) -> torch.Tensor:
     return x if x.is_contiguous() or backend.can_pad_strided(x) else x.contiguous()
 
@@ -55,8 +66,9 @@ def _prepare_wire_tensor(x: torch.Tensor, backend: DeepEPBackend) -> torch.Tenso
 def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -> tuple[torch.Tensor, torch.Tensor]:
     """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``."""
     backend = ctx.dispatcher.backend
+    kw = {"pre_padded": True} if getattr(ctx, "pre_padded", False) else {}
     grad_x, grad_topk_weights = backend.dispatch_backward(
-        _prepare_wire_tensor(grad_recv_x, backend), grad_recv_topk_weights, ctx.handle
+        _prepare_wire_tensor(grad_recv_x, backend), grad_recv_topk_weights, ctx.handle, **kw
     )
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
@@ -78,7 +90,9 @@ class DeepEPDispatchFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, dispatcher):
         backend = dispatcher.backend
-        x = _prepare_wire_tensor(x, backend)
+        pre_padded = bool(backend.pre_padded_hidden and x.shape[-1] == backend.pre_padded_hidden)
+        if not pre_padded:
+            x = _prepare_wire_tensor(x, backend)
         idx_dtype = getattr(dispatcher, "_topk_idx_dtype", None)
         if idx_dtype is None:
             idx_dtype = deep_ep().topk_idx_t
@@ -94,9 +108,7 @@ class DeepEPDispatchFunction(torch.autograd.Function):
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = backend.dispatch_forward(
             x, topk_idx, topk_weights
         )
-        ctx.dispatcher = dispatcher
-        ctx.handle = handle
-        ctx.input_dtype = x.dtype
+        ctx.dispatcher, ctx.handle, ctx.input_dtype, ctx.pre_padded = dispatcher, handle, x.dtype, pre_padded
         return recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts
 
     @staticmethod
@@ -195,6 +207,13 @@ class DeepEPDispatcher:
             )
         self._topk_idx_dtype = deep_ep().topk_idx_t
         self.backend = build_ep_backend(self, ep_config.ep_buffer_backend)
+
+    def pre_pad(self, x: torch.Tensor) -> torch.Tensor:
+        return (
+            _WirePad.apply(x, self.backend)
+            if not self._noop and self.backend is not None and self.backend.pre_padded_hidden
+            else x
+        )
 
     def dispatch(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, *, owner: nn.Module):
         """Dispatch tokens to their experts' ranks →

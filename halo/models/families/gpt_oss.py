@@ -50,49 +50,27 @@ def _add_norm(norm: torch.nn.Module, residual: torch.Tensor, delta: torch.Tensor
     return norm(updated_residual), updated_residual
 
 
-def _gpt_oss_region_params(layer: torch.nn.Module) -> list[torch.Tensor]:
-    router_getter = getattr(layer.mlp, "_scoped_graph_router", None)
-    router = router_getter() if callable(router_getter) else None
-    submodules = (layer.input_layernorm, layer.self_attn, layer.post_attention_layernorm) + (
-        (router,) if router is not None else ()
-    )
-    return [p for mod in submodules for p in mod.parameters()]
-
-
 def _single_doc_varlen_tensors(kwargs: dict, seq_len: int) -> tuple[bool, tuple[torch.Tensor, torch.Tensor] | None]:
-    """Validate optional varlen kwargs: allow absent/None or single-document ``[0, seq_len]`` markers."""
-    cu_q = kwargs.get("cu_seq_lens_q")
-    cu_k = kwargs.get("cu_seq_lens_k")
-    max_q = kwargs.get("max_length_q")
-    max_k = kwargs.get("max_length_k")
+    cu_q, cu_k = kwargs.get("cu_seq_lens_q"), kwargs.get("cu_seq_lens_k")
+    max_q, max_k = kwargs.get("max_length_q"), kwargs.get("max_length_k")
     if cu_q is None and cu_k is None and max_q is None and max_k is None:
         return True, None
-    if (
+    ok = (
         isinstance(cu_q, torch.Tensor)
         and isinstance(cu_k, torch.Tensor)
         and cu_q.is_cuda
         and cu_k.is_cuda
-        and cu_q.ndim == 1
-        and cu_k.ndim == 1
-        and cu_q.numel() == 2
-        and cu_k.numel() == 2
+        and cu_q.shape == (2,)
+        and cu_k.shape == (2,)
         and max_q == seq_len
         and max_k == seq_len
-    ):
-        return True, (cu_q, cu_k)
-    return False, None
+    )
+    return ok, ((cu_q, cu_k) if ok else None)
 
 
 def _can_graph_decoder_call(
-    layer: torch.nn.Module,
-    hidden_states: torch.Tensor,
-    attention_mask: torch.Tensor | None,
-    position_ids: torch.LongTensor | None,
-    cache,
-    use_cache: bool | None,
-    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
-    kwargs: dict,
-) -> tuple[torch.nn.Module, tuple[torch.Tensor, torch.Tensor] | None] | None:
+    layer, hidden_states, attention_mask, position_ids, cache, use_cache, position_embeddings, kwargs
+):
     if (
         cache is not None
         or use_cache
@@ -100,31 +78,26 @@ def _can_graph_decoder_call(
         or position_embeddings is None
         or hidden_states.ndim != 3
         or hidden_states.shape[0] != 1
+        or kwargs.get("output_attentions")
+        or kwargs.get("output_hidden_states")
+        or getattr(layer.self_attn, "attention_dropout", 0)
     ):
         return None
-    if kwargs.get("output_attentions") or kwargs.get("output_hidden_states"):
-        return None
+    reason, varlen_pair, router = None, None, None
     if not all(k in BENIGN_DECODER_KWARGS for k in kwargs):
-        unknown = sorted(k for k in kwargs if k not in BENIGN_DECODER_KWARGS)
-        report_backend("gpt_oss_cudagraph", "eager", reason="unknown_kwargs", keys=",".join(unknown))
+        reason = "unknown_kwargs"
+    elif not (v := _single_doc_varlen_tensors(kwargs, int(hidden_states.shape[1])))[0]:
+        reason = "multi_doc_varlen"
+    elif getattr(getattr(layer.self_attn, "config", None), "_attn_implementation", None) not in _GRAPH_ATTN_IMPLS:
+        reason = "unsupported_attn"
+    elif not callable(router_getter := getattr(layer.mlp, "_scoped_graph_router", None)):
         return None
-    varlen_ok, varlen_pair = _single_doc_varlen_tensors(kwargs, int(hidden_states.shape[1]))
-    if not varlen_ok:
-        report_backend("gpt_oss_cudagraph", "eager", reason="multi_doc_varlen")
-        return None
-    attn_impl = getattr(getattr(layer.self_attn, "config", None), "_attn_implementation", None)
-    if attn_impl not in _GRAPH_ATTN_IMPLS:
-        report_backend("gpt_oss_cudagraph", "eager", reason="unsupported_attn", attn=str(attn_impl))
-        return None
-    router_getter = getattr(layer.mlp, "_scoped_graph_router", None)
-    if not callable(router_getter):
-        return None
-    router = router_getter()
-    if router is None:
-        report_backend("gpt_oss_cudagraph", "eager", reason="router_ineligible")
-        return None
-    if varlen_pair is None and is_position_ids_packed(position_ids, int(hidden_states.shape[0])):
-        report_backend("gpt_oss_cudagraph", "eager", reason="packed_sequence")
+    elif (router := router_getter()) is None:
+        reason = "router_ineligible"
+    elif (varlen_pair := v[1]) is None and is_position_ids_packed(position_ids, 1):
+        reason = "packed_sequence"
+    if reason is not None:
+        report_backend("gpt_oss_cudagraph", "eager", reason=reason)
         return None
     return router, varlen_pair
 
@@ -153,17 +126,13 @@ def _decoder_forward(original):
             router, varlen_pair = graph_spec
             cos, sin = position_embeddings
             batch, seq_len = int(hidden_states.shape[0]), int(hidden_states.shape[1])
-            autocast_on = torch.is_autocast_enabled("cuda")
+            ac_on = torch.is_autocast_enabled("cuda")
             shape_key = (
-                tuple(hidden_states.shape),
+                hidden_states.shape,
                 hidden_states.dtype,
-                hidden_states.device.index,
-                hidden_states.requires_grad,
-                tuple(cos.shape),
-                cos.dtype,
                 varlen_pair is not None,
-                autocast_on,
-                torch.get_autocast_dtype("cuda") if autocast_on else hidden_states.dtype,
+                ac_on,
+                torch.get_autocast_dtype("cuda") if ac_on else hidden_states.dtype,
             )
             region_inputs = (
                 (hidden_states, cos, sin) if varlen_pair is None else (hidden_states, cos, sin, *varlen_pair)
@@ -181,20 +150,11 @@ def _decoder_forward(original):
                     if len(args) == 5
                     else {}
                 )
-                res = h
-                normed = self.input_layernorm(h)
                 attn_out, _ = self.self_attn.forward(
-                    hidden_states=normed,
-                    attention_mask=None,
-                    position_ids=None,
-                    cache=None,
-                    use_cache=False,
-                    position_embeddings=(c, s),
-                    **attn_kw,
+                    hidden_states=self.input_layernorm(h), attention_mask=None, position_embeddings=(c, s), **attn_kw
                 )
-                mlp_in, res = _add_norm(self.post_attention_layernorm, res, attn_out)
-                logits, weights, experts = self.mlp._route_for_scoped_graph(mlp_in)
-                return res, mlp_in, logits, weights, experts
+                mlp_in, res = _add_norm(self.post_attention_layernorm, h, attn_out)
+                return (res, *self.mlp._route_for_scoped_graph(mlp_in))
 
             graphed = run_scoped_graph_region(
                 layer=self,
@@ -205,14 +165,11 @@ def _decoder_forward(original):
                 submodules=(self.input_layernorm, self.self_attn, self.post_attention_layernorm, router),
                 region_fn=_pre_dispatch_region,
                 allowed_forward_hook_modules=(self.self_attn, router),
-                ephemeral_out_indices=(0, 1),
-                layer_param_probe=_gpt_oss_region_params,
                 component="gpt_oss_cudagraph",
             )
             if graphed is not None:
-                residual, mlp_in, logits, weights, experts = graphed
-                moe_out = self.mlp._finish_from_scoped_graph(mlp_in, logits, weights, experts)
-                return residual + moe_out
+                res, dispatch_x, logits, weights, experts = graphed
+                return res + self.mlp._finish_from_scoped_graph(dispatch_x, logits, weights, experts, res.shape)
 
         if not _warmed_norms:
             return original(
