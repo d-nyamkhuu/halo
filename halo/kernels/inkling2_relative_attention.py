@@ -490,7 +490,7 @@ def _rel_attn_bwd_dkv_kernel(
 
 
 _RING_TILE = 64
-_RING_DIRECT_BM = 32
+_RING_DIRECT_BM = 64
 _D_REL_PROJ_STRIPES = 64
 
 
@@ -1307,6 +1307,13 @@ def _make_3d_desc(t: torch.Tensor, shape: list[int], block_shape: list[int]):
     return _TensorDescriptor(t.view(d0, d1, d2), shape=[d0, d1, d2], strides=[d1 * d2, d2, 1], block_shape=block_shape)
 
 
+def _use_direct_bias_ring_build(device_index: int, seq_len: int) -> bool:
+    """Use direct gather-free forward build on HBM GPUs and small-L SM120; large-L SM120 keeps aligned TMA stores."""
+    if not inkling2_bias_ring_direct_enabled():
+        return False
+    return not (device_capability(device_index) in ((12, 0), (12, 1)) and seq_len > 1024)
+
+
 def _launch_build_bias_ring(
     rel_states_c: torch.Tensor,
     rel_proj_c: torch.Tensor,
@@ -1321,7 +1328,8 @@ def _launch_build_bias_ring(
 ) -> torch.Tensor | None:
     """Populate ``bias_ring`` using the direct gather-free kernel (default) or legacy ``tl.gather`` fallback."""
     d_rel = rel_states_c.shape[-1]
-    if inkling2_bias_ring_direct_enabled():
+    dev_idx = _resolve_device_index(bias_ring.device)
+    if _use_direct_bias_ring_build(dev_idx, L):
         rp_rev = rel_proj_c.flip(-1).contiguous() if rel_proj_rev is None else rel_proj_rev
         _build_bias_ring_direct_kernel[(triton.cdiv(L, _RING_DIRECT_BM), B * H)](
             rel_states_c,
@@ -1670,11 +1678,12 @@ class _Inkling2RelativeAttentionFactored(Function):
                     if needs_dproj
                     else lse
                 )
-                if rel_proj_rev is not None:
+                if inkling2_bias_ring_direct_enabled():
+                    rp_rev = rel_proj_c.flip(-1).contiguous() if rel_proj_rev is None else rel_proj_rev
                     _bwd_bias_ring_direct_kernel[(triton.cdiv(L, _RING_DIRECT_BM), B * H)](
                         dbias_ring,
                         rel_states_c,
-                        rel_proj_rev,
+                        rp_rev,
                         first_c,
                         d_rel_states_buf,
                         d_rel_proj_stripes,
