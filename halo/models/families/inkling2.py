@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import functools
 import math
+import threading
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
@@ -13,6 +15,7 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.env import env_flag
 from halo.kernels.attention_norm_gate import (
     fused_l2_clip,
     fused_sigmoid_gate_mul,
@@ -63,6 +66,22 @@ _RESTARTS_ATTR = "_inkling2_restarts"
 # Set on a pass's ``partial_block_states``: the normalized message states every looped layer of the next pass reads.
 _MESSAGE_STATES_ATTR = "_inkling2_message_states"
 _SEGMENTS_ATTR = "_inkling2_conv_segments"
+_loop_exec_state = threading.local()
+
+
+def inkling2_recompute_messages_enabled() -> bool:
+    """Compute Inkling-2-Mini ``message_input`` inside checkpointed looped layers so 24 fp32 message tensors are not pinned."""
+    return env_flag("HALO_INKLING2_RECOMPUTE_MESSAGES", default=True)
+
+
+@dataclass(frozen=True)
+class _DeferredMessages:
+    """Inputs handed across a checkpoint boundary so ``message_input`` runs (and recomputes) inside the layer."""
+
+    module: nn.Module
+    block_states: torch.Tensor
+    partial_block_states: torch.Tensor
+    loop_layer_idx: int
 
 
 def warm_inkling2_expert_activation(model: nn.Module) -> None:
@@ -374,6 +393,19 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
     pass's block states, as :func:`_block_attention_residual_forward`. On CUDA runs the streaming Triton readout
     (eliminating FP32 SGEMM and ``[B, S, blocks, H]`` stacks); elsewhere falls back to cached fp32 matmuls."""
+    if (
+        partial_block_states.is_cuda
+        and getattr(_loop_exec_state, "recompute_msg_mod", None) is self
+        and not getattr(_loop_exec_state, "materializing", False)
+    ):
+        layer = _loop_exec_state.loop_layers[loop_layer_idx]
+        pass_idx = _loop_exec_state.pass_counts.get(id(layer), 0)
+        if (
+            layer.gradient_checkpointing
+            and layer.training
+            and pass_idx not in getattr(layer, "_halo_unchecked_passes", ())
+        ):
+            return _DeferredMessages(self, block_states, partial_block_states, loop_layer_idx)
     if partial_block_states.is_cuda and type(self.norm) in _UNWEIGHTED_RMS_NORMS and not _has_custom_call(self.norm):
         return block_residual_readout(
             block_states, partial_block_states, self.query[loop_layer_idx], eps=self.norm.eps
@@ -794,8 +826,61 @@ def _supports_cudagraph_attention(model: nn.Module, inputs_embeds: torch.Tensor)
     )
 
 
+def _materialize_messages(dm: _DeferredMessages, prev_blocks: torch.Tensor, prev_hidden: torch.Tensor) -> torch.Tensor:
+    prev_mat = getattr(_loop_exec_state, "materializing", False)
+    _loop_exec_state.materializing = True
+    try:
+        return dm.module(prev_blocks, prev_hidden, dm.loop_layer_idx)
+    finally:
+        _loop_exec_state.materializing = prev_mat
+
+
+def _loop_layer_call(upstream_call):
+    """Supports deferred ``message_input`` recompute inside checkpointed looped layers and per-pass uncheckpointing."""
+
+    @functools.wraps(upstream_call)
+    def call(self, *args, **kwargs):
+        pass_counts = getattr(_loop_exec_state, "pass_counts", None)
+        pass_idx = None
+        if pass_counts is not None:
+            key = id(self)
+            pass_idx = pass_counts.get(key, 0)
+            pass_counts[key] = pass_idx + 1
+        unchecked = pass_idx is not None and pass_idx in getattr(self, "_halo_unchecked_passes", ())
+        if len(args) >= 3 and isinstance(args[2], _DeferredMessages):
+            dm = args[2]
+            if self.gradient_checkpointing and self.training and not unchecked:
+
+                def _run_deferred(hidden_states, block_states, prev_blocks, prev_hidden, *rest):
+                    messages = _materialize_messages(dm, prev_blocks, prev_hidden)
+                    prev_gc = self.gradient_checkpointing
+                    self.gradient_checkpointing = False
+                    try:
+                        return nn.Module.__call__(self, hidden_states, block_states, messages, *rest, **kwargs)
+                    finally:
+                        self.gradient_checkpointing = prev_gc
+
+                return self._gradient_checkpointing_func(
+                    _run_deferred, args[0], args[1], dm.block_states, dm.partial_block_states, *args[3:]
+                )
+            messages = _materialize_messages(dm, dm.block_states, dm.partial_block_states)
+            args = (args[0], args[1], messages, *args[3:])
+        if unchecked:
+            prev_gc = self.gradient_checkpointing
+            self.gradient_checkpointing = False
+            try:
+                return upstream_call(self, *args, **kwargs)
+            finally:
+                self.gradient_checkpointing = prev_gc
+        return upstream_call(self, *args, **kwargs)
+
+    call._halo_loop_call = True
+    return call
+
+
 def _text_model_forward(upstream):
-    """Wrap Inkling 2 / Inkling-2-Mini text backbone forward with scoped small-batch CUDA graph capture."""
+    """Wrap Inkling 2 / Inkling-2-Mini text backbone forward with scoped small-batch CUDA graph capture and
+    deferred message recompute / per-pass loop checkpoint tracking."""
 
     @functools.wraps(upstream)
     def forward(self, *args, **kwargs):
@@ -808,7 +893,33 @@ def _text_model_forward(upstream):
         )
         if graphed is not None:
             return graphed
-        return upstream(self, *args, **kwargs)
+        if not isinstance(self, inkling2_loop_modeling.Inkling2LoopTextModel) or not self.training:
+            return upstream(self, *args, **kwargs)
+        loop_layers = self.layers[self.config.loop_layer_index_start : self.config.loop_layer_index_end]
+        msg_mod = getattr(self, "message_input", None)
+        defer = (
+            msg_mod is not None
+            and torch.is_grad_enabled()
+            and inkling2_recompute_messages_enabled()
+            and kwargs.get("cache") is None
+            and not kwargs.get("use_cache")
+            and not _has_module_hooks(msg_mod)
+        )
+        has_per_pass = any(getattr(layer, "_halo_unchecked_passes", None) for layer in loop_layers)
+        if not defer and not has_per_pass:
+            return upstream(self, *args, **kwargs)
+        prev = (
+            getattr(_loop_exec_state, "pass_counts", None),
+            getattr(_loop_exec_state, "recompute_msg_mod", None),
+            getattr(_loop_exec_state, "loop_layers", None),
+        )
+        _loop_exec_state.pass_counts = {}
+        _loop_exec_state.recompute_msg_mod = msg_mod if defer else None
+        _loop_exec_state.loop_layers = loop_layers
+        try:
+            return upstream(self, *args, **kwargs)
+        finally:
+            _loop_exec_state.pass_counts, _loop_exec_state.recompute_msg_mod, _loop_exec_state.loop_layers = prev
 
     return forward
 
@@ -1067,4 +1178,7 @@ def apply_inkling2_patches() -> None:
     # A later pass hands each looped layer its messages as an fp32 positional input, which one process keeps fp32. The
     # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
-        setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)
+        loop_cls = getattr(inkling2_loop_modeling, f"Inkling2Loop{name}")
+        setattr(loop_cls, FP32_INTERLAYER_RESIDUAL_ATTR, True)
+        if not getattr(loop_cls.__call__, "_halo_loop_call", False):
+            loop_cls.__call__ = _loop_layer_call(loop_cls.__call__)

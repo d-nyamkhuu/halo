@@ -31,6 +31,7 @@ from halo.models.gradient_checkpointing_plan import (
     apply_checkpointing_policy,
     auto_gc_fractional_setting,
     auto_gc_per_layer_enabled,
+    auto_gc_per_pass_enabled,
     auto_gc_plan_enabled,
     candidate_policies,
     fingerprint_mismatches,
@@ -39,7 +40,7 @@ from halo.models.gradient_checkpointing_plan import (
     recompute_floor_index,
     refusal_reasons,
     reject_unplannable_run,
-    resolve_plan_policy,
+    resolve_plan_policy_per_pass,
 )
 from halo.models.introspection.loops import is_looped, layer_passes
 from halo.runtime.consensus import (
@@ -105,6 +106,8 @@ class StepMemoryProbe:
         layers = plan_layers(model)
         self._layer_recompute_best: list[int] = [0] * len(layers)
         self._layer_recompute_cur: list[int] = [0] * len(layers)
+        self._layer_pass_best: list[list[int]] = [[] for _ in layers]
+        self._layer_pass_cur: list[list[int]] = [[] for _ in layers]
         self._checkpoint_funcs = {layer: layer._gradient_checkpointing_func for layer in layers}
         for idx, (layer, checkpoint) in enumerate(self._checkpoint_funcs.items()):
             layer._gradient_checkpointing_func = self._measuring(checkpoint, idx)
@@ -117,6 +120,17 @@ class StepMemoryProbe:
             if cur > self._layer_recompute_best[idx]:
                 self._layer_recompute_best[idx] = cur
             self._layer_recompute_cur[idx] = 0
+            # Backward replays a looped layer's passes in reverse order; flip back to forward pass order (0, 1, ...).
+            pass_cur = self._layer_pass_cur[idx]
+            if pass_cur:
+                fwd_order = list(reversed(pass_cur))
+                best = self._layer_pass_best[idx]
+                if len(best) < len(fwd_order):
+                    best.extend([0] * (len(fwd_order) - len(best)))
+                for p_i, val in enumerate(fwd_order):
+                    if val > best[p_i]:
+                        best[p_i] = val
+                pass_cur.clear()
 
     def mark_backward_end(self) -> None:
         """Take the peak of the step's forwards and backwards, before the optimizer step allocates its own."""
@@ -133,6 +147,11 @@ class StepMemoryProbe:
             return None
         peak = self._reader.peak()
         per_layer = tuple(self._layer_recompute_best) if auto_gc_per_layer_enabled() else ()
+        per_pass = (
+            tuple(b for layer_passes in self._layer_pass_best for b in layer_passes)
+            if (auto_gc_per_layer_enabled() and auto_gc_per_pass_enabled())
+            else ()
+        )
         return StepMemory(
             peak=peak,
             head_phase_peak=self._head_phase_peak,
@@ -142,6 +161,7 @@ class StepMemoryProbe:
             reserved_peak=self._reader.reserved_peak(),
             non_torch_bytes=self._reader.non_torch(),
             layer_recompute_bytes_per_layer=per_layer,
+            pass_recompute_bytes=per_pass,
         )
 
     def _measuring(self, checkpoint: Callable, layer_index: int) -> Callable:
@@ -168,7 +188,9 @@ class StepMemoryProbe:
         output = function(*args, **kwargs)
         delta = self._reader.allocated() - start
         self._recompute.append(delta)
-        self._layer_recompute_cur[layer_index] += max(0, delta)
+        pos_delta = max(0, delta)
+        self._layer_recompute_cur[layer_index] += pos_delta
+        self._layer_pass_cur[layer_index].append(pos_delta)
         return output
 
 
@@ -177,6 +199,7 @@ def step_memory_across_ranks(local: StepMemory) -> StepMemory:
     with the input and grows with the peaks and recompute bytes, and the budget shrinks with non-torch bytes and the
     reserved ratio. The ratio is each rank's own; the world's reserved peak is the world peak at the largest."""
     ratio = -(-local.reserved_peak * RESERVED_RATIO_SCALE // max(local.peak, 1))
+    n_layers = len(local.layer_recompute_bytes_per_layer)
     reduced = rank_max(
         [
             local.peak,
@@ -187,6 +210,7 @@ def step_memory_across_ranks(local: StepMemory) -> StepMemory:
             ratio,
             local.non_torch_bytes,
             *local.layer_recompute_bytes_per_layer,
+            *local.pass_recompute_bytes,
         ]
     )
     peak, head, backward, recompute, neg_input, world_ratio, non_torch = reduced[:7]
@@ -199,7 +223,8 @@ def step_memory_across_ranks(local: StepMemory) -> StepMemory:
         -neg_input,
         reserved,
         non_torch,
-        layer_recompute_bytes_per_layer=tuple(reduced[7:]),
+        layer_recompute_bytes_per_layer=tuple(reduced[7 : 7 + n_layers]),
+        pass_recompute_bytes=tuple(reduced[7 + n_layers :]),
     )
 
 
@@ -235,6 +260,8 @@ def _read_gradient_checkpointing_plan(path: str) -> GradientCheckpointingPlan | 
         return None
     if "unchecked_layers" in raw and isinstance(raw["unchecked_layers"], list):
         raw = {**raw, "unchecked_layers": tuple(raw["unchecked_layers"])}
+    if "unchecked_passes" in raw and isinstance(raw["unchecked_passes"], list):
+        raw = {**raw, "unchecked_passes": tuple((int(pair[0]), int(pair[1])) for pair in raw["unchecked_passes"])}
     return GradientCheckpointingPlan(**raw)
 
 
@@ -372,7 +399,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         )
         world = step_memory_across_ranks(reading)
         budget = plan_budget_bytes(world, self.total_device_bytes, self.context.ep_group_size)
-        every_n, unchecked_layers, predicted = resolve_plan_policy(
+        every_n, unchecked_layers, unchecked_passes, predicted = resolve_plan_policy_per_pass(
             world,
             self.context.num_layers,
             budget,
@@ -385,9 +412,16 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             every_n_layers=every_n,
             fingerprint=self.context.fingerprint,
             unchecked_layers=unchecked_layers,
+            unchecked_passes=unchecked_passes,
         )
         agree_plan(self.plan)
-        apply_checkpointing_policy(model, every_n, unchecked_layers=unchecked_layers)
+        apply_checkpointing_policy(
+            model,
+            every_n,
+            unchecked_layers=unchecked_layers,
+            unchecked_passes=unchecked_passes,
+            layer_passes=self.context.layer_passes,
+        )
         save_gradient_checkpointing_plan(args.output_dir, self.plan)
         layers = plan_layers(model)
         unchecked_idx = [i for i, layer in enumerate(layers) if not layer.gradient_checkpointing]
@@ -398,10 +432,12 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         per_layer_on = auto_gc_per_layer_enabled()
         report_backend(
             "gc_plan",
-            "fractional" if unchecked_layers else f"every_{every_n}",
-            fractional="on" if unchecked_layers else "off",
+            "per_pass" if unchecked_passes else ("fractional" if unchecked_layers else f"every_{every_n}"),
+            fractional="on" if (unchecked_layers or unchecked_passes) else "off",
             per_layer="on" if per_layer_on else "off",
-            unchecked=len(unchecked_layers) if unchecked_layers else None,
+            unchecked=len(unchecked_passes)
+            if unchecked_passes
+            else (len(unchecked_layers) if unchecked_layers else None),
             moe_layers=moe_total,
             moe_unchecked=moe_unchecked,
         )
@@ -413,7 +449,13 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
                 else ""
             )
             frac = (
-                f", fractional unchecked={len(unchecked_layers)}/{self.context.num_layers}" if unchecked_layers else ""
+                f", per_pass unchecked={len(unchecked_passes)}/{sum(self.context.layer_passes)}"
+                if unchecked_passes
+                else (
+                    f", fractional unchecked={len(unchecked_layers)}/{self.context.num_layers}"
+                    if unchecked_layers
+                    else ""
+                )
             )
             by_type_counts = Counter(
                 str(getattr(layers[i], "block_type", None))
@@ -508,10 +550,11 @@ def maybe_build_auto_gradient_checkpointing_plan_callback(
         {
             "HALO_AUTO_GC_PLAN": plan_enabled,
             "HALO_AUTO_GC_PER_LAYER": auto_gc_per_layer_enabled(),
+            "HALO_AUTO_GC_PER_PASS": auto_gc_per_pass_enabled(),
             "HALO_AUTO_GC_FRACTIONAL": auto_gc_fractional_setting(),
         },
         "The auto gradient-checkpointing plan's environment",
-        "Every rank must agree on HALO_AUTO_GC_PLAN, HALO_AUTO_GC_PER_LAYER and HALO_AUTO_GC_FRACTIONAL before planning.",
+        "Every rank must agree on HALO_AUTO_GC_PLAN, HALO_AUTO_GC_PER_LAYER, HALO_AUTO_GC_PER_PASS and HALO_AUTO_GC_FRACTIONAL before planning.",
     )
     if not plan_enabled or not torch.cuda.is_available():
         return None

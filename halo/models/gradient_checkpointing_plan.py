@@ -37,6 +37,11 @@ def auto_gc_per_layer_enabled() -> bool:
     return env_flag("HALO_AUTO_GC_PER_LAYER", True)
 
 
+def auto_gc_per_pass_enabled() -> bool:
+    """Whether looped models (Inkling-2-Mini) size and relax gradient checkpointing at per-pass granularity."""
+    return env_flag("HALO_AUTO_GC_PER_PASS", True)
+
+
 def auto_gc_fractional_setting() -> bool | None:
     """Resolved ``HALO_AUTO_GC_FRACTIONAL`` override for rank-uniform checks, or ``None`` when using the default."""
     raw = env_str("HALO_AUTO_GC_FRACTIONAL")
@@ -67,6 +72,7 @@ class StepMemory:
     reserved_peak: int
     non_torch_bytes: int
     layer_recompute_bytes_per_layer: tuple[int, ...] = ()
+    pass_recompute_bytes: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -97,6 +103,7 @@ class GradientCheckpointingPlan:
     finished: bool = False
     version: int = RUN_PLAN_VERSION
     unchecked_layers: tuple[int, ...] = ()
+    unchecked_passes: tuple[tuple[int, int], ...] = ()
 
 
 def refusal_reasons(ctx: PlanContext) -> list[str]:
@@ -420,8 +427,103 @@ def resolve_plan_policy(
     return every_n, (), predicted
 
 
+def resolve_per_pass_unchecked(
+    step: StepMemory,
+    num_layers: int,
+    budget_bytes: int,
+    layer_passes: tuple[int, ...],
+    *,
+    layer_is_moe: tuple[bool, ...] = (),
+    ep_group_size: int = 1,
+) -> tuple[tuple[tuple[int, int], ...], int]:
+    """Select individual ``(layer_idx, pass_idx)`` passes to uncheckpoint within ``budget_bytes`` on looped models."""
+    base_peak = max(step.head_phase_peak, step.backward_peak, step.peak)
+    headroom = budget_bytes - base_peak
+    total_passes = sum(layer_passes)
+    if (
+        not (auto_gc_per_pass_enabled() and auto_gc_per_layer_enabled())
+        or len(layer_passes) != num_layers
+        or not any(p > 1 for p in layer_passes)
+        or len(step.pass_recompute_bytes) != total_passes
+        or total_passes <= 1
+        or headroom <= 0
+    ):
+        return (), base_peak
+    has_moe_mask = len(layer_is_moe) == num_layers
+    slots: list[tuple[int, int, int]] = []
+    offset = 0
+    for layer_idx, count in enumerate(layer_passes):
+        for pass_idx in range(count):
+            raw = step.pass_recompute_bytes[offset]
+            offset += 1
+            if ep_group_size > 2 and has_moe_mask and layer_is_moe[layer_idx]:
+                continue
+            extra = max(0, raw - step.layer_input_bytes)
+            if extra > 0:
+                slots.append((layer_idx, pass_idx, extra))
+    if ep_group_size > 1 and has_moe_mask and slots:
+        max_by_pass: dict[int, int] = {}
+        for layer_idx, pass_idx, extra in slots:
+            if layer_is_moe[layer_idx]:
+                max_by_pass[pass_idx] = max(max_by_pass.get(pass_idx, 0), extra)
+        slots = [(li, pi, max_by_pass[pi] if layer_is_moe[li] else ex) for li, pi, ex in slots]
+    slots.sort(key=lambda s: (layer_is_moe[s[0]] if has_moe_mask else False, s[2], -s[0], s[1]))
+    chosen: list[tuple[int, int]] = []
+    used_extra = 0
+    for layer_idx, pass_idx, extra in slots:
+        if len(chosen) + 1 < total_passes and used_extra + extra <= headroom:
+            chosen.append((layer_idx, pass_idx))
+            used_extra += extra
+    if not chosen:
+        return (), base_peak
+    predicted = max(step.head_phase_peak + used_extra, step.backward_peak + used_extra, step.peak)
+    return tuple(sorted(chosen)), predicted
+
+
+def resolve_plan_policy_per_pass(
+    step: StepMemory,
+    num_layers: int,
+    budget_bytes: int,
+    *,
+    floor_index: int = 0,
+    layer_passes: tuple[int, ...] = (),
+    layer_is_moe: tuple[bool, ...] = (),
+    ep_group_size: int = 1,
+) -> tuple[int, tuple[int, ...], tuple[tuple[int, int], ...], int]:
+    """Like :func:`resolve_plan_policy`, also considering per-pass relaxation on looped models when it uncheckpoints
+    strictly more passes than physical-layer selection within the same ``budget_bytes``."""
+    every_n, unchecked_layers, predicted = resolve_plan_policy(
+        step,
+        num_layers,
+        budget_bytes,
+        floor_index=floor_index,
+        layer_passes=layer_passes,
+        layer_is_moe=layer_is_moe,
+        ep_group_size=ep_group_size,
+    )
+    if floor_index == 0 and every_n != CHECKPOINTING_OFF and auto_gc_fractional_enabled(ep_group_size):
+        pp_unchecked, pp_predicted = resolve_per_pass_unchecked(
+            step, num_layers, budget_bytes, layer_passes, layer_is_moe=layer_is_moe, ep_group_size=ep_group_size
+        )
+        if pp_unchecked:
+            passes = layer_passes if len(layer_passes) == num_layers else (1,) * num_layers
+            base_unchecked_passes = (
+                sum(passes[i] for i in unchecked_layers)
+                if unchecked_layers
+                else sum(passes[i] for i in range(num_layers) if i % every_n != 0)
+            )
+            if len(pp_unchecked) > base_unchecked_passes:
+                return 1, (), pp_unchecked, pp_predicted
+    return every_n, unchecked_layers, (), predicted
+
+
 def apply_checkpointing_policy(
-    model: torch.nn.Module, every_n_layers: int, unchecked_layers: tuple[int, ...] = ()
+    model: torch.nn.Module,
+    every_n_layers: int,
+    unchecked_layers: tuple[int, ...] = (),
+    *,
+    unchecked_passes: tuple[tuple[int, int], ...] = (),
+    layer_passes: tuple[int, ...] = (),
 ) -> int:
     """Only the flags move, as ``gradient_checkpointing_disable``/``enable`` would replace the installed scoped
     checkpoint function. Returns the count checkpointed."""
@@ -430,7 +532,24 @@ def apply_checkpointing_policy(
         raise RuntimeError(
             f"{type(model).__name__} has no text decoder GradientCheckpointingLayer to set a policy on."
         )
-    if unchecked_layers:
+    for layer in layers:
+        if hasattr(layer, "_halo_unchecked_passes"):
+            delattr(layer, "_halo_unchecked_passes")
+    if unchecked_passes:
+        by_layer: dict[int, set[int]] = {}
+        for layer_idx, pass_idx in unchecked_passes:
+            by_layer.setdefault(layer_idx, set()).add(pass_idx)
+        passes = layer_passes if len(layer_passes) == len(layers) else (1,) * len(layers)
+        for index, layer in enumerate(layers):
+            chosen = by_layer.get(index)
+            if not chosen:
+                layer.gradient_checkpointing = True
+            elif len(chosen) >= passes[index]:
+                layer.gradient_checkpointing = False
+            else:
+                layer.gradient_checkpointing = True
+                layer._halo_unchecked_passes = frozenset(chosen)
+    elif unchecked_layers:
         unchecked = set(unchecked_layers)
         for index, layer in enumerate(layers):
             layer.gradient_checkpointing = index not in unchecked
