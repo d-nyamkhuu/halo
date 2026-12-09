@@ -36,7 +36,7 @@ def inkling2_triton_attn_tma_enabled() -> bool:
 
 
 def inkling2_bias_ring_direct_enabled() -> bool:
-    """Whether the gather-free direct bias-ring helper kernels are enabled on the Ring-TMA path."""
+    """Whether the gather-free direct bias-ring forward build is enabled on the Ring-TMA path."""
     return env_flag("HALO_INKLING2_BIAS_RING_DIRECT", default=True)
 
 
@@ -558,99 +558,6 @@ def _build_bias_ring_kernel(
         out = tl.where(use_hi, tl.gather(B_hi, idx_hi, axis=1), tl.gather(B_lo, idx_lo, axis=1))
         desc_bias_ring.store([bh, q_start, c0], out.to(desc_bias_ring.dtype).reshape(1, BM, BC))
         B_hi = B_lo
-
-
-@triton.jit(do_not_specialize=["L", "extent", "E_ring", "sf_b", "srs_b", "srs_m", "srs_h"])
-def _bwd_bias_ring_kernel(
-    desc_dbias_ring,
-    rel_states_ptr,
-    rel_proj_ptr,
-    first_ptr,
-    d_rel_states_ptr,
-    d_rel_proj_ptr,
-    L,
-    extent,
-    E_ring,
-    sf_b,
-    srs_b,
-    srs_m,
-    srs_h,
-    H: tl.constexpr,
-    D_REL: tl.constexpr,
-    N_STRIPES: tl.constexpr,
-    NEEDS_DREL: tl.constexpr,
-    NEEDS_DPROJ: tl.constexpr,
-    BM: tl.constexpr,
-    BC: tl.constexpr,
-):
-    """Single-pass TMA backward from ``dbias_ring[bh, m, n % E_ring]`` to ``(d_rel_states, d_rel_proj)``,
-    masking ``m - d >= first_q`` so ``dbias_ring`` never needs zero-initialization."""
-    q_tile = tl.program_id(0)
-    bh = tl.program_id(1)
-    b = bh // H
-    h = bh % H
-
-    q_start = q_tile * BM
-    offs_m = tl.arange(0, BM)
-    offs_c = tl.arange(0, BC)
-    offs_r = tl.arange(0, D_REL)
-    m_abs = q_start + offs_m
-    m_mask = m_abs < L
-
-    first_q = tl.load(first_ptr + b.to(tl.int64) * sf_b + m_abs, mask=m_mask, other=L)
-    rs_off = b.to(tl.int64) * srs_b + h.to(tl.int64) * srs_h + q_start.to(tl.int64) * srs_m
-    if NEEDS_DPROJ:
-        rs = tl.load(
-            rel_states_ptr + rs_off + offs_m[:, None] * srs_m + offs_r[None, :],
-            mask=m_mask[:, None],
-            other=0.0,
-        )
-
-    d_rs_acc = tl.zeros((BM, D_REL), dtype=tl.float32)
-    stripe = (bh + q_tile) % N_STRIPES
-    drp_base = d_rel_proj_ptr + stripe.to(tl.int64) * (D_REL * extent)
-
-    diff = offs_m[:, None] - offs_c[None, :]
-    use_hi = diff >= 0
-    idx_hi = tl.where(use_hi, diff, 0)
-    idx_lo = tl.where(use_hi, 0, diff + BC)
-
-    c_init = q_start % E_ring
-    T_hi = desc_dbias_ring.load([bh, q_start, c_init]).reshape(BM, BC)
-
-    for d0 in tl.range(0, extent, BC):
-        c_lo = (q_start - d0 - BC) % E_ring
-        c_lo = tl.where(c_lo < 0, c_lo + E_ring, c_lo)
-        T_lo = desc_dbias_ring.load([bh, q_start, c_lo]).reshape(BM, BC)
-        db_d = tl.where(use_hi, tl.gather(T_hi, idx_hi, axis=1), tl.gather(T_lo, idx_lo, axis=1))
-        T_hi = T_lo
-
-        d_offs = d0 + offs_c
-        n_abs = m_abs[:, None] - d_offs[None, :]
-        valid_d = (d_offs[None, :] < extent) & (n_abs >= first_q[:, None]) & (n_abs >= 0) & m_mask[:, None]
-        db_d = tl.where(valid_d, db_d, 0.0).to(rel_proj_ptr.dtype.element_ty)
-
-        if NEEDS_DREL:
-            rp = tl.load(
-                rel_proj_ptr + offs_r[:, None] * extent + d_offs[None, :],
-                mask=d_offs[None, :] < extent,
-                other=0.0,
-            )
-            d_rs_acc = tl.dot(db_d, tl.trans(rp), acc=d_rs_acc)
-        if NEEDS_DPROJ:
-            drp_chunk = tl.dot(tl.trans(rs), db_d)
-            tl.atomic_add(
-                drp_base + offs_r[:, None] * extent + d_offs[None, :],
-                drp_chunk,
-                mask=d_offs[None, :] < extent,
-            )
-
-    if NEEDS_DREL:
-        tl.store(
-            d_rel_states_ptr + rs_off + offs_m[:, None] * srs_m + offs_r[None, :],
-            d_rs_acc.to(d_rel_states_ptr.dtype.element_ty),
-            mask=m_mask[:, None],
-        )
 
 
 @triton.jit(do_not_specialize=["L", "extent", "E_ring", "srs_b", "srs_m", "srs_h"])
@@ -1308,10 +1215,11 @@ def _make_3d_desc(t: torch.Tensor, shape: list[int], block_shape: list[int]):
 
 
 def _use_direct_bias_ring_build(device_index: int, seq_len: int) -> bool:
-    """Use direct gather-free forward build on HBM GPUs and small-L SM120; large-L SM120 keeps aligned TMA stores."""
+    """Use direct gather-free forward build for all L on SM100/103, and L <= 1024 elsewhere (SM90 unmeasured;
+    large-L SM120 keeps aligned TMA stores)."""
     if not inkling2_bias_ring_direct_enabled():
         return False
-    return not (device_capability(device_index) in ((12, 0), (12, 1)) and seq_len > 1024)
+    return device_capability(device_index) in ((10, 0), (10, 3)) or seq_len <= 1024
 
 
 def _launch_build_bias_ring(
@@ -1678,63 +1586,34 @@ class _Inkling2RelativeAttentionFactored(Function):
                     if needs_dproj
                     else lse
                 )
-                if inkling2_bias_ring_direct_enabled():
-                    rp_rev = rel_proj_c.flip(-1).contiguous() if rel_proj_rev is None else rel_proj_rev
-                    _bwd_bias_ring_direct_kernel[(triton.cdiv(L, _RING_DIRECT_BM), B * H)](
-                        dbias_ring,
-                        rel_states_c,
-                        rp_rev,
-                        first_c,
-                        d_rel_states_buf,
-                        d_rel_proj_stripes,
-                        L,
-                        extent,
-                        e_ring,
-                        first_c.stride(0),
-                        rel_states_c.stride(0),
-                        rel_states_c.stride(1),
-                        rel_states_c.stride(2),
-                        H=H,
-                        D_REL=d_rel,
-                        N_STRIPES=_D_REL_PROJ_STRIPES,
-                        NEEDS_DREL=needs_drel,
-                        NEEDS_DPROJ=needs_dproj,
-                        BM=_RING_DIRECT_BM,
-                        BC=_RING_TILE,
-                        num_warps=4,
-                        num_stages=2,
-                    )
-                    del dbias_ring
-                    d_rel_states = d_rel_states_buf if needs_drel else None
-                    d_rel_proj = d_rel_proj_stripes.sum(dim=0).flip(-1).to(rel_proj.dtype) if needs_dproj else None
-                else:
-                    _bwd_bias_ring_kernel[(triton.cdiv(L, _RING_TILE), B * H)](
-                        _make_3d_desc(dbias_ring, [B * H, L, e_ring], [1, _RING_TILE, _RING_TILE]),
-                        rel_states_c,
-                        rel_proj_c,
-                        first_c,
-                        d_rel_states_buf,
-                        d_rel_proj_stripes,
-                        L,
-                        extent,
-                        e_ring,
-                        first_c.stride(0),
-                        rel_states_c.stride(0),
-                        rel_states_c.stride(1),
-                        rel_states_c.stride(2),
-                        H=H,
-                        D_REL=d_rel,
-                        N_STRIPES=_D_REL_PROJ_STRIPES,
-                        NEEDS_DREL=needs_drel,
-                        NEEDS_DPROJ=needs_dproj,
-                        BM=_RING_TILE,
-                        BC=_RING_TILE,
-                        num_warps=8,
-                        num_stages=2,
-                    )
-                    del dbias_ring
-                    d_rel_states = d_rel_states_buf if needs_drel else None
-                    d_rel_proj = d_rel_proj_stripes.sum(dim=0).to(rel_proj.dtype) if needs_dproj else None
+                rp_rev = rel_proj_c.flip(-1).contiguous() if rel_proj_rev is None else rel_proj_rev
+                _bwd_bias_ring_direct_kernel[(triton.cdiv(L, _RING_DIRECT_BM), B * H)](
+                    dbias_ring,
+                    rel_states_c,
+                    rp_rev,
+                    first_c,
+                    d_rel_states_buf,
+                    d_rel_proj_stripes,
+                    L,
+                    extent,
+                    e_ring,
+                    first_c.stride(0),
+                    rel_states_c.stride(0),
+                    rel_states_c.stride(1),
+                    rel_states_c.stride(2),
+                    H=H,
+                    D_REL=d_rel,
+                    N_STRIPES=_D_REL_PROJ_STRIPES,
+                    NEEDS_DREL=needs_drel,
+                    NEEDS_DPROJ=needs_dproj,
+                    BM=_RING_DIRECT_BM,
+                    BC=_RING_TILE,
+                    num_warps=4,
+                    num_stages=2,
+                )
+                del dbias_ring
+                d_rel_states = d_rel_states_buf if needs_drel else None
+                d_rel_proj = d_rel_proj_stripes.sum(dim=0).flip(-1).to(rel_proj.dtype) if needs_dproj else None
             else:
                 d_rel_states = None
                 d_rel_proj = None
