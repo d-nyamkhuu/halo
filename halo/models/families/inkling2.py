@@ -14,6 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
 from halo.kernels.attention_norm_gate import (
@@ -77,6 +78,11 @@ _loop_exec_state = threading.local()
 def inkling2_recompute_messages_enabled() -> bool:
     """Compute Inkling-2-Mini ``message_input`` inside checkpointed looped layers so 24 fp32 message tensors are not pinned."""
     return env_flag("HALO_INKLING2_RECOMPUTE_MESSAGES", default=True)
+
+
+def inkling2_packed_qrgs_enabled() -> bool:
+    """Pack frozen ``[q, r, gate, sink]`` base attention weights into one cuBLAS GEMM (``sglang#53372``)."""
+    return env_flag("HALO_INKLING2_PACKED_QRGS", default=True)
 
 
 @dataclass(frozen=True)
@@ -328,6 +334,234 @@ def _key_value_projection_forward(
     if fused is not None:
         return fused
     return self.norm(states).transpose(1, 2)
+
+
+def _unpack_frozen_linear(mod: nn.Module) -> tuple[nn.Linear, nn.Module | None] | None:
+    """Return ``(base_linear, lora_wrapper_or_None)`` if ``mod`` has an unwrapped frozen CUDA ``nn.Linear`` base."""
+    if _has_module_hooks(mod):
+        return None
+    if type(mod) is nn.Linear:
+        if (
+            mod.bias is not None
+            or type(mod.weight) is not nn.Parameter
+            or type(mod.weight.data) is not torch.Tensor
+            or mod.weight.requires_grad
+            or mod.weight.is_inference()
+            or not mod.weight.is_cuda
+        ):
+            return None
+        return mod, None
+    base = getattr(mod, "base_layer", None)
+    if (
+        type(base) is not nn.Linear
+        or not hasattr(mod, "lora_A")
+        or not hasattr(mod, "lora_B")
+        or getattr(mod, "merged", False)
+        or getattr(mod, "lora_variant", None)
+        or _has_module_hooks(base)
+        or base.bias is not None
+        or type(base.weight) is not nn.Parameter
+        or type(base.weight.data) is not torch.Tensor
+        or base.weight.requires_grad
+        or base.weight.is_inference()
+        or not base.weight.is_cuda
+    ):
+        return None
+    return base, mod
+
+
+def _packed_qrgs_info(
+    attn: nn.Module,
+) -> tuple[torch.Tensor, tuple[int, int, int, int], tuple[nn.Module | None, ...]] | None:
+    """Non-persistent packed ``[q, r, gate, sink]`` frozen base weight buffer, auto-invalidated on reload/mutation."""
+    if not inkling2_packed_qrgs_enabled() or torch.compiler.is_compiling():
+        return None
+    mods = (attn.q_proj.linear, attn.relative_position_bias.linear, attn.o_proj.gate_proj, attn.sink_proj)
+    unpacked = [_unpack_frozen_linear(m) for m in mods]
+    if any(u is None for u in unpacked):
+        return None
+    bases = tuple(u[0] for u in unpacked)
+    loras = tuple(u[1] for u in unpacked)
+    w0 = bases[0].weight
+    if any(
+        b.weight.dtype != w0.dtype or b.weight.device != w0.device or b.in_features != bases[0].in_features
+        for b in bases[1:]
+    ):
+        return None
+    sig = tuple((id(b.weight), b.weight.data_ptr(), b.weight._version, b.weight.dtype, b.weight.device) for b in bases)
+    if getattr(attn, "_packed_qrgs_signature", None) != sig:
+        with torch.inference_mode(False), torch.no_grad():
+            packed = torch.cat([b.weight.data for b in bases], dim=0)
+            offset = 0
+            for b in bases:
+                n = b.out_features
+                b.weight.data = packed[offset : offset + n]
+                offset += n
+            attn.register_buffer("_packed_qrgs_weight", packed, persistent=False)
+        attn._packed_qrgs_signature = tuple(
+            (id(b.weight), b.weight.data_ptr(), b.weight._version, b.weight.dtype, b.weight.device) for b in bases
+        )
+    splits = tuple(b.out_features for b in bases)
+    return attn._packed_qrgs_weight, splits, loras
+
+
+def _add_lora_delta(lora_mod: nn.Module | None, x: torch.Tensor, base_out: torch.Tensor) -> torch.Tensor:
+    if lora_mod is None or getattr(lora_mod, "disable_adapters", False):
+        return base_out
+    out = base_out
+    out_dtype = base_out.dtype
+    n_out = base_out.shape[-1]
+    for adapter in getattr(lora_mod, "active_adapters", ()):
+        if adapter not in lora_mod.lora_A:
+            continue
+        lora_a = lora_mod.lora_A[adapter]
+        lora_b = lora_mod.lora_B[adapter]
+        dropout = lora_mod.lora_dropout[adapter]
+        scaling = float(lora_mod.scaling[adapter])
+        a_w = lora_a.weight if lora_a.weight.dtype == out_dtype else lora_a.weight.to(out_dtype)
+        b_w = lora_b.weight if lora_b.weight.dtype == out_dtype else lora_b.weight.to(out_dtype)
+        x_in = x if x.dtype == out_dtype else x.to(out_dtype)
+        h = F.linear(dropout(x_in), a_w).reshape(-1, a_w.shape[0])
+        out = torch.addmm(out.reshape(-1, n_out), h, b_w.t(), alpha=scaling).view_as(base_out)
+    return out
+
+
+def _run_packed_qrgs_attention(
+    self: nn.Module,
+    *,
+    hidden_states: torch.Tensor,
+    key_hidden_states: torch.Tensor,
+    value_hidden_states: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    relative_distance: torch.Tensor,
+    conv_mask: torch.Tensor | None,
+    cache_offset: int,
+    extra: dict,
+) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+    """Source-grouped ``[q, r, gate, sink]`` frozen-base GEMM for Inkling 2 full/sliding attention on CUDA."""
+    if (
+        not hidden_states.is_cuda
+        or not getattr(self.relative_position_bias, "emits_compact_logits", False)
+        or relative_distance.shape[-2] != relative_distance.shape[-1]
+        or _has_custom_call(self.q_proj)
+        or _has_custom_call(self.relative_position_bias)
+        or _has_custom_call(self.o_proj)
+    ):
+        return None
+    info = _packed_qrgs_info(self)
+    if info is None:
+        return None
+    packed_w, splits, (lora_q, lora_r, lora_g, lora_s) = info
+    position_ids = extra["position_ids"]
+    input_shape = hidden_states.shape[:-1]
+
+    qrgs = F.linear(hidden_states.to(packed_w.dtype).reshape(-1, hidden_states.shape[-1]), packed_w)
+    q_raw, r_raw, g_raw, s_raw = qrgs.split(splits, dim=-1)
+    q_raw = _add_lora_delta(lora_q, hidden_states, q_raw)
+    r_raw = _add_lora_delta(lora_r, hidden_states, r_raw)
+    g_raw = _add_lora_delta(lora_g, hidden_states, g_raw)
+    s_raw = _add_lora_delta(lora_s, hidden_states, s_raw)
+
+    q_states = q_raw.view(*input_shape, -1, self.q_proj.head_dim)
+    q_fused = _apply_fused_head_norm(self.q_proj.norm, q_states, position_ids, transpose_12=True)
+    query_states = q_fused if q_fused is not None else self.q_proj.norm(q_states, position_ids).transpose(1, 2)
+
+    kv_kwargs = dict(extra)
+    if cache_offset != 0 or hasattr(self.config, "loop_num_passes"):
+        kv_kwargs["cache_offset"] = cache_offset
+    key_states = self.k_proj(key_hidden_states, cache=None, conv_mask=conv_mask, **kv_kwargs)
+    value_states = self.v_proj(value_hidden_states, cache=None, conv_mask=conv_mask, **kv_kwargs)
+
+    r_states = r_raw.view(*input_shape, self.relative_position_bias.num_heads, -1)
+    r_fused = _apply_fused_head_norm(self.relative_position_bias.norm, r_states, position_ids, transpose_12=False)
+    r_states = r_fused if r_fused is not None else self.relative_position_bias.norm(r_states, position_ids)
+    dt = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else r_states.dtype
+    position_bias = FactoredRelativeLogits(r_states.to(dt), self.relative_position_bias.proj.to(dt))
+    sinks = s_raw.view(*input_shape, -1).transpose(1, 2).unsqueeze(-1)
+
+    attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
+        self.config._attn_implementation, inkling2_modeling.eager_attention_forward
+    )
+    attn_output, attn_weights = attention_interface(
+        self,
+        query_states,
+        key_states,
+        value_states,
+        attention_mask,
+        dropout=0.0 if not self.training else self.attention_dropout,
+        scaling=self.scaling,
+        sliding_window=self.sliding_window,
+        position_bias=position_bias,
+        sinks=sinks,
+        **extra,
+    )
+    attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+    attn_output = fused_sigmoid_gate_mul(attn_output, g_raw.view(*input_shape, -1))
+    return self.o_proj.linear(attn_output), attn_weights
+
+
+def _attention_qrgs_forward(upstream, *, is_full: bool):
+    @takes_legacy_cache_names
+    @functools.wraps(upstream)
+    def forward(self, *args, **kwargs):
+        if kwargs.get("cache") is not None or not inkling2_packed_qrgs_enabled():
+            return upstream(self, *args, **kwargs)
+        if is_full:
+            if len(args) > 0:
+                return upstream(self, *args, **kwargs)
+            hidden_states = kwargs.get("hidden_states")
+            key_hidden_states = kwargs.get("key_hidden_states")
+            value_hidden_states = kwargs.get("value_hidden_states")
+        else:
+            if len(args) > 0:
+                return upstream(self, *args, **kwargs)
+            hidden_states = kwargs.get("hidden_states")
+            key_hidden_states = kwargs.get("key_hidden_states")
+            value_hidden_states = kwargs.get("value_hidden_states")
+            if key_hidden_states is None:
+                key_hidden_states = hidden_states
+            if value_hidden_states is None:
+                value_hidden_states = hidden_states
+        relative_distance = kwargs.get("relative_distance")
+        if (
+            hidden_states is None
+            or key_hidden_states is None
+            or value_hidden_states is None
+            or relative_distance is None
+            or "position_ids" not in kwargs
+        ):
+            return upstream(self, *args, **kwargs)
+        extra = {
+            k: v
+            for k, v in kwargs.items()
+            if k
+            not in (
+                "hidden_states",
+                "key_hidden_states",
+                "value_hidden_states",
+                "attention_mask",
+                "relative_distance",
+                "conv_mask",
+                "cache",
+                "cache_offset",
+            )
+        }
+        fused = _run_packed_qrgs_attention(
+            self,
+            hidden_states=hidden_states,
+            key_hidden_states=key_hidden_states,
+            value_hidden_states=value_hidden_states,
+            attention_mask=kwargs.get("attention_mask"),
+            relative_distance=relative_distance,
+            conv_mask=kwargs.get("conv_mask"),
+            cache_offset=kwargs.get("cache_offset", 0),
+            extra=extra,
+        )
+        if fused is not None:
+            return fused
+        return upstream(self, *args, **kwargs)
+
+    return forward
 
 
 def _gated_output_projection_forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -1024,6 +1258,10 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(cls("QueryProjection"), _query_projection_forward)
     patch_layer_forward(cls("KeyValueProjection"), _key_value_projection_forward)
     patch_layer_forward(cls("GatedOutputProjection"), _gated_output_projection_forward)
+    full_attn = cls("FullAttention")
+    sliding_attn = cls("SlidingAttention")
+    patch_layer_forward(full_attn, _attention_qrgs_forward(full_attn.forward, is_full=True))
+    patch_layer_forward(sliding_attn, _attention_qrgs_forward(sliding_attn.forward, is_full=False))
     patch_layer_forward(
         cls("RelativePositionBias"), _relative_position_bias_forward(upstream["relative_position_bias"])
     )
