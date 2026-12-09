@@ -13,7 +13,7 @@ from halo.env import env_flag, env_str
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.unwrapping import base_transformers_model
 
-RUN_PLAN_VERSION = 1
+RUN_PLAN_VERSION = 2
 CHECKPOINTING_OFF = 0
 # Device share a prediction may fill. Dropless EP routing moves the hot rank's receive count from step to
 # step, so an EP group plans with more headroom than its measured step showed.
@@ -298,24 +298,80 @@ def _equalize_ep_moe_recompute(
     ep_group_size: int,
     layer_passes: tuple[int, ...] = (),
 ) -> StepMemory:
-    """On EP > 1, charge every MoE layer at the max per-pass MoE cost so step-2 routing skew never biases selection."""
-    if (
-        ep_group_size <= 1
-        or len(step.layer_recompute_bytes_per_layer) != num_layers
-        or len(layer_is_moe) != num_layers
-    ):
+    """On EP > 1, charge every MoE layer (and pass) at the max MoE cost so step-2 routing skew never biases selection."""
+    if ep_group_size <= 1 or len(layer_is_moe) != num_layers:
         return step
     passes = layer_passes if len(layer_passes) == num_layers else (1,) * num_layers
-    moe_per_pass = [
-        -(-step.layer_recompute_bytes_per_layer[i] // max(passes[i], 1)) for i in range(num_layers) if layer_is_moe[i]
-    ]
-    if not moe_per_pass:
-        return step
-    max_moe = max(moe_per_pass)
-    adjusted = tuple(
-        max_moe * passes[i] if layer_is_moe[i] else step.layer_recompute_bytes_per_layer[i] for i in range(num_layers)
-    )
-    return replace(step, layer_recompute_bytes_per_layer=adjusted)
+    updates: dict[str, tuple[int, ...]] = {}
+    if len(step.layer_recompute_bytes_per_layer) == num_layers:
+        moe_per_pass = [
+            -(-step.layer_recompute_bytes_per_layer[i] // max(passes[i], 1))
+            for i in range(num_layers)
+            if layer_is_moe[i]
+        ]
+        if moe_per_pass:
+            max_moe = max(moe_per_pass)
+            updates["layer_recompute_bytes_per_layer"] = tuple(
+                max_moe * passes[i] if layer_is_moe[i] else step.layer_recompute_bytes_per_layer[i]
+                for i in range(num_layers)
+            )
+    if len(step.pass_recompute_bytes) == sum(passes):
+        pass_meta = [(li, pi) for li, count in enumerate(passes) for pi in range(count)]
+        max_by_pass: dict[int, int] = {}
+        for (li, pi), val in zip(pass_meta, step.pass_recompute_bytes, strict=True):
+            if layer_is_moe[li]:
+                max_by_pass[pi] = max(max_by_pass.get(pi, 0), val)
+        if max_by_pass:
+            updates["pass_recompute_bytes"] = tuple(
+                max_by_pass[pi] if layer_is_moe[li] else val
+                for (li, pi), val in zip(pass_meta, step.pass_recompute_bytes, strict=True)
+            )
+    return replace(step, **updates) if updates else step
+
+
+def _select_unchecked_slots(
+    step: StepMemory,
+    total_slots: int,
+    budget_bytes: int,
+    slots: list[tuple[Any, int, int, bool, tuple[int, ...]]],
+    *,
+    spread_evenly: bool = False,
+    spread_order: list[int] | None = None,
+) -> tuple[tuple[Any, ...], int]:
+    """Select a strict subset of ``slots`` ``(slot_id, extra, passes, is_moe, tie)`` within ``budget_bytes``."""
+    base_peak = max(step.head_phase_peak, step.backward_peak, step.peak)
+    headroom = budget_bytes - base_peak
+    if total_slots <= 1 or headroom <= 0 or not slots:
+        return (), base_peak
+    if (
+        spread_evenly
+        and len({s[1] for s in slots}) == 1
+        and len({s[2] for s in slots}) == 1
+        and len({s[3] for s in slots}) == 1
+    ):
+        unit = slots[0][1]
+        k = min(len(slots), total_slots - 1, headroom // unit)
+        if k <= 0:
+            return (), base_peak
+        chosen = tuple(sorted(slots[(j * len(slots)) // k][0] for j in range(k)))
+        used_extra = k * unit
+    else:
+        if spread_order is not None:
+            by_id = {s[0]: s for s in slots}
+            ordered = [by_id[idx] for idx in spread_order if idx in by_id]
+        else:
+            ordered = sorted(slots, key=lambda s: (s[3], s[1] / s[2], s[1], s[4]))
+        chosen_list: list[Any] = []
+        used_extra = 0
+        for slot_id, extra, *_ in ordered:
+            if len(chosen_list) + 1 < total_slots and used_extra + extra <= headroom:
+                chosen_list.append(slot_id)
+                used_extra += extra
+        if not chosen_list:
+            return (), base_peak
+        chosen = tuple(sorted(chosen_list))
+    predicted = max(step.head_phase_peak + used_extra, step.backward_peak + used_extra, step.peak)
+    return chosen, predicted
 
 
 def resolve_fractional_unchecked_layers(
@@ -331,53 +387,25 @@ def resolve_fractional_unchecked_layers(
 
     Under per-layer planning (``HALO_AUTO_GC_PER_LAYER=1``), excludes MoE layers at ``ep_group_size > 2`` and orders
     deterministic layers and lower bytes-per-pass first. Returns ``(unchecked_indices, predicted_peak)``."""
-    base_peak = max(step.head_phase_peak, step.backward_peak, step.peak)
-    headroom = budget_bytes - base_peak
-    if num_layers <= 1 or headroom <= 0:
-        return (), base_peak
     passes = layer_passes if len(layer_passes) == num_layers else (1,) * num_layers
     per_layer = auto_gc_per_layer_enabled()
     if per_layer:
         step = _equalize_ep_moe_recompute(step, num_layers, layer_is_moe, ep_group_size, layer_passes)
     extras = _layer_extra_bytes(step, num_layers, layer_passes)
     has_moe_mask = per_layer and len(layer_is_moe) == num_layers
-    eligible = [
-        i
+    slots = [
+        (i, extras[i], passes[i], layer_is_moe[i] if has_moe_mask else False, (-i,))
         for i in range(num_layers)
         if passes[i] > 0 and extras[i] > 0 and not (ep_group_size > 2 and has_moe_mask and layer_is_moe[i])
     ]
-    if not eligible:
-        return (), base_peak
-
-    uniform_cost = len({extras[i] for i in eligible}) == 1 and len({passes[i] for i in eligible}) == 1
-    uniform_moe = not has_moe_mask or len({layer_is_moe[i] for i in eligible}) == 1
-    if uniform_cost and uniform_moe:
-        unit = extras[eligible[0]]
-        k = min(len(eligible), num_layers - 1, headroom // unit)
-        if k <= 0:
-            return (), base_peak
-        chosen = tuple(sorted(eligible[(j * len(eligible)) // k] for j in range(k)))
-        used_extra = k * unit
-    else:
-        if per_layer:
-            ordered = sorted(
-                eligible,
-                key=lambda i: (layer_is_moe[i] if has_moe_mask else False, extras[i] / passes[i], extras[i], -i),
-            )
-        else:
-            eligible_set = set(eligible)
-            ordered = [idx for idx in _spread_order(num_layers) if idx in eligible_set]
-        chosen_list: list[int] = []
-        used_extra = 0
-        for idx in ordered:
-            if len(chosen_list) + 1 < num_layers and used_extra + extras[idx] <= headroom:
-                chosen_list.append(idx)
-                used_extra += extras[idx]
-        if not chosen_list:
-            return (), base_peak
-        chosen = tuple(sorted(chosen_list))
-    predicted = max(step.head_phase_peak + used_extra, step.backward_peak + used_extra, step.peak)
-    return chosen, predicted
+    return _select_unchecked_slots(
+        step,
+        num_layers,
+        budget_bytes,
+        slots,
+        spread_evenly=True,
+        spread_order=None if per_layer else _spread_order(num_layers),
+    )
 
 
 def resolve_plan_policy(
@@ -438,46 +466,26 @@ def resolve_per_pass_unchecked(
 ) -> tuple[tuple[tuple[int, int], ...], int]:
     """Select individual ``(layer_idx, pass_idx)`` passes to uncheckpoint within ``budget_bytes`` on looped models."""
     base_peak = max(step.head_phase_peak, step.backward_peak, step.peak)
-    headroom = budget_bytes - base_peak
     total_passes = sum(layer_passes)
     if (
         not (auto_gc_per_pass_enabled() and auto_gc_per_layer_enabled())
         or len(layer_passes) != num_layers
         or not any(p > 1 for p in layer_passes)
         or len(step.pass_recompute_bytes) != total_passes
-        or total_passes <= 1
-        or headroom <= 0
     ):
         return (), base_peak
+    step = _equalize_ep_moe_recompute(step, num_layers, layer_is_moe, ep_group_size, layer_passes)
     has_moe_mask = len(layer_is_moe) == num_layers
-    slots: list[tuple[int, int, int]] = []
+    slots: list[tuple[tuple[int, int], int, int, bool, tuple[int, ...]]] = []
     offset = 0
     for layer_idx, count in enumerate(layer_passes):
+        is_moe = layer_is_moe[layer_idx] if has_moe_mask else False
         for pass_idx in range(count):
-            raw = step.pass_recompute_bytes[offset]
+            extra = max(0, step.pass_recompute_bytes[offset] - step.layer_input_bytes)
             offset += 1
-            if ep_group_size > 2 and has_moe_mask and layer_is_moe[layer_idx]:
-                continue
-            extra = max(0, raw - step.layer_input_bytes)
-            if extra > 0:
-                slots.append((layer_idx, pass_idx, extra))
-    if ep_group_size > 1 and has_moe_mask and slots:
-        max_by_pass: dict[int, int] = {}
-        for layer_idx, pass_idx, extra in slots:
-            if layer_is_moe[layer_idx]:
-                max_by_pass[pass_idx] = max(max_by_pass.get(pass_idx, 0), extra)
-        slots = [(li, pi, max_by_pass[pi] if layer_is_moe[li] else ex) for li, pi, ex in slots]
-    slots.sort(key=lambda s: (layer_is_moe[s[0]] if has_moe_mask else False, s[2], -s[0], s[1]))
-    chosen: list[tuple[int, int]] = []
-    used_extra = 0
-    for layer_idx, pass_idx, extra in slots:
-        if len(chosen) + 1 < total_passes and used_extra + extra <= headroom:
-            chosen.append((layer_idx, pass_idx))
-            used_extra += extra
-    if not chosen:
-        return (), base_peak
-    predicted = max(step.head_phase_peak + used_extra, step.backward_peak + used_extra, step.peak)
-    return tuple(sorted(chosen)), predicted
+            if extra > 0 and not (ep_group_size > 2 and is_moe):
+                slots.append(((layer_idx, pass_idx), extra, 1, is_moe, (-layer_idx, pass_idx)))
+    return _select_unchecked_slots(step, total_passes, budget_bytes, slots)
 
 
 def resolve_plan_policy_per_pass(

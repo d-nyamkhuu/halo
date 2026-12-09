@@ -23,9 +23,9 @@ from halo.kernels.attention_norm_gate import (
     warm_attention_norm_gate_kernels,
 )
 from halo.kernels.block_residual_readout import (
-    block_residual_fused_norm_enabled,
     block_residual_readout,
     block_residual_readout_rms_norm,
+    supports_block_residual_rms_norm,
     warm_block_residual_kernels,
 )
 from halo.kernels.dynamic_short_convolution import dynamic_short_convolution, warm_dynamic_short_convolution_kernels
@@ -153,13 +153,11 @@ def _try_block_residual_rms_norm(
     out_dtype: torch.dtype,
 ) -> torch.Tensor | None:
     if (
-        block_residual_fused_norm_enabled()
-        and hidden_states.is_cuda
-        and not _has_module_hooks(br_mod)
+        not _has_module_hooks(br_mod)
         and type(br_mod.norm) in _UNWEIGHTED_RMS_NORMS
         and not _has_custom_call(br_mod.norm)
         and _can_fuse_rms_norm(norm)
-        and not norm.weight.requires_grad
+        and supports_block_residual_rms_norm(block_states, hidden_states, br_mod.query, norm.weight)
     ):
         return block_residual_readout_rms_norm(
             block_states,
@@ -436,6 +434,7 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
         if (
             layer.gradient_checkpointing
             and layer.training
+            and not _has_module_hooks(layer)
             and pass_idx not in getattr(layer, "_halo_unchecked_passes", ())
         ):
             return _DeferredMessages(self, block_states, partial_block_states, loop_layer_idx)
@@ -517,11 +516,26 @@ def _run_fused_decoder_layer(self, args: tuple, kwargs: dict) -> torch.Tensor | 
     block_residual = hidden_states
     is_full = hasattr(self, "q_input_layernorm")
 
+    def _call_attn(q_in: torch.Tensor, k_in: torch.Tensor | None = None, v_in: torch.Tensor | None = None):
+        attn_kwargs = {
+            "hidden_states": q_in,
+            "attention_mask": attention_mask,
+            "relative_distance": relative_distance,
+            "conv_mask": conv_mask,
+            "cache": None,
+            **extra,
+        }
+        if k_in is not None:
+            attn_kwargs["key_hidden_states"] = k_in
+            attn_kwargs["value_hidden_states"] = v_in
+        return self.self_attn(**attn_kwargs)[0]
+
     if is_full:
-        if self.attention_input is None:
-            q_h = k_h = v_h = hidden_states
-        else:
-            q_h, k_h, v_h = self.attention_input(block_states, hidden_states)
+        q_h, k_h, v_h = (
+            (hidden_states, hidden_states, hidden_states)
+            if self.attention_input is None
+            else self.attention_input(block_states, hidden_states)
+        )
         if messages is not None:
             q_msg, k_msg, v_msg, mlp_msg = messages.unbind(-2)
             q_in = _apply_message_gate_rms_norm(self.q_message_gate, self.q_input_layernorm, q_h, q_msg, dtype)
@@ -531,87 +545,35 @@ def _run_fused_decoder_layer(self, args: tuple, kwargs: dict) -> torch.Tensor | 
             q_in = self.q_input_layernorm(q_h).to(dtype)
             k_in = self.k_input_layernorm(k_h).to(dtype)
             v_in = self.v_input_layernorm(v_h).to(dtype)
-        attn_out, _ = self.self_attn(
-            hidden_states=q_in,
-            key_hidden_states=k_in,
-            value_hidden_states=v_in,
-            attention_mask=attention_mask,
-            relative_distance=relative_distance,
-            conv_mask=conv_mask,
-            cache=None,
-            **extra,
-        )
+        attn_out = _call_attn(q_in, k_in, v_in)
+    elif messages is not None:
+        if self.attention_input is not None:
+            hidden_states = self.attention_input(block_states, hidden_states)[0]
+        q_msg, k_msg, v_msg, mlp_msg = messages.unbind(-2)
+        q_in = _apply_message_gate_rms_norm(self.q_message_gate, self.input_layernorm, hidden_states, q_msg, dtype)
+        k_in = _apply_message_gate_rms_norm(self.k_message_gate, self.input_layernorm, hidden_states, k_msg, dtype)
+        v_in = _apply_message_gate_rms_norm(self.v_message_gate, self.input_layernorm, hidden_states, v_msg, dtype)
+        attn_out = _call_attn(q_in, k_in, v_in)
     else:
-        if messages is not None:
+        attn_in = (
+            _try_block_residual_rms_norm(
+                self.attention_input, self.input_layernorm, block_states, hidden_states, dtype
+            )
+            if self.attention_input is not None
+            else None
+        )
+        if attn_in is not None:
+            attn_out = _call_attn(attn_in, attn_in, attn_in) if is_loop else _call_attn(attn_in)
+        else:
             if self.attention_input is not None:
                 hidden_states = self.attention_input(block_states, hidden_states)[0]
-            q_msg, k_msg, v_msg, mlp_msg = messages.unbind(-2)
-            q_in = _apply_message_gate_rms_norm(self.q_message_gate, self.input_layernorm, hidden_states, q_msg, dtype)
-            k_in = _apply_message_gate_rms_norm(self.k_message_gate, self.input_layernorm, hidden_states, k_msg, dtype)
-            v_in = _apply_message_gate_rms_norm(self.v_message_gate, self.input_layernorm, hidden_states, v_msg, dtype)
-            attn_out, _ = self.self_attn(
-                hidden_states=q_in,
-                key_hidden_states=k_in,
-                value_hidden_states=v_in,
-                attention_mask=attention_mask,
-                relative_distance=relative_distance,
-                conv_mask=conv_mask,
-                cache=None,
-                **extra,
+            attn_norm = self.input_layernorm(hidden_states)
+            # Keep three separate casts on the unfused loop path so fan-out grads accumulate in fp32.
+            attn_out = (
+                _call_attn(attn_norm.to(dtype), attn_norm.to(dtype), attn_norm.to(dtype))
+                if is_loop
+                else _call_attn(attn_norm.to(dtype))
             )
-        else:
-            attn_in = (
-                _try_block_residual_rms_norm(
-                    self.attention_input, self.input_layernorm, block_states, hidden_states, dtype
-                )
-                if self.attention_input is not None
-                else None
-            )
-            if attn_in is not None:
-                if is_loop:
-                    attn_out, _ = self.self_attn(
-                        hidden_states=attn_in,
-                        key_hidden_states=attn_in,
-                        value_hidden_states=attn_in,
-                        attention_mask=attention_mask,
-                        relative_distance=relative_distance,
-                        conv_mask=conv_mask,
-                        cache=None,
-                        **extra,
-                    )
-                else:
-                    attn_out, _ = self.self_attn(
-                        hidden_states=attn_in,
-                        attention_mask=attention_mask,
-                        relative_distance=relative_distance,
-                        conv_mask=conv_mask,
-                        cache=None,
-                        **extra,
-                    )
-            else:
-                if self.attention_input is not None:
-                    hidden_states = self.attention_input(block_states, hidden_states)[0]
-                attn_norm = self.input_layernorm(hidden_states)
-                if is_loop:
-                    attn_out, _ = self.self_attn(
-                        hidden_states=attn_norm.to(dtype),
-                        key_hidden_states=attn_norm.to(dtype),
-                        value_hidden_states=attn_norm.to(dtype),
-                        attention_mask=attention_mask,
-                        relative_distance=relative_distance,
-                        conv_mask=conv_mask,
-                        cache=None,
-                        **extra,
-                    )
-                else:
-                    attn_out, _ = self.self_attn(
-                        hidden_states=attn_norm.to(dtype),
-                        attention_mask=attention_mask,
-                        relative_distance=relative_distance,
-                        conv_mask=conv_mask,
-                        cache=None,
-                        **extra,
-                    )
 
     if self.is_block_boundary:
         residual = hidden_states = _apply_short_conv_residual(
@@ -918,7 +880,7 @@ def _loop_layer_call(upstream_call):
         unchecked = pass_idx is not None and pass_idx in getattr(self, "_halo_unchecked_passes", ())
         if len(args) >= 3 and isinstance(args[2], _DeferredMessages):
             dm = args[2]
-            if self.gradient_checkpointing and self.training and not unchecked:
+            if self.gradient_checkpointing and self.training and not unchecked and not _has_module_hooks(self):
 
                 def _run_deferred(hidden_states, block_states, prev_blocks, prev_hidden, *rest):
                     messages = _materialize_messages(dm, prev_blocks, prev_hidden)

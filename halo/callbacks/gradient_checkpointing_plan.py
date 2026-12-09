@@ -430,32 +430,50 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             1 for i in unchecked_idx if i < len(self.context.layer_is_moe) and self.context.layer_is_moe[i]
         )
         per_layer_on = auto_gc_per_layer_enabled()
+        is_looped_plan = len(self.context.layer_passes) == self.context.num_layers and any(
+            p > 1 for p in self.context.layer_passes
+        )
+        per_pass_state = None
+        if is_looped_plan:
+            if not (per_layer_on and auto_gc_per_pass_enabled()):
+                per_pass_state = "off"
+            elif len(world.pass_recompute_bytes) != sum(self.context.layer_passes):
+                per_pass_state = "fallback"
+            else:
+                per_pass_state = "on"
+        if unchecked_passes:
+            choice = "per_pass"
+            unchecked_count: int | None = len(unchecked_passes)
+            frac = f", per_pass unchecked={len(unchecked_passes)}/{sum(self.context.layer_passes)}"
+        elif unchecked_layers:
+            choice = "fractional"
+            unchecked_count = len(unchecked_layers)
+            frac = f", fractional unchecked={len(unchecked_layers)}/{self.context.num_layers}"
+        else:
+            choice = f"every_{every_n}"
+            unchecked_count = None
+            frac = ""
         report_backend(
             "gc_plan",
-            "per_pass" if unchecked_passes else ("fractional" if unchecked_layers else f"every_{every_n}"),
-            fractional="on" if (unchecked_layers or unchecked_passes) else "off",
+            choice,
+            fractional="on" if unchecked_count is not None else "off",
             per_layer="on" if per_layer_on else "off",
-            unchecked=len(unchecked_passes)
-            if unchecked_passes
-            else (len(unchecked_layers) if unchecked_layers else None),
+            per_pass=per_pass_state,
+            unchecked=unchecked_count,
             moe_layers=moe_total,
             moe_unchecked=moe_unchecked,
         )
         if is_global_main_process():
+            if per_pass_state == "fallback":
+                logger.warning(
+                    f"Per-pass GC probe recorded {len(world.pass_recompute_bytes)} pass deltas against "
+                    f"{sum(self.context.layer_passes)} expected passes; falling back to physical-layer GC planning."
+                )
             gib = 2**30
             floor = (
                 f", floored at every_n_layers={candidate_policies(self.context.num_layers)[self.floor_index]}"
                 if self.floor_index
                 else ""
-            )
-            frac = (
-                f", per_pass unchecked={len(unchecked_passes)}/{sum(self.context.layer_passes)}"
-                if unchecked_passes
-                else (
-                    f", fractional unchecked={len(unchecked_layers)}/{self.context.num_layers}"
-                    if unchecked_layers
-                    else ""
-                )
             )
             by_type_counts = Counter(
                 str(getattr(layers[i], "block_type", None))
