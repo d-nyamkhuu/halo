@@ -1122,6 +1122,25 @@ def block_residual_readout(
     return _BlockResidualReadout.apply(block_states, partial_block_states, queries, float(eps))
 
 
+_MAX_FUSED_NORM_HIDDEN = 4096
+
+
+def supports_block_residual_rms_norm(
+    block_states: torch.Tensor, partial_block_states: torch.Tensor, query: torch.Tensor, norm_weight: torch.Tensor
+) -> bool:
+    """Whether the fused Q=1 BlockResidual + frozen RMSNorm Triton kernel serves these inputs."""
+    hidden = partial_block_states.shape[-1]
+    return (
+        block_residual_fused_norm_enabled()
+        and partial_block_states.is_cuda
+        and norm_weight.is_cuda
+        and not norm_weight.requires_grad
+        and query.numel() == hidden
+        and block_states.shape[-2] + 1 <= _MAX_STATES
+        and hidden <= _MAX_FUSED_NORM_HIDDEN
+    )
+
+
 def block_residual_readout_rms_norm(
     block_states: torch.Tensor,
     partial_block_states: torch.Tensor,
@@ -1133,23 +1152,9 @@ def block_residual_readout_rms_norm(
     out_dtype: torch.dtype,
 ) -> torch.Tensor:
     """Fused Q=1 BlockResidual readout + weighted RMSNorm + cast without materializing the fp32 intermediate."""
-    hidden = partial_block_states.shape[-1]
-    num_states = block_states.shape[-2] + 1
-    if (
-        block_residual_fused_norm_enabled()
-        and partial_block_states.is_cuda
-        and norm_weight.is_cuda
-        and not norm_weight.requires_grad
-        and query.numel() == hidden
-        and num_states <= _MAX_STATES
-        and hidden <= 4096
-    ):
-        return _BlockResidualReadoutRMSNorm.apply(
-            block_states, partial_block_states, query, norm_weight, float(br_eps), float(norm_eps), out_dtype
-        )
-    y = block_residual_readout(block_states, partial_block_states, query, eps=br_eps)[..., 0, :]
-    yf = y.float()
-    return (yf * torch.rsqrt(yf.square().mean(-1, keepdim=True) + norm_eps) * norm_weight.float()).to(out_dtype)
+    return _BlockResidualReadoutRMSNorm.apply(
+        block_states, partial_block_states, query, norm_weight, float(br_eps), float(norm_eps), out_dtype
+    )
 
 
 def warm_block_residual_kernels(
@@ -1182,7 +1187,7 @@ def warm_block_residual_kernels(
                         out = block_residual_readout(blocks, partial, queries, eps=1e-6)
                         inputs = (blocks, partial, queries) if train_q else (blocks, partial)
                         torch.autograd.grad(out.sum(), inputs)
-                        if fuse_norm and num_queries == 1 and hidden_size <= 4096:
+                        if fuse_norm and num_queries == 1 and hidden_size <= _MAX_FUSED_NORM_HIDDEN:
                             nw = torch.ones((hidden_size,), device=device, dtype=b_dtype)
                             out_n = block_residual_readout_rms_norm(
                                 blocks, partial, queries, nw, br_eps=1e-6, norm_eps=1e-6, out_dtype=b_dtype
