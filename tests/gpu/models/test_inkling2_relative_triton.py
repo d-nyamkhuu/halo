@@ -15,6 +15,8 @@ import torch
 import torch.nn.functional as F
 
 from halo.kernels.inkling2_relative_attention import (
+    _launch_build_bias_ring,
+    _ring_extent,
     inkling2_relative_attention_factored,
     warm_inkling2_relative_triton_kernels,
 )
@@ -303,6 +305,75 @@ def check_dispatch_kill_switch_and_warmup() -> None:
     assert worst_grad < 3e-2, f"triton vs flex grad rel_err {worst_grad:.3e}"
 
 
+def check_bias_ring_direct_parity() -> None:
+    """Direct gather-free bias-ring helpers (``HALO_INKLING2_BIAS_RING_DIRECT=1``) match legacy ``tl.gather`` (=0)
+    on both aligned (``extent=1024``) and unaligned (``extent=100``) packed/padded sequences, fwd and bwd."""
+    for case_idx, (B, H, KV_H, D, rank, extent, docs, pad_left) in enumerate(
+        (
+            (2, 24, 8, 128, 16, 1024, (640, 640), 17),
+            (2, 12, 4, 128, 16, 100, (73, 119), 11),
+        )
+    ):
+        torch.manual_seed(41 + case_idx)
+        L = sum(docs)
+        e_ring = _ring_extent(extent)
+        position_ids = torch.cat([torch.arange(n, device=DEV) for n in docs]).unsqueeze(0).expand(B, -1).contiguous()
+        padding_mask = torch.ones((B, L), dtype=torch.long, device=DEV)
+        padding_mask[0, :pad_left] = 0
+        padding_mask[1, :] = 0
+        first, valid = _triton_bounds(position_ids, padding_mask, extent, B, L)
+
+        rs_src = torch.randn((B, L, H, rank), device=DEV, dtype=torch.bfloat16) * 0.25
+        rp_src = torch.randn((rank, extent), device=DEV, dtype=torch.bfloat16) * 0.25
+        ring_direct = torch.full((B * H, L, e_ring), float("nan"), device=DEV, dtype=torch.bfloat16)
+        ring_gather = torch.full((B * H, L, e_ring), float("nan"), device=DEV, dtype=torch.bfloat16)
+        with _env_var("HALO_INKLING2_BIAS_RING_DIRECT", "1"):
+            _launch_build_bias_ring(rs_src, rp_src, ring_direct, B, H, L, extent, e_ring)
+        with _env_var("HALO_INKLING2_BIAS_RING_DIRECT", "0"):
+            _launch_build_bias_ring(rs_src, rp_src, ring_gather, B, H, L, extent, e_ring)
+
+        m_idx = torch.arange(L, device=DEV)[:, None]
+        d_idx = torch.arange(extent, device=DEV)[None, :]
+        valid_md = (m_idx - d_idx) >= 0
+        c_idx = ((m_idx - d_idx) % e_ring).clamp(min=0)
+        got_vals = ring_direct[:, m_idx.expand(L, extent), c_idx]
+        ref_vals = ring_gather[:, m_idx.expand(L, extent), c_idx]
+        ring_diff = (got_vals[:, valid_md].float() - ref_vals[:, valid_md].float()).abs().max().item()
+        assert ring_diff == 0.0, f"case {case_idx} bias_ring max_abs_diff={ring_diff:.3e}"
+
+        q_src = torch.randn((B, H, L, D), device=DEV, dtype=torch.bfloat16) * 0.25
+        k_src = torch.randn((B, KV_H, L, D), device=DEV, dtype=torch.bfloat16) * 0.25
+        v_src = torch.randn((B, KV_H, L, D), device=DEV, dtype=torch.bfloat16) * 0.25
+        sink_src = torch.randn((B, H, L, 1), device=DEV, dtype=torch.bfloat16) * 0.5
+        cotangent = torch.randn((B, L, H, D), device=DEV, dtype=torch.bfloat16)
+
+        outs, grads = {}, {}
+        for flag in ("1", "0"):
+            q, k, v, rs, rp, s = (
+                t.detach().clone().requires_grad_(True) for t in (q_src, k_src, v_src, rs_src, rp_src, sink_src)
+            )
+            with _env_var("HALO_INKLING2_TRITON_ATTN_TMA", "1"), _env_var("HALO_INKLING2_BIAS_RING_DIRECT", flag):
+                out = inkling2_relative_attention_factored(
+                    q, k, v, rs, rp, s, first, valid, scaling=D**-0.5, sliding_window=extent
+                )
+                out.backward(cotangent)
+            outs[flag] = out.detach()
+            grads[flag] = {"q": q.grad, "k": k.grad, "v": v.grad, "rs": rs.grad, "rp": rp.grad, "s": s.grad}
+
+        out_diff = _max_abs(outs["1"], outs["0"])
+        grad_rels = {k: _rel_err(grads["1"][k], grads["0"][k]) for k in grads["0"]}
+        worst = max(grad_rels, key=grad_rels.get)
+        log(
+            f"  bias_ring_direct case={case_idx} (L={L}, extent={extent}): "
+            f"ring_diff={ring_diff:.1e}, out_diff={out_diff:.1e}, worst grad {worst}={grad_rels[worst]:.3e}"
+        )
+        assert out_diff == 0.0, f"case {case_idx} attn out max_abs={out_diff:.3e}"
+        for key in ("q", "k", "v", "s"):
+            assert _max_abs(grads["1"][key], grads["0"][key]) == 0.0, f"case {case_idx} grad {key} mismatch"
+        assert grad_rels["rs"] < 1e-2, f"case {case_idx} d_rel_states rel_err={grad_rels['rs']:.3e}"
+        assert grad_rels["rp"] < 1e-2, f"case {case_idx} d_rel_proj rel_err={grad_rels['rp']:.3e}"
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_relative_triton", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -332,6 +403,11 @@ def run(ctx) -> dict:
         checks,
         "dispatch_kill_switch_and_warmup",
         check_dispatch_kill_switch_and_warmup,
+    )
+    record_check(
+        checks,
+        "bias_ring_direct_parity",
+        check_bias_ring_direct_parity,
     )
     return {"checks": checks}
 

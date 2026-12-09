@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from halo.distributed.rank_uniform_env import rank_uniform_settings
 from halo.kernels import inkling2_relative_attention as rel_attn
 from halo.kernels.inkling2_relative_attention import inkling2_triton_attn_enabled, supports_inkling2_relative_triton
 
@@ -69,11 +70,19 @@ def test_split_dkv_budget_scales_with_vram():
 
 def test_tma_tiles_and_kill_switch(monkeypatch):
     monkeypatch.delenv("HALO_INKLING2_TRITON_ATTN_TMA", raising=False)
+    monkeypatch.delenv("HALO_INKLING2_BIAS_RING_DIRECT", raising=False)
     assert rel_attn.inkling2_triton_attn_tma_enabled() is True
+    assert rel_attn.inkling2_bias_ring_direct_enabled() is True
+    assert rank_uniform_settings()["HALO_INKLING2_BIAS_RING_DIRECT"] is True
     monkeypatch.setenv("HALO_INKLING2_TRITON_ATTN_TMA", "0")
+    monkeypatch.setenv("HALO_INKLING2_BIAS_RING_DIRECT", "0")
     assert rel_attn.inkling2_triton_attn_tma_enabled() is False
+    assert rel_attn.inkling2_bias_ring_direct_enabled() is False
+    assert rank_uniform_settings()["HALO_INKLING2_BIAS_RING_DIRECT"] is False
     monkeypatch.setenv("HALO_INKLING2_TRITON_ATTN_TMA", "1")
+    monkeypatch.setenv("HALO_INKLING2_BIAS_RING_DIRECT", "1")
     assert rel_attn.inkling2_triton_attn_tma_enabled() is True
+    assert rel_attn.inkling2_bias_ring_direct_enabled() is True
 
     assert rel_attn._ring_extent(1) == 128
     assert rel_attn._ring_extent(64) == 128

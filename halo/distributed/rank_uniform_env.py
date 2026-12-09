@@ -23,6 +23,7 @@ from halo.kernels.block_residual_readout import block_residual_split_h_enabled
 from halo.kernels.fused_router import fused_router_enabled
 from halo.kernels.gradient_norm import fused_grad_norm_enabled
 from halo.kernels.inkling2_relative_attention import (
+    inkling2_bias_ring_direct_enabled,
     inkling2_triton_attn_enabled,
     inkling2_triton_attn_tma_enabled,
 )
@@ -93,6 +94,7 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_INKLING2_TRITON_ATTN": inkling2_triton_attn_enabled(),
         "HALO_INKLING2_FUSED_LAYER": inkling2_fused_layer_enabled(),
         "HALO_INKLING2_TRITON_ATTN_TMA": inkling2_triton_attn_tma_enabled(),
+        "HALO_INKLING2_BIAS_RING_DIRECT": inkling2_bias_ring_direct_enabled(),
         "HALO_INKLING2_CUDA_GRAPHS": inkling2_cuda_graphs_enabled(),
         "HALO_BLOCK_RESIDUAL_SPLIT_H": block_residual_split_h_enabled(),
         "HALO_EP_CAPACITY_DEDUP": EP_CAPACITY_DEDUP,
