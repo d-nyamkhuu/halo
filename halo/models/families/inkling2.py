@@ -151,13 +151,13 @@ def _can_fuse_rms_norm(norm: nn.Module) -> bool:
     )
 
 
-def _apply_block_residual_rms_norm(
+def _try_block_residual_rms_norm(
     br_mod: nn.Module,
     norm: nn.Module,
     block_states: torch.Tensor,
     hidden_states: torch.Tensor,
     out_dtype: torch.dtype,
-) -> torch.Tensor:
+) -> torch.Tensor | None:
     if (
         block_residual_fused_norm_enabled()
         and hidden_states.is_cuda
@@ -176,7 +176,7 @@ def _apply_block_residual_rms_norm(
             norm_eps=norm.variance_epsilon,
             out_dtype=out_dtype,
         )
-    return norm(br_mod(block_states, hidden_states)[0]).to(out_dtype)
+    return None
 
 
 def _apply_message_gate_rms_norm(
@@ -794,32 +794,58 @@ def _run_fused_decoder_layer(self, args: tuple, kwargs: dict) -> torch.Tensor | 
                 **extra,
             )
         else:
-            if self.attention_input is not None:
-                attn_in = _apply_block_residual_rms_norm(
+            attn_in = (
+                _try_block_residual_rms_norm(
                     self.attention_input, self.input_layernorm, block_states, hidden_states, dtype
                 )
+                if self.attention_input is not None
+                else None
+            )
+            if attn_in is not None:
+                if is_loop:
+                    attn_out, _ = self.self_attn(
+                        hidden_states=attn_in,
+                        key_hidden_states=attn_in,
+                        value_hidden_states=attn_in,
+                        attention_mask=attention_mask,
+                        relative_distance=relative_distance,
+                        conv_mask=conv_mask,
+                        cache=None,
+                        **extra,
+                    )
+                else:
+                    attn_out, _ = self.self_attn(
+                        hidden_states=attn_in,
+                        attention_mask=attention_mask,
+                        relative_distance=relative_distance,
+                        conv_mask=conv_mask,
+                        cache=None,
+                        **extra,
+                    )
             else:
-                attn_in = self.input_layernorm(hidden_states).to(dtype)
-            if is_loop:
-                attn_out, _ = self.self_attn(
-                    hidden_states=attn_in,
-                    key_hidden_states=attn_in,
-                    value_hidden_states=attn_in,
-                    attention_mask=attention_mask,
-                    relative_distance=relative_distance,
-                    conv_mask=conv_mask,
-                    cache=None,
-                    **extra,
-                )
-            else:
-                attn_out, _ = self.self_attn(
-                    hidden_states=attn_in,
-                    attention_mask=attention_mask,
-                    relative_distance=relative_distance,
-                    conv_mask=conv_mask,
-                    cache=None,
-                    **extra,
-                )
+                if self.attention_input is not None:
+                    hidden_states = self.attention_input(block_states, hidden_states)[0]
+                attn_norm = self.input_layernorm(hidden_states)
+                if is_loop:
+                    attn_out, _ = self.self_attn(
+                        hidden_states=attn_norm.to(dtype),
+                        key_hidden_states=attn_norm.to(dtype),
+                        value_hidden_states=attn_norm.to(dtype),
+                        attention_mask=attention_mask,
+                        relative_distance=relative_distance,
+                        conv_mask=conv_mask,
+                        cache=None,
+                        **extra,
+                    )
+                else:
+                    attn_out, _ = self.self_attn(
+                        hidden_states=attn_norm.to(dtype),
+                        attention_mask=attention_mask,
+                        relative_distance=relative_distance,
+                        conv_mask=conv_mask,
+                        cache=None,
+                        **extra,
+                    )
 
     if self.is_block_boundary:
         residual = hidden_states = _apply_short_conv_residual(
@@ -847,9 +873,12 @@ def _run_fused_decoder_layer(self, args: tuple, kwargs: dict) -> torch.Tensor | 
             self.mlp_message_gate, self.post_attention_layernorm, hidden_states, mlp_msg, dtype
         )
     else:
-        mlp_in = _apply_block_residual_rms_norm(
+        mlp_in = _try_block_residual_rms_norm(
             self.mlp_input, self.post_attention_layernorm, block_states, hidden_states, dtype
         )
+        if mlp_in is None:
+            hidden_states = self.mlp_input(block_states, hidden_states)[0]
+            mlp_in = self.post_attention_layernorm(hidden_states).to(dtype)
     hidden_states = self.mlp(mlp_in)
     return _apply_short_conv_residual(
         self.post_mlp_convolution,
