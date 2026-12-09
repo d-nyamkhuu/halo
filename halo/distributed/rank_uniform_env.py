@@ -20,6 +20,7 @@ from halo.distributed.grad_reduce import GRAD_BUCKET_MB
 from halo.env import env_flag, fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
 from halo.kernels import fp32_matmul, moe_permute, quack_gated_epilogue, quack_grouped_mm
 from halo.kernels.block_residual_readout import block_residual_split_h_enabled
+from halo.kernels.fused_glu import softcap_fast_tanh_enabled, softcap_inv_mul_enabled
 from halo.kernels.fused_router import fused_router_enabled
 from halo.kernels.gradient_norm import fused_grad_norm_enabled
 from halo.kernels.inkling2_relative_attention import (
@@ -97,6 +98,8 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_INKLING2_BIAS_RING_DIRECT": inkling2_bias_ring_direct_enabled(),
         "HALO_INKLING2_CUDA_GRAPHS": inkling2_cuda_graphs_enabled(),
         "HALO_BLOCK_RESIDUAL_SPLIT_H": block_residual_split_h_enabled(),
+        "HALO_SOFTCAP_INV_MUL": softcap_inv_mul_enabled(),
+        "HALO_SOFTCAP_FAST_TANH": softcap_fast_tanh_enabled(),
         "HALO_EP_CAPACITY_DEDUP": EP_CAPACITY_DEDUP,
         "HALO_DEEPEP_GPU_TIMEOUT_SECONDS": DEEPEP_GPU_TIMEOUT_S,
         "HALO_DEEPEP_NUM_SMS": DEEPEP_NUM_SMS,
