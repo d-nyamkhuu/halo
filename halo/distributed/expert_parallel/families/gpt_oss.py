@@ -186,6 +186,47 @@ class EPGptOssMoELayer(EPMoELayerBase):
         result = self._dispatch_compute_combine(flat, experts, weights, input_dtype)
         return result.view(B, S, H), logits.to(input_dtype)
 
+    def _scoped_graph_router(self) -> nn.Module | None:
+        """Return ``self.router`` when this EP MoE layer's pre-dispatch routing can join the layer's CUDA graph."""
+        if (
+            getattr(self, BALANCING_BIASES_ATTR, None) is not None
+            or self._forced_topk_indices is not None
+            or self._capture_routing
+            or self.expert_tp_size != 1
+            or self._forward_pre_hooks
+            or self._backward_pre_hooks
+            or self._backward_hooks
+            or any(
+                (getattr(h, "__module__", "") or "") != "halo.models.moe.router_aux_gradient"
+                for h in self._forward_hooks.values()
+            )
+        ):
+            return None
+        return self.router
+
+    def _route_for_scoped_graph(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Pure sync-free routing math captured inside the decoder layer's CUDA graph."""
+        flat = hidden_states.view(-1, hidden_states.shape[-1])
+        with torch.amp.autocast("cuda", enabled=False):
+            router_input = self._router_input(flat)
+            logits, weights, experts = self.router.forward(router_input)
+        return logits, weights.float(), experts.long()
+
+    def _finish_from_scoped_graph(
+        self,
+        hidden_states: torch.Tensor,
+        logits: torch.Tensor,
+        weights: torch.Tensor,
+        experts: torch.Tensor,
+    ) -> torch.Tensor:
+        """Fire router output-recording hooks outside the graph, then run eager DeepEP dispatch/experts/combine."""
+        if self.router._forward_hooks:
+            router_out = (logits, weights, experts)
+            for hook in self.router._forward_hooks.values():
+                hook(self.router, (hidden_states,), router_out)
+        flat = hidden_states.view(-1, hidden_states.shape[-1])
+        return self._dispatch_compute_combine(flat, experts, weights, hidden_states.dtype).view_as(hidden_states)
+
     def _expert_forward(self, idx: int, x: torch.Tensor) -> torch.Tensor:
         """One local expert from this rank's layout: ETP keeps gate/up de-interleaved, every other mode interleaved."""
         if self.expert_tp_size > 1:

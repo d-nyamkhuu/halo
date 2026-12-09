@@ -33,6 +33,7 @@ from halo.models.gradient_checkpointing_plan import (
     auto_gc_per_layer_enabled,
     auto_gc_plan_enabled,
 )
+from halo.models.scoped_cudagraph import scoped_cuda_graphs_enabled
 from halo.optimizers import adamw_bf16
 from halo.runtime.consensus import reject_divergent_settings
 from halo.runtime.cuda_connections import auto_cuda_max_connections_enabled
@@ -91,6 +92,7 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_AUTO_CUDA_MAX_CONNECTIONS": auto_cuda_max_connections_enabled(),
         "HALO_GPTOSS_PACKED_GATE_UP": gptoss_packed_gate_up_enabled(),
         "HALO_RESIDUAL_RMS_NORM": residual_rms_norm_enabled(),
+        "HALO_SCOPED_CUDA_GRAPHS": scoped_cuda_graphs_enabled(),
         "HALO_EP_CAPACITY_DEDUP": EP_CAPACITY_DEDUP,
         "HALO_DEEPEP_GPU_TIMEOUT_SECONDS": DEEPEP_GPU_TIMEOUT_S,
         "HALO_DEEPEP_NUM_SMS": DEEPEP_NUM_SMS,

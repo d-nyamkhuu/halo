@@ -48,6 +48,8 @@ _FA4_CLC_ENV = "FA_CLC"
 _FA4_VARLEN_SOFTCAP_ATTR = "_halo_fa4_varlen_softcap_refusal"
 # On the padding mask, as ``(version, set)``.
 _UNPAD_MEMO_ATTR = "_halo_unpad_data"
+# On ``position_ids``, as ``(version, batch_size, bool)``.
+_PACKED_MEMO_ATTR = "_halo_is_packed_memo"
 CUDNN_SDPA_HOPPER_ISSUE = "pytorch/pytorch#196678"
 # The cuDNN whose SM90 SDPA backward is fixed, as ``torch.backends.cudnn.version()`` spells 9.26.0.
 CUDNN_SDPA_HOPPER_FIXED_VERSION = 92600
@@ -106,6 +108,37 @@ def patch_transformers_flash_unpad_memo() -> None:
 
     memoized._halo_unpad_memo = True
     flash_utils._get_unpad_data = memoized
+
+
+def is_position_ids_packed(position_ids: torch.Tensor | None, batch_size: int) -> bool:
+    """Memoized packed-sequence check on ``position_ids`` (one host sync per tensor version, not per layer)."""
+    if position_ids is None or batch_size != 1 or position_ids.shape[-1] == 1:
+        return False
+    orig = getattr(flash_utils._is_packed_sequence, "_halo_orig_packed", flash_utils._is_packed_sequence)
+    if position_ids.is_inference():
+        return bool(orig(position_ids, batch_size))
+    key = (position_ids._version, batch_size)
+    memo = getattr(position_ids, _PACKED_MEMO_ATTR, None)
+    if memo is None or memo[0] != key:
+        memo = (key, bool(orig(position_ids, batch_size)))
+        setattr(position_ids, _PACKED_MEMO_ATTR, memo)
+    return memo[1]
+
+
+def patch_transformers_flash_packed_memo() -> None:
+    """Memoize ``_is_packed_sequence`` on ``position_ids`` so FlashAttention syncs once per forward, not per layer."""
+    fn = flash_utils._is_packed_sequence
+    if getattr(fn, "_halo_packed_memo", False):
+        return
+
+    @torch.compiler.disable
+    @functools.wraps(fn)
+    def memoized(position_ids, batch_size):
+        return is_position_ids_packed(position_ids, batch_size)
+
+    memoized._halo_packed_memo = True
+    memoized._halo_orig_packed = fn
+    flash_utils._is_packed_sequence = memoized
 
 
 def _with_varlen_softcap_refusal(fn, varlen: bool):
