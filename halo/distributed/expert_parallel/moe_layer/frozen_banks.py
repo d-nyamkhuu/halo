@@ -79,7 +79,9 @@ class EPFrozenBankMixin:
     ) -> torch.Tensor:
         if not self.has_frozen_banks:
             return super()._expert_base_proj(x, weight_attr, offs, out_dtype)
-        return frozen_bank_grouped_mm(x.to(out_dtype), self.build_frozen_bank(weight_attr), offs=offs)
+        return frozen_bank_grouped_mm(
+            x.to(out_dtype), self.build_frozen_bank(weight_attr), offs=offs, ep_size=getattr(self, "ep_size", 1)
+        )
 
     def _expert_base_proj_single(self, idx: int, x: torch.Tensor, weight_attr: str) -> torch.Tensor:
         if not self.has_frozen_banks:

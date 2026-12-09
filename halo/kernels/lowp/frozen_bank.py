@@ -7,6 +7,7 @@ weight no gradient: a bank is the frozen base under LoRA."""
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -16,13 +17,19 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.autograd import Function
 
-from halo.kernels.grouped_mm import grouped_mm_grads
-from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
+from halo.kernels.grouped_mm import dispatch_grouped_mm, grouped_mm_grads
+from halo.kernels.lowp.dequant_triton import (
+    FUSED_DEQUANT_BLOCK,
+    dequantize_bank_triton,
+    frozen_bank_fast_enabled,
+    supports_fused_dequant,
+)
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
 from halo.kernels.lowp.spec import QuantFormat
 from halo.log import warn_once
 
 logger = logging.getLogger(__name__)
+_recompute_bank_cache = threading.local()
 
 if TYPE_CHECKING:
     from halo.models.moe.family_specs import FrozenExpertSlot
@@ -80,15 +87,18 @@ class FrozenExpertBank:
     def in_features(self) -> int:
         return self.data.shape[2] * (2 if self.quant_format == "nvfp4" else 1)
 
-    def dequantize_linear(self, start: int = 0, end: int | None = None) -> torch.Tensor:
+    def dequantize_linear(
+        self, start: int = 0, end: int | None = None, *, offs: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """Experts ``[start, end)`` as bf16 ``[E, N, K]``."""
         end = self.num_experts if end is None else end
         # One fused kernel on CUDA, bit-identical to the eager path below.
         if supports_fused_dequant(self.data, self.in_features):
             with torch.profiler.record_function(f"frozen_bank.dequantize_fused[{self.quant_format}]"):
                 global_scale = None if self.global_scale is None else self.global_scale[start:end]
+                use_offs = offs if (start == 0 and end == self.num_experts) else None
                 return dequantize_bank_triton(
-                    self.data[start:end], self.scales[start:end], global_scale, self.quant_format
+                    self.data[start:end], self.scales[start:end], global_scale, self.quant_format, offs=use_offs
                 )
         if self.data.is_cuda:
             warn_once(
@@ -160,22 +170,96 @@ def build_frozen_banks(
     return banks
 
 
+def _recompute_cache_key(bank: FrozenExpertBank) -> tuple[int, tuple[int, ...]]:
+    return (bank.data.data_ptr(), tuple(bank.data.shape))
+
+
+_RECOMPUTE_RESERVE_BYTES = 2 << 30
+
+
+def _can_stash_recompute_weight(weight_nk: torch.Tensor) -> bool:
+    """Keep recompute reuse from tipping a max-batch point into OOM."""
+    if not weight_nk.is_cuda:
+        return True
+    dev = weight_nk.device
+    total = torch.cuda.get_device_properties(dev).total_memory
+    return (total - torch.cuda.memory_allocated(dev)) >= weight_nk.nbytes + _RECOMPUTE_RESERVE_BYTES
+
+
+def _stash_recompute_weight(task_id: int, bank: FrozenExpertBank, weight_nk: torch.Tensor) -> None:
+    if not _can_stash_recompute_weight(weight_nk):
+        return
+    if getattr(_recompute_bank_cache, "task_id", None) != task_id:
+        _recompute_bank_cache.task_id = task_id
+        _recompute_bank_cache.entries = {}
+    _recompute_bank_cache.entries.setdefault(_recompute_cache_key(bank), []).append(weight_nk)
+
+
+def _pop_recompute_weight(task_id: int, bank: FrozenExpertBank) -> torch.Tensor | None:
+    if getattr(_recompute_bank_cache, "task_id", None) != task_id:
+        return None
+    entries = getattr(_recompute_bank_cache, "entries", None)
+    if not entries:
+        return None
+    key = _recompute_cache_key(bank)
+    stack = entries.get(key)
+    if not stack:
+        return None
+    tensor = stack.pop()
+    if not stack:
+        entries.pop(key, None)
+    return tensor
+
+
 class _FrozenBankGroupedMM(Function):
     @staticmethod
-    def forward(ctx, mat_a: torch.Tensor, offs: torch.Tensor | None, bank: FrozenExpertBank) -> torch.Tensor:
+    def forward(
+        ctx, mat_a: torch.Tensor, offs: torch.Tensor | None, bank: FrozenExpertBank, ep_size: int
+    ) -> torch.Tensor:
         offs = None if offs is None else offs.to(torch.int32)
+        fast = frozen_bank_fast_enabled()
         ctx.bank = bank
+        ctx.ep_size = ep_size
+        ctx.fast = fast
+        weight_nk = bank.dequantize_linear(offs=offs if fast else None).to(mat_a.dtype)
+        # During activation-checkpoint recompute (inside a backward graph task), stash the active layer's
+        # dequantized bank in TLS so its immediate backward reuses it (3x -> 2x dequants) without changing
+        # ctx.save_for_backward metadata between forward and non-reentrant checkpoint recompute.
+        task_id = torch._C._current_graph_task_id()
+        if fast and task_id != -1 and ctx.needs_input_grad[0]:
+            _stash_recompute_weight(task_id, bank, weight_nk)
         ctx.save_for_backward(offs)
-        return F.grouped_mm(mat_a, bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2), offs=offs)
+        weight_kn = weight_nk.transpose(1, 2)
+        if fast:
+            return dispatch_grouped_mm(mat_a, weight_kn, offs, ep_size=ep_size)
+        return F.grouped_mm(mat_a, weight_kn, offs=offs)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         (offs,) = ctx.saved_tensors
-        weight = ctx.bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
-        grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs, needs_a=ctx.needs_input_grad[0], needs_b=False)
-        return grad_a, None, None
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None
+        task_id = torch._C._current_graph_task_id()
+        reused = _pop_recompute_weight(task_id, ctx.bank) if ctx.fast else None
+        weight_nk = (
+            reused.to(grad_output.dtype)
+            if reused is not None
+            else ctx.bank.dequantize_linear(offs=offs if ctx.fast else None).to(grad_output.dtype)
+        )
+        grad_a, _ = grouped_mm_grads(
+            None,
+            weight_nk.transpose(1, 2),
+            grad_output,
+            offs,
+            needs_a=True,
+            needs_b=False,
+            ep_size=ctx.ep_size,
+        )
+        return grad_a, None, None, None
 
 
-def frozen_bank_grouped_mm(mat_a: torch.Tensor, bank: FrozenExpertBank, *, offs: torch.Tensor | None) -> torch.Tensor:
+def frozen_bank_grouped_mm(
+    mat_a: torch.Tensor, bank: FrozenExpertBank, *, offs: torch.Tensor | None, ep_size: int = 1
+) -> torch.Tensor:
     """``[total_tokens, K]`` activations stacked by expert times the bank's ``[E, K, N]`` weights."""
-    return _FrozenBankGroupedMM.apply(mat_a, offs, bank)
+    return _FrozenBankGroupedMM.apply(mat_a, offs, bank, ep_size)

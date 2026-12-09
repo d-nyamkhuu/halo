@@ -28,6 +28,7 @@ from halo.kernels.inkling2_relative_attention import (
     inkling2_triton_attn_enabled,
     inkling2_triton_attn_tma_enabled,
 )
+from halo.kernels.lowp.dequant_triton import frozen_bank_fast_enabled
 from halo.kernels.message_gate import (
     inkling2_fused_layer_enabled,
     message_gate_fast_tanh_enabled,
@@ -112,6 +113,7 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_MESSAGE_GATE_FAST_TANH": message_gate_fast_tanh_enabled(),
         "HALO_SOFTCAP_INV_MUL": softcap_inv_mul_enabled(),
         "HALO_SOFTCAP_FAST_TANH": softcap_fast_tanh_enabled(),
+        "HALO_FROZEN_BANK_FAST": frozen_bank_fast_enabled(),
         "HALO_EP_CAPACITY_DEDUP": EP_CAPACITY_DEDUP,
         "HALO_DEEPEP_GPU_TIMEOUT_SECONDS": DEEPEP_GPU_TIMEOUT_S,
         "HALO_DEEPEP_NUM_SMS": DEEPEP_NUM_SMS,

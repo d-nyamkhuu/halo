@@ -6,13 +6,19 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBankMixin
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.env import env_pinned
 from halo.kernels.fp32_matmul import linear_fp32
 from halo.kernels.fused_glu import GluCombine, verify_glu_combine
-from halo.kernels.lowp.mxfp8_grouped_mm import expected_rows_per_expert
+from halo.kernels.lowp.dequant_triton import frozen_bank_fast_enabled
+from halo.kernels.lowp.mxfp8_grouped_mm import (
+    can_run_quack_mxfp8_device,
+    expected_rows_per_expert,
+    quant_mxfp8_weight_fwd,
+)
 from halo.kernels.lowp.mxfp8_inkling import (
     can_run_inkling_mxfp8_launch,
     pack_frozen_fp8_weight,
@@ -27,6 +33,16 @@ from halo.kernels.quack_gated_epilogue import (
 )
 from halo.kernels.quack_grouped_mm import needs_sm90_dynamic_warmup
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
+
+
+def _swizzle_mxfp8_bank_scales(scales: torch.Tensor) -> torch.Tensor:
+    """Swizzle release MXFP8 scales ``[E, N, K//32]`` into QuACK's blocked ``[E, rn, rk, 32, 4, 4]`` e8m0 layout."""
+    e_dim, n_dim, kb = scales.shape
+    rn, rk = (n_dim + 127) // 128, (kb + 3) // 4
+    s = scales.view(torch.uint8)
+    if rn * 128 != n_dim or rk * 4 != kb:
+        s = F.pad(s, (0, rk * 4 - kb, 0, rn * 128 - n_dim))
+    return s.view(e_dim, rn, 4, 32, rk, 4).permute(0, 1, 4, 3, 2, 5).contiguous().view(torch.float8_e8m0fnu)
 
 
 class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
@@ -150,6 +166,45 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
             sorted_tokens, self.gate_up_proj, self.down_proj, offs, ep_size=self.ep_size
         )
 
+    def _ensure_native_mxfp8_frozen_banks(self) -> tuple | None:
+        """Lazily pack Small's native MXFP8 frozen banks (layers 40-47) for direct QuACK MXFP8 FFN with zero fwd dequant."""
+        cached = getattr(self, "_native_mxfp8_banks", None)
+        if cached is not None:
+            return None if cached is False else cached
+        gu_bank = self.build_frozen_bank("gate_up_proj")
+        dn_bank = self.build_frozen_bank("down_proj")
+        if (
+            not gu_bank.data.is_cuda
+            or dn_bank.in_features % 128 != 0
+            or dn_bank.out_features % 32 != 0
+            or not can_run_quack_mxfp8_device(
+                gu_bank.data.device, k_dim=gu_bank.in_features, n_dim=gu_bank.out_features, frozen_weight=True
+            )
+            or not can_run_quack_mxfp8_device(
+                dn_bank.data.device, k_dim=dn_bank.in_features, n_dim=dn_bank.out_features, frozen_weight=True
+            )
+        ):
+            self._native_mxfp8_banks = False
+            return None
+        # Check free VRAM before caching dgrad MXFP8 weights (dequant peak + 2 dgrad buffers).
+        dg_bytes = gu_bank.data.numel() + dn_bank.data.numel()
+        temp_bytes = max(gu_bank.data.numel(), dn_bank.data.numel()) * 2
+        free_bytes, _ = torch.cuda.mem_get_info(gu_bank.data.device)
+        if free_bytes < dg_bytes + temp_bytes + 2 * (1024**3):
+            self._native_mxfp8_banks = False
+            return None
+        with torch.no_grad():
+            wgu_f = (gu_bank.data.contiguous(), _swizzle_mxfp8_bank_scales(gu_bank.scales))
+            w_gu_bf16 = gu_bank.dequantize_linear().transpose(1, 2)
+            _, wgu_dg = quant_mxfp8_weight_fwd(w_gu_bf16, emit_dgrad=True)
+            del w_gu_bf16
+            wdn_f = (dn_bank.data.contiguous(), _swizzle_mxfp8_bank_scales(dn_bank.scales))
+            w_dn_bf16 = dn_bank.dequantize_linear().transpose(1, 2)
+            _, wdn_dg = quant_mxfp8_weight_fwd(w_dn_bf16, emit_dgrad=True)
+            del w_dn_bf16
+            self._native_mxfp8_banks = (wgu_f, wgu_dg, wdn_f, wdn_dg)
+        return self._native_mxfp8_banks
+
     def _grouped_expert_ffn(
         self,
         sorted_tokens: torch.Tensor,
@@ -157,6 +212,33 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
         sorted_expert_ids: torch.Tensor,
         output_dtype: torch.dtype,
     ) -> torch.Tensor:
+        if self.has_frozen_banks:
+            if (
+                frozen_bank_fast_enabled()
+                and output_dtype == torch.bfloat16
+                and not (self._expert_adapters_enabled and bool(self._expert_lora_attrs))
+                and self._frozen_formats.get("gate_up_proj") == "mxfp8"
+                and self._frozen_formats.get("down_proj") == "mxfp8"
+                and isinstance(self._fused_glu_mul, GluCombine)
+                and self._fused_glu_mul.name == "softcapped_silu"
+            ):
+                native_banks = self._ensure_native_mxfp8_frozen_banks()
+                if native_banks is not None:
+                    combine = self._fused_glu_mul
+                    x_bf16 = sorted_tokens if sorted_tokens.dtype == output_dtype else sorted_tokens.to(output_dtype)
+                    if x_bf16.stride(-1) != 1:
+                        x_bf16 = x_bf16.contiguous()
+                    return quack_frozen_softcapped_mxfp8_ffn(
+                        x_bf16,
+                        native_banks[0][0],
+                        native_banks[2][0],
+                        offs,
+                        sorted_expert_ids,
+                        gate_cap=combine.alpha,
+                        up_cap=combine.limit,
+                        frozen_banks=native_banks,
+                    )
+            return super()._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
         decision = getattr(self, "_mxfp8_launch_decision", None)
         if decision is None:
             if getattr(self, "_in_mxfp8_warmup", False):
@@ -237,6 +319,8 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
 
     def _apply(self, fn, recurse=True):
         self._require_unpacked_bf16_weights()
+        if self.has_frozen_banks:
+            self._native_mxfp8_banks = None
         return super()._apply(fn, recurse=recurse)
 
     def _warm_expert_gemm(self, device: torch.device, dtype: torch.dtype, hidden: int) -> None:
