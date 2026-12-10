@@ -51,6 +51,7 @@ class _Layer(StubEPLayerBase):
         super().__init__()
         self.dispatcher = _PassThroughTransport()
         self.ep_size = 1
+        self.hidden_dim = HIDDEN
         self.experts_per_rank = EXPERTS
         self.expert_tp_size = expert_tp_size
         self.expert_tp_rank = expert_tp_rank

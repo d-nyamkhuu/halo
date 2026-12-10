@@ -54,6 +54,7 @@ class _RecordingLayer(StubEPLayerBase):
     def __init__(self, ep_size: int = 2):
         super().__init__()
         self.ep_size = ep_size
+        self.hidden_dim = HIDDEN
         self.experts_per_rank = LOCAL_EXPERTS
         self.expert_tp_size = 1
         self._capture_routing = False

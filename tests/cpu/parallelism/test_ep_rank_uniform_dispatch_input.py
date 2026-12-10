@@ -66,6 +66,7 @@ class _Layer(StubEPLayerBase):
         super().__init__()
         self.dispatcher = transport
         self.ep_size = ep_size
+        self.hidden_dim = HIDDEN
         self.expert_tp_size = 1
         self.experts_per_rank = LOCAL_EXPERTS
         self.fp32_experts = False
