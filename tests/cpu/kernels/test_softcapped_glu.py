@@ -38,6 +38,9 @@ def _exp_tanh(x):
     return 1.0 - 2.0 / (tl.exp(2.0 * x) + 1.0)
 
 fused_glu.tanh = _exp_tanh
+# CPU tensors have device.index is None; avoid querying an NVIDIA driver before launch_triton_fast
+# falls back to TRITON_INTERPRET=1.
+torch.cuda.current_device = lambda: 0
 
 def reference(gate, up, gate_softcap, up_softcap):
     return torch.tanh(gate / gate_softcap) * gate_softcap * torch.sigmoid(gate) * (torch.tanh(up / up_softcap) * up_softcap)

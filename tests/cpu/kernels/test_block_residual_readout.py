@@ -81,18 +81,25 @@ def test_split_h_kill_switch_and_rank_uniform(monkeypatch):
     assert rank_uniform_settings()["HALO_BLOCK_RESIDUAL_SPLIT_H"] is True
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    for cap, expected in [((9, 0), True), ((10, 0), True), ((10, 3), True), ((12, 0), False), ((12, 1), False)]:
-        monkeypatch.setattr(block_residual_mod, "device_capability", lambda _dev=None, c=cap: c)
-        assert block_residual_split_h_enabled() is expected
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    try:
+        for cap, expected in [((9, 0), True), ((10, 0), True), ((10, 3), True), ((12, 0), False), ((12, 1), False)]:
+            block_residual_mod.device_capability.cache_clear()
+            monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=0, c=cap: c)
+            assert block_residual_split_h_enabled() is expected
+            assert rank_uniform_settings()["HALO_BLOCK_RESIDUAL_SPLIT_H"] is expected
 
-    monkeypatch.setattr(block_residual_mod, "device_capability", lambda _dev=None: (12, 0))
-    monkeypatch.setenv("HALO_BLOCK_RESIDUAL_SPLIT_H", "1")
-    assert block_residual_split_h_enabled() is True
-    assert rank_uniform_settings()["HALO_BLOCK_RESIDUAL_SPLIT_H"] is True
+        block_residual_mod.device_capability.cache_clear()
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=0: (12, 0))
+        monkeypatch.setenv("HALO_BLOCK_RESIDUAL_SPLIT_H", "1")
+        assert block_residual_split_h_enabled() is True
+        assert rank_uniform_settings()["HALO_BLOCK_RESIDUAL_SPLIT_H"] is True
 
-    monkeypatch.setenv("HALO_BLOCK_RESIDUAL_SPLIT_H", "0")
-    assert block_residual_split_h_enabled() is False
-    assert rank_uniform_settings()["HALO_BLOCK_RESIDUAL_SPLIT_H"] is False
+        monkeypatch.setenv("HALO_BLOCK_RESIDUAL_SPLIT_H", "0")
+        assert block_residual_split_h_enabled() is False
+        assert rank_uniform_settings()["HALO_BLOCK_RESIDUAL_SPLIT_H"] is False
+    finally:
+        block_residual_mod.device_capability.cache_clear()
 
 
 if __name__ == "__main__":
