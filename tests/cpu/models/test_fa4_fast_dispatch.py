@@ -376,17 +376,17 @@ def test_fa4_fast_dispatch_f1_headroom_f2_ulp_f6_cap_and_f9_aliasing(monkeypatch
     # F2: scale-aware ULP tolerance accepts 2-ulp drift, rejects 1e-5 error on 1e-6 grads, rejects NaN.
     ref_o1 = torch.full((4, 4), 1.0, dtype=torch.bfloat16)
     got_2ulp = torch.full((4, 4), 1.0 + 2.0 * (2.0**-7), dtype=torch.bfloat16)
-    ok, _, _ = ffd._dkdv_within_ulp(got_2ulp, ref_o1)
+    ok, _, _ = ffd._grad_within_ulp(got_2ulp, ref_o1)
     assert ok is True
 
     ref_small = torch.full((4, 4), 1e-6, dtype=torch.bfloat16)
     got_bad = torch.full((4, 4), 1.1e-5, dtype=torch.bfloat16)
-    ok_small, _, _ = ffd._dkdv_within_ulp(got_bad, ref_small)
+    ok_small, _, _ = ffd._grad_within_ulp(got_bad, ref_small)
     assert ok_small is False
 
     got_nan = ref_o1.clone()
     got_nan[0, 0] = float("nan")
-    assert ffd._dkdv_within_ulp(got_nan, ref_o1)[0] is False
+    assert ffd._grad_within_ulp(got_nan, ref_o1)[0] is False
 
     # F1: tight headroom skips self-check and falls back to stock without demoting.
     _, counters, dense_orig, _ = _setup_fake_env(monkeypatch)
@@ -488,7 +488,7 @@ def test_fa4_varlen_retires_self_check_and_evicts_fifo(monkeypatch):
     _, counters, _, varlen_orig = _setup_fake_env(monkeypatch)
     wrapped = ffd._with_fast_dispatch(varlen_orig, varlen=True)
 
-    def _step(total_q: int, docs: list[int], seed: int):
+    def _step(total_q: int, docs: list[int], seed: int, window=(127, 0)):
         g = torch.Generator().manual_seed(seed)
         q, k, v = (
             torch.randn((total_q, 4, 8), generator=g, dtype=torch.bfloat16).requires_grad_(True) for _ in range(3)
@@ -504,7 +504,7 @@ def test_fa4_varlen_retires_self_check_and_evicts_fifo(monkeypatch):
             max_seqlen_k=max(docs),
             softmax_scale=0.25,
             causal=True,
-            window_size=(127, 0),
+            window_size=window,
         )
         out.backward(torch.ones((total_q, 4, 8), dtype=torch.bfloat16))
 
@@ -525,6 +525,19 @@ def test_fa4_varlen_retires_self_check_and_evicts_fifo(monkeypatch):
     _step(20, [10, 10], 8)  # evicts oldest varlen plan and caches shape 4
     _step(20, [10, 10], 9)  # replays shape 4 without extra wrapper call
     assert counters["fwd_wrapper"] == 7 and counters["bwd_wrapper"] == 7 and len(ffd._fa4_fwd_cache) == 3
+
+    # M1: a demoted _UNSUPPORTED marker must never be evicted by FIFO and keeps routing to stock.
+    demoted_key = next(iter(ffd._fa4_fwd_cache))
+    ffd._fa4_fwd_cache[demoted_key] = ffd._UNSUPPORTED
+    for step_idx, tq in enumerate((24, 28, 32), start=10):
+        _step(tq, [tq // 2, tq // 2], step_idx)
+    assert ffd._fa4_fwd_cache.get(demoted_key) is ffd._UNSUPPORTED
+
+    # A new structural family (different window) still runs its own self-checks after (127, 0) retired.
+    headroom_calls.clear()
+    for step_idx in (13, 14, 15):  # compile, capture, self-check
+        _step(16, [8, 8], step_idx, window=(63, 0))
+    assert len(headroom_calls) == 2
 
 
 @pytest.mark.parametrize(("dq_delta", "expect_ok"), [(2**-9, True), (50.0, False)], ids=["1ulp-ok", "large-demote"])

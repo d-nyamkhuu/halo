@@ -31,7 +31,7 @@ _MAX_PLAN_CACHE = 64
 _MAX_VARLEN_BATCH = 16
 # Require 1 GiB free+slack headroom above self-check extra tensors so step-1 verification never OOMs at max batch.
 _SELF_CHECK_HEADROOM_BYTES = 1 << 30
-# Scale-aware ULP tolerance for nondeterministic SM100/SM103 GQA atomicAdd dK/dV backward (dQ/out/lse stay bitwise).
+# Scale-aware ULP tolerance for nondeterministic SM100/SM103 FP32-atomic dQ/dK/dV backward (out/lse stay bitwise).
 _BWD_DKDV_MAX_ULPS = 8
 
 _ALLOWED_DENSE_KWARGS = frozenset(
@@ -98,11 +98,9 @@ def _varlen_family(base_key: tuple[Any, ...]) -> tuple[Any, ...] | None:
     )
 
 
-def _store_plan(cache: dict[tuple[Any, ...], Any], key: tuple[Any, ...], plan: Any, *, is_varlen: bool) -> None:
+def _store_plan(cache: dict[tuple[Any, ...], Any], key: tuple[Any, ...], plan: Any) -> None:
     if len(cache) >= _MAX_PLAN_CACHE:
-        if not is_varlen:
-            return
-        evict = next((k for k in cache if k[0][0]), None)
+        evict = next((k for k, p in cache.items() if k[0][0] and p is not _UNSUPPORTED), None)
         if evict is None:
             return
         cache.pop(evict, None)
@@ -169,9 +167,6 @@ def _grad_within_ulp(got: torch.Tensor, ref: torch.Tensor) -> tuple[bool, float,
     diff = float((got.float() - ref.float()).abs().max())
     bound = _BWD_DKDV_MAX_ULPS * _ulp_lowprec(ref)
     return diff <= bound, diff, bound
-
-
-_dkdv_within_ulp = _grad_within_ulp
 
 
 def _has_self_check_headroom(device: torch.device, extra_bytes: int) -> bool:
@@ -531,9 +526,7 @@ class _FastFA4Func(torch.autograd.Function):
             if not state.did_compile:
                 cu_aliased = cu_seqlens_q is not None and cu_seqlens_q is cu_seqlens_k
                 captured = _compile_plan(inputs, (out, lse), state, alloc_rec, cu_aliased=cu_aliased)
-                _store_plan(
-                    _fa4_fwd_cache, fwd_key, captured if captured is not None else _UNSUPPORTED, is_varlen=is_varlen
-                )
+                _store_plan(_fa4_fwd_cache, fwd_key, captured if captured is not None else _UNSUPPORTED)
 
         ctx.save_for_backward(q, k, v, learnable_sink, out, lse, cu_seqlens_q, cu_seqlens_k)
         ctx.softmax_scale = softmax_scale
@@ -664,12 +657,7 @@ class _FastFA4Func(torch.autograd.Function):
                 if not state.did_compile:
                     cu_aliased = cu_seqlens_q is not None and cu_seqlens_q is cu_seqlens_k
                     captured = _compile_plan(inputs, (dq, dk, dv), state, alloc_rec, cu_aliased=cu_aliased)
-                    _store_plan(
-                        _fa4_bwd_cache,
-                        bwd_key,
-                        captured if captured is not None else _UNSUPPORTED,
-                        is_varlen=is_varlen,
-                    )
+                    _store_plan(_fa4_bwd_cache, bwd_key, captured if captured is not None else _UNSUPPORTED)
                 return (dq, dk, dv, None, *((None,) * 13))
 
         dq, dk, dv = _cold_bwd()[:3]
