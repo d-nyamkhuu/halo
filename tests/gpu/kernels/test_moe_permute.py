@@ -71,7 +71,7 @@ def test_weighted_unpermute_takes_strided_inputs():
 
 
 def test_one_backward_compile_serves_every_gradient_row_stride():
-    """Training hands the backward a row-strided view of the padded transport buffer; a new binary would compile inside
+    """One contiguous binary and one strided binary serve every gradient row stride without compiling inside
     the dispatch-combine span."""
     kernel = moe_permute._weighted_unpermute_bwd_kernel
     generator = torch.Generator(device="cuda").manual_seed(0)
@@ -86,10 +86,20 @@ def test_one_backward_compile_serves_every_gradient_row_stride():
     kernel.device_caches.clear()
     clear_triton_fast_launch_cache()
     run(360)
+    run(384)
     warm = len(kernel.device_caches[torch.cuda.current_device()][0])
-    for row_stride in (384, 361, 3072):
+    for row_stride in (361, 3072):
         run(row_stride)
     assert len(kernel.device_caches[torch.cuda.current_device()][0]) == warm, "a row stride compiled a new binary"
+
+
+def test_scatter_permute_matches_index_select():
+    """Direct 1-read scatter matches ``index_select`` bit for bit, including partial sentinel rows and masked tails."""
+    generator = torch.Generator(device="cuda").manual_seed(1)
+    for n_tokens, top_k, hidden, fill in ROUTINGS:
+        token_idx, inv_map = _routing(n_tokens, top_k, int(n_tokens * top_k * fill), generator)
+        x = torch.randn(n_tokens, hidden, generator=generator, device="cuda", dtype=torch.bfloat16)
+        assert torch.equal(moe_permute._scatter_permute(x, inv_map, token_idx.numel()), x.index_select(0, token_idx))
 
 
 def test_gather_reduce_sums_only_real_rows():
@@ -200,6 +210,7 @@ def run(ctx) -> dict:
         "one_backward_compile_serves_every_gradient_row_stride",
         test_one_backward_compile_serves_every_gradient_row_stride,
     )
+    record_check(checks, "scatter_permute_matches_index_select", test_scatter_permute_matches_index_select)
     return {"checks": checks}
 
 

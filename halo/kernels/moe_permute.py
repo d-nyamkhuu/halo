@@ -32,15 +32,9 @@ def moe_scatter_permute_enabled() -> bool:
 
 
 @functools.cache
-def _cached_device_l2_bytes(index: int) -> int:
-    return int(getattr(torch.cuda.get_device_properties(index), "L2_cache_size", 0) or 0)
-
-
-def _scatter_min_bytes(device: torch.device) -> int:
+def _scatter_min_bytes(device_index: int) -> int:
     """Half the GPU's L2 cache: above this footprint, 1-read scatter beats L2-thrashing ``index_select``."""
-    if device.type != "cuda":
-        return 0
-    return _cached_device_l2_bytes(device.index if device.index is not None else torch.cuda.current_device()) // 2
+    return int(getattr(torch.cuda.get_device_properties(device_index), "L2_cache_size", 0) or 0) // 2
 
 
 # ``n_src`` (the dispatch's sorted-row count) changes every step; see ``fused_glu._glu_fwd_kernel``.
@@ -222,11 +216,15 @@ class MoEGatherPermute(torch.autograd.Function):
         ctx.save_for_backward(inv_map)
         n_sorted = sorted_token_idx.shape[0]
         if (
-            tokens.is_cuda and tokens.ndim == 2 and inv_map.ndim == 2 and n_sorted > 0
-            and inv_map.shape[0] == tokens.shape[0] and 0 < inv_map.shape[1] <= _SCATTER_MAX_TOP_K
-            and tokens.numel() * tokens.element_size() > _scatter_min_bytes(tokens.device)
+            tokens.is_cuda
+            and n_sorted > 0
+            and 0 < inv_map.shape[1] <= _SCATTER_MAX_TOP_K
+            and tokens.numel() * tokens.element_size()
+            > _scatter_min_bytes(
+                tokens.device.index if tokens.device.index is not None else torch.cuda.current_device()
+            )
             and moe_scatter_permute_enabled()
-        ):  # fmt: skip
+        ):
             return _scatter_permute(tokens, inv_map, n_sorted)
         return tokens.index_select(0, sorted_token_idx)
 
@@ -320,8 +318,14 @@ def warm_permute_kernels(num_tokens: int, hidden: int, top_k: int, device: torch
     permuted = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
     unpermuted = MoEWeightedUnpermute.apply(expert_out, weights, sorted_token_idx, inv_map)
     torch.autograd.grad(permuted.sum() + unpermuted.sum(), (tokens, expert_out, weights))
-    if tokens.is_cuda and moe_scatter_permute_enabled() and 0 < top_k <= _SCATTER_MAX_TOP_K:
-        _scatter_permute(tokens, inv_map, n_sorted)
+    if tokens.is_cuda:
+        # Warm the row-strided backward variant (CONTIG_GRAD_OUT=False) used by wire-padded EP receives.
+        strided = torch.zeros((num_tokens, hidden + 16), device=device, dtype=dtype)[:, :hidden]
+        torch.autograd.grad(
+            MoEWeightedUnpermute.apply(expert_out, weights, sorted_token_idx, inv_map), (expert_out, weights), strided
+        )
+        if moe_scatter_permute_enabled() and 0 < top_k <= _SCATTER_MAX_TOP_K:
+            _scatter_permute(tokens, inv_map, n_sorted)
     _warm_index_select(hidden, device, dtype)
 
 

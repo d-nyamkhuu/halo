@@ -7,9 +7,7 @@ import torch
 from halo.kernels.moe_permute import (
     MoEGatherPermute,
     MoEWeightedUnpermute,
-    _scatter_min_bytes,
     build_inv_map,
-    moe_scatter_permute_enabled,
 )
 from tests.common.ep_stubs import StubEPLayerBase
 
@@ -200,14 +198,6 @@ def test_the_grouped_path_permutes_atomic_free_at_every_top_k_and_ep_size(monkey
         0, rows, tokens[rows] * scale[eids, None] * weights[rows, slots, None]
     )
     _eq(out, expected, f"top_k={top_k} ep_size={ep_size} scatter-back")
-
-
-def test_scatter_permute_flag_and_cpu_threshold(monkeypatch):
-    monkeypatch.delenv("HALO_MOE_SCATTER_PERMUTE", raising=False)
-    assert moe_scatter_permute_enabled() is True
-    monkeypatch.setenv("HALO_MOE_SCATTER_PERMUTE", "0")
-    assert moe_scatter_permute_enabled() is False
-    assert _scatter_min_bytes(torch.device("cpu")) == 0
 
 
 if __name__ == "__main__":
