@@ -521,10 +521,10 @@ def test_fa4_varlen_retires_self_check_and_evicts_fifo(monkeypatch):
     _step(16, [8, 8], 7)  # shape 3 layer 1: immediate fast replay, no self-check
     assert counters["fwd_wrapper"] == 6 and counters["bwd_wrapper"] == 6 and not headroom_calls
 
-    monkeypatch.setattr(ffd, "_MAX_PLAN_CACHE", 2)
+    monkeypatch.setattr(ffd, "_MAX_PLAN_CACHE", 3)
     _step(20, [10, 10], 8)  # evicts oldest varlen plan and caches shape 4
     _step(20, [10, 10], 9)  # replays shape 4 without extra wrapper call
-    assert counters["fwd_wrapper"] == 7 and counters["bwd_wrapper"] == 7 and len(ffd._fa4_fwd_cache) <= 2
+    assert counters["fwd_wrapper"] == 7 and counters["bwd_wrapper"] == 7 and len(ffd._fa4_fwd_cache) == 3
 
 
 @pytest.mark.parametrize(("dq_delta", "expect_ok"), [(2**-9, True), (50.0, False)], ids=["1ulp-ok", "large-demote"])
