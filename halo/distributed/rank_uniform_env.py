@@ -75,6 +75,9 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_FUSED_UNPERMUTE_BIAS_BWD": _resolve_owner_flag(
             moe_permute, "fused_unpermute_bias_bwd_enabled", "HALO_FUSED_UNPERMUTE_BIAS_BWD", True
         ),
+        "HALO_MOE_SCATTER_PERMUTE": _resolve_owner_flag(
+            moe_permute, "moe_scatter_permute_enabled", "HALO_MOE_SCATTER_PERMUTE", True
+        ),
         "HALO_FP32_LINEAR_TC_SPLIT": _resolve_owner_flag(
             fp32_matmul, "fp32_linear_tc_split_enabled", "HALO_FP32_LINEAR_TC_SPLIT", True
         ),

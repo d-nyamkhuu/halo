@@ -3,15 +3,20 @@ reduce through ``inv_map`` in fp32 instead of the bf16 CAS-loop ``index_add_`` t
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
 
 from halo.env import env_flag
 from halo.kernels.histogram import sync_free_bincount
+from halo.kernels.triton_fast_launch import launch_triton_fast
 
 _BLOCK_H = 1024
 _UNPERMUTE_ROWS_PER_CTA = 4
+_SCATTER_MAX_TOP_K = 16
+_SCATTER_NUM_WARPS = 4
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
 _SMALL_INDEX_ROWS = 16
 
@@ -19,6 +24,23 @@ _SMALL_INDEX_ROWS = 16
 def fused_unpermute_bias_bwd_enabled() -> bool:
     """Resolved ``HALO_FUSED_UNPERMUTE_BIAS_BWD`` flag (controls multi-row unpermute backward and fused bias bwd)."""
     return env_flag("HALO_FUSED_UNPERMUTE_BIAS_BWD", default=True)
+
+
+def moe_scatter_permute_enabled() -> bool:
+    """Resolved ``HALO_MOE_SCATTER_PERMUTE`` flag (1-read token-scatter MoE forward permute via ``inv_map``)."""
+    return env_flag("HALO_MOE_SCATTER_PERMUTE", default=True)
+
+
+@functools.cache
+def _cached_device_l2_bytes(index: int) -> int:
+    return int(getattr(torch.cuda.get_device_properties(index), "L2_cache_size", 0) or 0)
+
+
+def _scatter_min_bytes(device: torch.device) -> int:
+    """Half the GPU's L2 cache: above this footprint, 1-read scatter beats L2-thrashing ``index_select``."""
+    if device.type != "cuda":
+        return 0
+    return _cached_device_l2_bytes(device.index if device.index is not None else torch.cuda.current_device()) // 2
 
 
 # ``n_src`` (the dispatch's sorted-row count) changes every step; see ``fused_glu._glu_fwd_kernel``.
@@ -41,7 +63,9 @@ def _gather_reduce_kernel(
     for k in tl.static_range(TOP_K):
         src_row = tl.load(inv_map_ptr + row * TOP_K + k)
         valid = src_row < n_src
-        vals = tl.load(src_ptr + src_row * hidden + cols, mask=col_mask & valid, other=0.0).to(tl.float32)
+        vals = tl.load(
+            src_ptr + src_row * hidden + cols, mask=col_mask & valid, other=0.0, eviction_policy="evict_first"
+        ).to(tl.float32)
         if HAS_WEIGHT:
             vals = vals * tl.load(weight_ptr + src_row, mask=valid, other=0.0).to(tl.float32)
         acc += vals
@@ -62,35 +86,58 @@ def _weighted_unpermute_bwd_kernel(
     grad_out_stride,
     weight_grad,
     EXACT_H: tl.constexpr,
+    CONTIG_GRAD_OUT: tl.constexpr,
     ROWS_PER_CTA: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
     # Process ROWS_PER_CTA sorted rows per CTA: grad_expert[j] = w[j] * grad_out[tok[j]], grad_w[j] = <grad_out[tok[j]], y[j]>.
     row0 = tl.program_id(0).to(tl.int64) * ROWS_PER_CTA
-    lane = tl.max_contiguous(tl.arange(0, BLOCK_H), BLOCK_H)
+    lane = tl.arange(0, BLOCK_H)
     for r_off in tl.static_range(ROWS_PER_CTA):
         row = row0 + r_off
         if row < n_sorted:
             token = tl.load(token_idx_ptr + row).to(tl.int64)
             weight = tl.load(weight_ptr + row).to(tl.float32)
+            grad_row = token * hidden if CONTIG_GRAD_OUT else token * grad_out_stride
             dot = tl.zeros((BLOCK_H,), dtype=tl.float32)
             for start in range(0, hidden, BLOCK_H):
                 cols = start + lane
-                if EXACT_H:
-                    grad = tl.load(grad_out_ptr + token * grad_out_stride + cols).to(tl.float32)
-                    tl.store(grad_expert_ptr + row * hidden + cols, grad * weight)
-                    if weight_grad:
-                        y = tl.load(expert_out_ptr + row * hidden + cols).to(tl.float32)
-                        dot += grad * y
-                else:
-                    mask = cols < hidden
-                    grad = tl.load(grad_out_ptr + token * grad_out_stride + cols, mask=mask, other=0.0).to(tl.float32)
-                    tl.store(grad_expert_ptr + row * hidden + cols, grad * weight, mask=mask)
-                    if weight_grad:
-                        y = tl.load(expert_out_ptr + row * hidden + cols, mask=mask, other=0.0).to(tl.float32)
-                        dot += grad * y
+                mask = None if EXACT_H else (cols < hidden)
+                other = None if EXACT_H else 0.0
+                grad = tl.load(
+                    grad_out_ptr + grad_row + cols, mask=mask, other=other, eviction_policy="evict_last"
+                ).to(tl.float32)
+                tl.store(
+                    grad_expert_ptr + row * hidden + cols, grad * weight, mask=mask, eviction_policy="evict_first"
+                )
+                if weight_grad:
+                    y = tl.load(
+                        expert_out_ptr + row * hidden + cols, mask=mask, other=other, eviction_policy="evict_first"
+                    ).to(tl.float32)
+                    dot += grad * y
             if weight_grad:
                 tl.store(grad_weight_ptr + row, tl.sum(dot, axis=0))
+
+
+@triton.jit(do_not_specialize=["n_sorted"])
+def _scatter_permute_kernel(
+    src_ptr, inv_map_ptr, dst_ptr, n_sorted, hidden,
+    TOP_K: tl.constexpr, BLOCK_H: tl.constexpr, EXACT_H: tl.constexpr,
+):  # fmt: skip
+    """Read each source token row once into registers and scatter to its ``<= TOP_K`` expert-sorted destinations."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    inv_base = row * TOP_K
+    dst0 = tl.load(inv_map_ptr + inv_base).to(tl.int64)
+    if dst0 >= n_sorted:
+        return
+    mask = None if EXACT_H else (cols < hidden)
+    vals = tl.load(src_ptr + row * hidden + cols, mask=mask)
+    tl.store(dst_ptr + dst0 * hidden + cols, vals, mask=mask, eviction_policy="evict_first")
+    for k in tl.static_range(1, TOP_K):
+        dst_row = tl.load(inv_map_ptr + inv_base + k).to(tl.int64)
+        if dst_row < n_sorted:
+            tl.store(dst_ptr + dst_row * hidden + cols, vals, mask=mask, eviction_policy="evict_first")
 
 
 def build_inv_map(sorted_token_idx: torch.Tensor, recv_N: int, width: int) -> torch.Tensor:
@@ -148,12 +195,39 @@ def gather_reduce_rows(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.T
     return padded_gather_reduce(src, inv_map, weight)
 
 
+def _scatter_permute(tokens: torch.Tensor, inv_map: torch.Tensor, n_sorted: int) -> torch.Tensor:
+    n_tokens, hidden = tokens.shape
+    out = torch.empty((n_sorted, hidden), device=tokens.device, dtype=tokens.dtype)
+    if n_sorted == 0 or n_tokens == 0:
+        return out
+    src, inv_c = tokens.contiguous(), inv_map.contiguous()
+    top_k, exact_h = inv_c.shape[1], (hidden % _BLOCK_H == 0)
+    grid = (n_tokens, (hidden + _BLOCK_H - 1) // _BLOCK_H)
+    launch_triton_fast(
+        _scatter_permute_kernel,
+        grid,
+        (src.dtype, inv_c.dtype, hidden, top_k, _BLOCK_H, exact_h, _SCATTER_NUM_WARPS),
+        (src, inv_c, out, n_sorted, hidden, top_k, _BLOCK_H, exact_h),
+        device_index=src.device.index,
+        kwargs={"num_warps": _SCATTER_NUM_WARPS},
+    )
+    return out
+
+
 class MoEGatherPermute(torch.autograd.Function):
-    """``sorted = tokens[sorted_token_idx]`` with an atomic-free gather-reduce backward over ``inv_map``."""
+    """``sorted = tokens[sorted_token_idx]`` with 1-read token-scatter forward and atomic-free gather-reduce backward."""
 
     @staticmethod
     def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
         ctx.save_for_backward(inv_map)
+        n_sorted = sorted_token_idx.shape[0]
+        if (
+            tokens.is_cuda and tokens.ndim == 2 and inv_map.ndim == 2 and n_sorted > 0
+            and inv_map.shape[0] == tokens.shape[0] and 0 < inv_map.shape[1] <= _SCATTER_MAX_TOP_K
+            and tokens.numel() * tokens.element_size() > _scatter_min_bytes(tokens.device)
+            and moe_scatter_permute_enabled()
+        ):  # fmt: skip
+            return _scatter_permute(tokens, inv_map, n_sorted)
         return tokens.index_select(0, sorted_token_idx)
 
     @staticmethod
@@ -208,6 +282,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                 grad_out.stride(0),
                 int(ctx.weight_grad),
                 EXACT_H=(hidden % _BLOCK_H == 0),
+                CONTIG_GRAD_OUT=(grad_out.stride(0) == hidden),
                 ROWS_PER_CTA=rows_per_cta,
                 BLOCK_H=_BLOCK_H,
             )
@@ -245,6 +320,8 @@ def warm_permute_kernels(num_tokens: int, hidden: int, top_k: int, device: torch
     permuted = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
     unpermuted = MoEWeightedUnpermute.apply(expert_out, weights, sorted_token_idx, inv_map)
     torch.autograd.grad(permuted.sum() + unpermuted.sum(), (tokens, expert_out, weights))
+    if tokens.is_cuda and moe_scatter_permute_enabled() and 0 < top_k <= _SCATTER_MAX_TOP_K:
+        _scatter_permute(tokens, inv_map, n_sorted)
     _warm_index_select(hidden, device, dtype)
 
 

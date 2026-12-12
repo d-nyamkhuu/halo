@@ -210,6 +210,9 @@ def test_core_all_flags_are_rank_uniform_and_catch_divergence(monkeypatch):
     assert rank_uniform_env.rank_uniform_settings()["HALO_AUTO_GC_FRACTIONAL"] is True
     monkeypatch.setenv("HALO_AUTO_GC_FRACTIONAL", "0")
     assert rank_uniform_env.rank_uniform_settings()["HALO_AUTO_GC_FRACTIONAL"] is False
+    assert rank_uniform_env.rank_uniform_settings()["HALO_MOE_SCATTER_PERMUTE"] is True
+    monkeypatch.setenv("HALO_MOE_SCATTER_PERMUTE", "0")
+    assert rank_uniform_env.rank_uniform_settings()["HALO_MOE_SCATTER_PERMUTE"] is False
     monkeypatch.setenv("HALO_ADAMW_MAX_REGISTERS", "32")
     assert rank_uniform_env.rank_uniform_settings()["HALO_ADAMW_MAX_REGISTERS"] == 32
     monkeypatch.setenv("HALO_ADAMW_MAX_REGISTERS", "0")
