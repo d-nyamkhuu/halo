@@ -352,6 +352,26 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         self._steps_begun = 0
         self._probe: StepMemoryProbe | None = None
 
+        self._token_limit: int | None = None
+
+    def select_for_packed_batch(self, model, tokens: int, rows: int) -> None:
+        """COLLECTIVE. Bound variable-length batches by the largest packed measurement on any rank.
+        A singleton uses the unpacked scorer, so keep full checkpointing on every rank in that case.
+        """
+        if self._probe is None and self.plan is None:
+            return
+        longest, negative_rows = rank_max([tokens, -rows])
+        if self._probe is not None:
+            self._token_limit = longest * 3 // 2 if negative_rows < -1 else 0
+            return
+        if negative_rows >= -1 or longest > self._token_limit:
+            count = apply_checkpointing_policy(model, 1)
+        else:
+            count = apply_checkpointing_policy(model, self.plan.every_n_layers, self.plan.unchecked_layers)
+        if count != getattr(self, "_last_count", None):
+            logger.info("Packed GC checkpointed=%d max_tokens=%d ceiling=%d", count, longest, self._token_limit)
+            self._last_count = count
+
     def on_step_begin(self, args, state, control, model=None, **kwargs):
         self._steps_begun += 1
         if self.plan is None and self._steps_begun == MEASURE_STEP:
@@ -365,6 +385,8 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         if self._probe is None:
             return
         reading, self._probe = self._probe.close(), None
+        if self._token_limit == 0:
+            return
         # Joined before the reduce: a rank raising alone would strand its peers in it.
         reject_across_ranks(
             None if reading is not None else "no checkpointed layer recomputed in the measured step",
@@ -372,6 +394,11 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         )
         world = step_memory_across_ranks(reading)
         budget = plan_budget_bytes(world, self.total_device_bytes, self.context.ep_group_size)
+        if self._token_limit is not None:
+            # Spend at most one third of the observed headroom. Allow 1.5x as many tokens,
+            # retaining another factor of two for the rest of the graph and routing skew.
+            budget = world.peak + (budget - world.peak) // 3
+            logger.info("Packed checkpoint plan through %d tokens per rank", self._token_limit)
         every_n, unchecked_layers, predicted = resolve_plan_policy(
             world,
             self.context.num_layers,

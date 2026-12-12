@@ -15,6 +15,7 @@ step's denominator."""
 
 import logging
 from collections.abc import Callable
+from copy import copy
 from typing import Any, Union
 
 import datasets
@@ -35,6 +36,7 @@ from transformers import (
 )
 from trl.trainer.utils import disable_dropout_in_model, selective_log_softmax
 
+from halo.callbacks.gradient_checkpointing_plan import maybe_build_auto_gradient_checkpointing_plan_callback
 from halo.callbacks.variable_scheduler import VariableSchedulerCallback
 from halo.configs.grpo_offline import OfflineGRPOConfig
 from halo.data.collators.offline_grpo import (
@@ -44,12 +46,15 @@ from halo.data.collators.offline_grpo import (
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
+from halo.hardware import device_capability
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.models.introspection.context_window import is_bounded_length
 from halo.runtime.collectives import all_gather_cat
+from halo.runtime.consensus import rank_min
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
@@ -117,6 +122,30 @@ class OfflineGRPOTrainer(
         "ref_logps_unclamped": ("negative",),
     }
 
+    _packed_plan = None
+
+    def _enable_packed_plan(self, config: OfflineGRPOConfig) -> None:
+        """Use the automatic planner for packed offline GRPO only with its per-step length guard."""
+        pc = self.parallelism_config
+        eligible = (
+            getattr(self, "_packs_offline_rows", False)
+            and config.gradient_checkpointing
+            and self.args.gradient_accumulation_steps == 1
+            and self.args.per_device_train_batch_size > 1
+            and not pc.is_tp_mode
+            and not pc.is_expert_tp_mode
+            and self.model.config.get_text_config().model_type in {"nemotron_h", "gemma4_text"}
+            and torch.cuda.is_available()
+            and device_capability() in {(10, 0), (10, 3)}
+            and env_flag("HALO_OFFLINE_GRPO_GC", True)
+        )
+        if rank_min([int(eligible)])[0]:
+            self._packed_plan = maybe_build_auto_gradient_checkpointing_plan_callback(
+                config, self.model, pc, type(self), packed_rows=True, multimodal_rows=False
+            )
+            if self._packed_plan is not None:
+                self.add_callback(self._packed_plan)
+
     def __init__(
         self,
         model: PreTrainedModel | nn.Module = None,
@@ -139,8 +168,12 @@ class OfflineGRPOTrainer(
         ref_model: PreTrainedModel | nn.Module | None = None,
         parallelism_config: "ParallelismConfig" = None,
         save_sharded_ep: bool = False,
+        *,
+        auto_plan_packed: bool = False,
         **kwargs,
     ):
+        # EP installs checkpointing itself and clears the trainer flag during construction.
+        plan_config = copy(args) if auto_plan_packed else None
         resume_context_given = "resume_checkpoint" in kwargs
         self._init_reference_logps(
             resume_checkpoint=kwargs.pop("resume_checkpoint", None), resume_context_given=resume_context_given
@@ -228,6 +261,8 @@ class OfflineGRPOTrainer(
             **dist_kwargs,
         )
         self._finish_offline_init(train_dataset, eval_dataset)
+        if plan_config is not None:
+            self._enable_packed_plan(plan_config)
 
     def _configure_objective(self, args: OfflineGRPOConfig, tokenizer) -> None:
         """The loss-type and PG dispatches branch on these strings, so they are refused here rather than at the first
@@ -340,6 +375,10 @@ class OfflineGRPOTrainer(
                 "denominator. Trainer.get_batch_samples computes it through the _get_num_items_in_batch override; "
                 "a transformers release that renames or bypasses that hook needs the override moved with it."
             )
+        if self._packed_plan is not None:
+            mask = inputs["prompt_attention_mask"]
+            tokens = int(mask.sum() + inputs["completion_attention_mask"].sum())
+            self._packed_plan.select_for_packed_batch(model, tokens, mask.shape[0])
         return super().training_step(model, inputs, num_items_in_batch)
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):

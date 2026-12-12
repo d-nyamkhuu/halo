@@ -1059,5 +1059,38 @@ def test_auto_gc_plan_divergent_env_raises_before_rank_min(tmp_path):
         assert result["error"] is not None and "HALO_AUTO_GC_PLAN" in result["error"], result
 
 
+def test_packed_plan_uses_world_length_and_falls_back_for_a_singleton_on_any_rank():
+    callback = GradientCheckpointingPlanCallback(_CLEAN, total_device_bytes=2**40)
+    with (
+        mock.patch.object(
+            plan_callback, "rank_max", side_effect=[[100, -4], [150, -2], [151, -3], [88, -1], [91, -3]]
+        ),
+        mock.patch.object(plan_callback, "apply_checkpointing_policy", side_effect=[1, 2, 2, 1]) as apply,
+        mock.patch.object(plan_callback.logger, "info") as info,
+    ):
+        model = object()
+        callback.select_for_packed_batch(model, 60, 8)
+        callback._probe = mock.Mock()
+        callback.select_for_packed_batch(model, 80, 8)
+        apply.assert_not_called()
+        callback._probe = None
+        callback.plan = GradientCheckpointingPlan(every_n_layers=1, fingerprint=FINGERPRINT, unchecked_layers=(1,))
+        for _ in range(4):
+            callback.select_for_packed_batch(model, 86, 8)
+        relaxed = mock.call(model, 1, (1,))
+        full = mock.call(model, 1)
+        assert apply.call_args_list == [relaxed, full, full, relaxed]
+        assert [call.args[1:] for call in info.call_args_list] == [(1, 150, 150), (2, 151, 150), (1, 91, 150)]
+
+
+def test_singleton_on_probe_step_keeps_full_checkpointing():
+    callback = GradientCheckpointingPlanCallback(_CLEAN, total_device_bytes=2**40)
+    callback._probe = mock.Mock()
+    with mock.patch.object(plan_callback, "rank_max", return_value=[100, -1]):
+        callback.select_for_packed_batch(None, 90, 8)
+    callback.on_step_end(None, None, None)
+    assert callback.plan is None and callback._probe is None
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

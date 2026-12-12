@@ -222,6 +222,7 @@ def main():
         ref_model=ref_model,
         callbacks=callbacks,
         resume_checkpoint=context.resume_checkpoint,
+        auto_plan_packed=args.gradient_checkpointing_plan is None,
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
     trainer.export_processing_class = export_processor
