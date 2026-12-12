@@ -745,7 +745,7 @@ def test_fused_first_step_matches_the_eager_step_interpreted():
 
 @pytest.mark.parametrize(
     ("major_minor", "expected"),
-    [((9, 0), 48), ((10, 0), 48), ((10, 3), 48), ((12, 0), 64), ((12, 1), 64), ((8, 0), 48)],
+    [((9, 0), 48), ((10, 0), 40), ((10, 3), 40), ((12, 0), 64), ((12, 1), 64), ((8, 0), 48)],
     ids=lambda c: f"sm{c[0]}{c[1]}" if isinstance(c, tuple) else f"reg{c}",
 )
 def test_adam_max_registers_defaults_and_override(monkeypatch, caplog, capability, major_minor, expected):

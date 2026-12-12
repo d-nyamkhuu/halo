@@ -77,13 +77,13 @@ _BLOCKS_PER_PROGRAM = 16
 # Per-architecture register cap for _adam_bf16_sr_kernel (8 warps = 256 threads/CTA). The legacy 32-register cap
 # spilled to local memory across SM90 (32 B stack on TABLE_SIZE=128), SM100/103 (8-32 B stack), and SM120 (16 B
 # stack). Measured winners: SM90 (9, 0) = 48 (62.5% occ, 5 CTAs/SM) on H200; SM120 (12, 0) = 64 (66.7% occ, 4 CTAs/SM
-# on 48-warp/SM) on RTX PRO 6000. Assumed (pending B200 validation): SM100/103 (10, 0)/(10, 3) = 48 (matches uncapped
-# ptxas 13.2 on aligned variants and SM90's 64-warp/SM occupancy curve); SM121 (12, 1) = 64 (SM120 48-warp/SM family).
+# on 48-warp/SM) on RTX PRO 6000. SM100 caps registers at 40 for up to six CTAs per SM on the BF16 path.
+# SM103 inherits SM100 and SM121 inherits SM120.
 _ADAM_MAX_REGISTERS = 48
 _ADAM_MAX_REGISTERS_BY_CAPABILITY: dict[tuple[int, int], int] = {
     (9, 0): 48,
-    (10, 0): 48,
-    (10, 3): 48,
+    (10, 0): 40,
+    (10, 3): 40,
     (12, 0): 64,
     (12, 1): 64,
 }
