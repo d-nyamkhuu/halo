@@ -18,7 +18,7 @@ from halo.log import report_backend
 _BLOCK = 2048
 
 
-@triton.jit(do_not_specialize=["numel"], do_not_specialize_on_alignment=["x_ptr", "out_ptr"])
+@triton.jit(do_not_specialize=["numel"])
 def _squared_relu_fwd_kernel(x_ptr, out_ptr, numel, BLOCK: tl.constexpr):
     base = tl.program_id(0).to(tl.int64) * BLOCK
     offs = tl.max_contiguous(tl.multiple_of(base + tl.arange(0, BLOCK), 8), BLOCK)
@@ -33,7 +33,7 @@ def _squared_relu_fwd_kernel(x_ptr, out_ptr, numel, BLOCK: tl.constexpr):
         tl.store(out_ptr + offs, (x * x).to(out_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit(do_not_specialize=["numel"], do_not_specialize_on_alignment=["x_ptr", "grad_out_ptr", "grad_x_ptr"])
+@triton.jit(do_not_specialize=["numel"])
 def _squared_relu_bwd_kernel(x_ptr, grad_out_ptr, grad_x_ptr, numel, BLOCK: tl.constexpr):
     base = tl.program_id(0).to(tl.int64) * BLOCK
     offs = tl.max_contiguous(tl.multiple_of(base + tl.arange(0, BLOCK), 8), BLOCK)

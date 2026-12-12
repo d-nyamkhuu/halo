@@ -57,10 +57,7 @@ def _scatter_min_bytes(device: torch.device) -> int:
     return l2_bytes // 2 if l2_bytes > 0 else 0
 
 
-@triton.jit(
-    do_not_specialize=["n_sorted"],
-    do_not_specialize_on_alignment=["src_ptr", "inv_map_ptr", "dst_ptr"],
-)
+@triton.jit(do_not_specialize=["n_sorted"])
 def _scatter_permute_kernel(
     src_ptr,
     inv_map_ptr,

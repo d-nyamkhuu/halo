@@ -41,10 +41,7 @@ def _bwd_num_blocks(rows: int, num_groups: int, device: torch.device) -> int:
     return min(rows, target_blocks)
 
 
-@triton.jit(
-    do_not_specialize=["rows"],
-    do_not_specialize_on_alignment=["x_ptr", "gate_ptr", "weight_ptr", "out_ptr", "rstd_ptr"],
-)
+@triton.jit(do_not_specialize=["rows"])
 def _gated_norm_fwd_kernel(
     x_ptr, gate_ptr, weight_ptr, out_ptr, rstd_ptr, rows, stride_x, stride_gate, eps,
     WIDTH: tl.constexpr, GROUP: tl.constexpr, BLOCK: tl.constexpr,
@@ -63,19 +60,7 @@ def _gated_norm_fwd_kernel(
     tl.store(rstd_ptr + row * (WIDTH // GROUP) + group, rstd)
 
 
-@triton.jit(
-    do_not_specialize=["rows", "num_blocks"],
-    do_not_specialize_on_alignment=[
-        "x_ptr",
-        "gate_ptr",
-        "weight_ptr",
-        "rstd_ptr",
-        "grad_out_ptr",
-        "grad_x_ptr",
-        "grad_gate_ptr",
-        "grad_weight_ptr",
-    ],
-)
+@triton.jit(do_not_specialize=["rows", "num_blocks"])
 def _gated_norm_bwd_kernel(
     x_ptr, gate_ptr, weight_ptr, rstd_ptr, grad_out_ptr, grad_x_ptr, grad_gate_ptr, grad_weight_ptr, rows, num_blocks,
     stride_x, stride_gate, WIDTH: tl.constexpr, GROUP: tl.constexpr, BLOCK: tl.constexpr,

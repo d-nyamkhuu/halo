@@ -82,10 +82,7 @@ def _device_index(device: torch.device) -> int | None:
     return torch.cuda.current_device() if device.index is None else device.index
 
 
-@triton.jit(
-    do_not_specialize=["n_rows"],
-    do_not_specialize_on_alignment=["X", "W", "Y", "RSTD"],
-)
+@triton.jit(do_not_specialize=["n_rows"])
 def _nemotron_rms_norm_fwd_kernel(
     X,
     W,
@@ -112,10 +109,7 @@ def _nemotron_rms_norm_fwd_kernel(
     tl.store(RSTD + row, rstd)
 
 
-@triton.jit(
-    do_not_specialize=["n_rows", "num_progs"],
-    do_not_specialize_on_alignment=["X", "W", "RSTD", "DY", "GRAD_RES", "DX", "DW_PART"],
-)
+@triton.jit(do_not_specialize=["n_rows", "num_progs"])
 def _nemotron_rms_norm_bwd_kernel(
     X,
     W,
