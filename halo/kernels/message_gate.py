@@ -20,11 +20,9 @@ def inkling2_fused_layer_enabled() -> bool:
     return env_flag("HALO_INKLING2_FUSED_LAYER", default=True)
 
 
-_NORM_NO_SPECIALIZE = ["stride_h_row", "stride_m_row", "stride_o_row", "num_rows"]
-_NORM_BWD_NO_SPECIALIZE = ["stride_g_row", "stride_h_row", "stride_m_row", "num_rows"]
-_MIX_NO_SPECIALIZE = ["stride_h_row", "stride_m_row", "stride_p_row", "num_rows"]
-_MIX_RMS_NO_SPEC = ["stride_h_row", "stride_m_row", "stride_p_row", "stride_o_row", "num_rows"]
-_MIX_RMS_BWD_NO_SPEC = ["stride_go_row", "stride_h_row", "stride_m_row", "stride_p_row", "num_rows"]
+# Specialize row strides on divisibility-by-16 so row-strided loads/stores vectorize to 128-bit ``v4.b32``;
+# only ``num_rows`` varies across non-divisible values between warm-up and training steps.
+_NO_SPEC = ["num_rows"]
 
 
 def _norm_block_h(hidden_size: int) -> int:
@@ -69,7 +67,7 @@ def _tanh(x):
     return tl.where(x < 0.0, -t, t)
 
 
-@triton.jit(do_not_specialize=_NORM_NO_SPECIALIZE)
+@triton.jit(do_not_specialize=_NO_SPEC)
 def _dual_rms_norm_cat_fwd_kernel(
     hidden_ptr,
     message_ptr,
@@ -133,7 +131,7 @@ def _dual_rms_norm_cat_fwd_kernel(
             tl.store(o_base + hidden_size + cols, m * rstd_m, mask=mask)
 
 
-@triton.jit(do_not_specialize=_NORM_BWD_NO_SPECIALIZE)
+@triton.jit(do_not_specialize=_NO_SPEC)
 def _dual_rms_norm_cat_bwd_kernel(
     grad_out_ptr,
     hidden_ptr,
@@ -210,7 +208,7 @@ def _dual_rms_norm_cat_bwd_kernel(
                 tl.store(grad_message_ptr + row * hidden_size + cols, rstd_m * (g - c * m), mask=mask)
 
 
-@triton.jit(do_not_specialize=_MIX_NO_SPECIALIZE)
+@triton.jit(do_not_specialize=_NO_SPEC)
 def _message_gate_packed_fwd_kernel(
     hidden_ptr,
     message_ptr,
@@ -239,7 +237,7 @@ def _message_gate_packed_fwd_kernel(
     tl.store(out_ptr + row * hidden_size + cols, (1.0 - fg) * h + mg * m, mask=mask)
 
 
-@triton.jit(do_not_specialize=_MIX_NO_SPECIALIZE + ["stride_go_row"])
+@triton.jit(do_not_specialize=_NO_SPEC)
 def _message_gate_packed_bwd_kernel(
     grad_out_ptr,
     hidden_ptr,
@@ -284,7 +282,7 @@ def _message_gate_packed_bwd_kernel(
         tl.store(gp_base + hidden_size + cols, (go * m) * (1.0 - mg * mg), mask=mask)
 
 
-@triton.jit(do_not_specialize=_MIX_RMS_NO_SPEC)
+@triton.jit(do_not_specialize=_NO_SPEC)
 def _message_gate_packed_rms_fwd_kernel(
     hidden_ptr,
     message_ptr,
@@ -349,7 +347,7 @@ def _message_gate_packed_rms_fwd_kernel(
             tl.store(o_base + cols, (mix * rstd) * w, mask=mask)
 
 
-@triton.jit(do_not_specialize=_MIX_RMS_BWD_NO_SPEC)
+@triton.jit(do_not_specialize=_NO_SPEC)
 def _message_gate_packed_rms_bwd_kernel(
     grad_out_ptr,
     hidden_ptr,

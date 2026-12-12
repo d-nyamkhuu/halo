@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from halo.kernels.message_gate import (
+    _NO_SPEC,
     _flatten_rows,
     fused_dual_rms_norm_cat,
     fused_message_gate_mix,
@@ -112,6 +113,10 @@ def test_fused_message_gate_mix_rms_norm_cpu_matches_eager() -> None:
     torch.testing.assert_close(m.grad, m_ref.grad)
     torch.testing.assert_close(w.grad, w_ref.grad)
     torch.testing.assert_close(p.grad, p_ref.grad)
+
+
+def test_message_gate_row_strides_stay_specializable() -> None:
+    assert _NO_SPEC == ["num_rows"]
 
 
 if __name__ == "__main__":
