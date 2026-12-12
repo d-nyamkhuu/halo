@@ -109,6 +109,14 @@ def test_tma_tiles_and_kill_switch(monkeypatch):
             ),
             (
                 (10, 0),
+                100 * 1024,
+                (64, 32, 4, 3, True),
+                (64, 32, 4, 2, True),
+                (32, 64, 8, 2, True),
+                (32, 64, 8, 2, True),
+            ),
+            (
+                (10, 0),
                 228 * 1024,
                 (64, 32, 4, 3, True),
                 (64, 32, 4, 3, True),
@@ -155,7 +163,12 @@ def test_tma_tiles_and_kill_switch(monkeypatch):
                 patch.object(torch.cuda, "get_device_capability", return_value=cap),
                 patch.object(torch.cuda, "get_device_properties", return_value=props),
             ):
+                monkeypatch.delenv("HALO_INKLING2_FWD_128", raising=False)
                 assert rel_attn._fwd_tma_tiles(128, 0) == exp_fwd
+                wide = cap in ((10, 0), (10, 3)) and smem >= 112 * 1024
+                assert rel_attn._fwd_tma_tiles(128, 0, grouped=True) == ((128, 32, 4, 3, True) if wide else exp_fwd)
+                monkeypatch.setenv("HALO_INKLING2_FWD_128", "0")
+                assert rel_attn._fwd_tma_tiles(128, 0, grouped=True) == exp_fwd
                 assert rel_attn._bwd_dq_tma_tiles(128, 0) == exp_dq
                 assert rel_attn._bwd_dkv_tma_tiles(128, 0, True) == exp_dkv_split
                 monkeypatch.delenv("HALO_INKLING2_DKV_4W", raising=False)

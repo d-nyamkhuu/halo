@@ -495,7 +495,7 @@ _D_REL_PROJ_STRIPES = 64
 
 
 def _ring_extent(extent: int) -> int:
-    """Collision-free ring width ``E_ring`` (multiple of 64, 128B-aligned for bf16/fp16) for ``BM=64, BN in (32, 64)``."""
+    """Collision-free ring width ``E_ring`` (multiple of 64, 128B-aligned for bf16/fp16) for 64-column or narrower loads."""
     return triton.cdiv(extent, _RING_TILE) * _RING_TILE + _RING_TILE
 
 
@@ -1158,7 +1158,7 @@ def _supports_tma_rel_attn(
     return all(t.data_ptr() % 16 == 0 for t in tensors)
 
 
-def _fwd_tma_tiles(head_dim: int, device_index: int) -> tuple[int, int, int, int, bool]:
+def _fwd_tma_tiles(head_dim: int, device_index: int, *, grouped: bool = False) -> tuple[int, int, int, int, bool]:
     """Return ``(BLOCK_M, BLOCK_N, num_warps, num_stages, two_loops)`` for zero-spill Ring-TMA forward."""
     cap = device_capability(device_index)
     smem = device_smem_optin_bytes(device_index)
@@ -1168,6 +1168,9 @@ def _fwd_tma_tiles(head_dim: int, device_index: int) -> tuple[int, int, int, int
         stages = 3 if smem >= 96 * 1024 else 2
         return (64, 32, 4, stages, True)
     if cap in ((10, 0), (10, 3)):
+        # The grouped grid has enough independent work to double query reuse of each K/V tile.
+        if grouped and head_dim == 128 and smem >= 112 * 1024 and env_flag("HALO_INKLING2_FWD_128", True):
+            return (128, 32, 4, 3, True)
         stages = 3 if smem >= 96 * 1024 else 2
         return (64, 32, 4, stages, True)
     if cap in ((12, 0), (12, 1)):
@@ -1203,7 +1206,7 @@ def _bwd_dkv_tma_tiles(head_dim: int, device_index: int, split_heads: bool) -> t
         stages = 3 if smem >= 96 * 1024 else 2
         return (32, 64, 4, stages, split_heads)
     if cap in ((10, 0), (10, 3)):
-        # More pipelining pays for the higher register pressure on the unsplit D128 GQA grid.
+        # SM100 uses 255 registers with 86 spills here but beats the eight-warp unsplit D128 grid.
         if not split_heads and head_dim == 128 and smem >= 112 * 1024 and env_flag("HALO_INKLING2_DKV_4W", True):
             return (32, 64, 4, 3, True)
         return (32, 64, 8, 2, True)
@@ -1382,7 +1385,7 @@ class _Inkling2RelativeAttentionFactored(Function):
             e_ring = _ring_extent(extent)
             bias_ring = torch.empty((B * H, L, e_ring), dtype=q.dtype, device=q.device)
             _launch_build_bias_ring(rel_states_c, rel_proj_c, bias_ring, B, H, L, extent, e_ring)
-            bm, bn, nw, ns, two_loops = _fwd_tma_tiles(D, dev_idx)
+            bm, bn, nw, ns, two_loops = _fwd_tma_tiles(D, dev_idx, grouped=gqa > 1 and not split_dkv_heads)
             _rel_attn_fwd_tma_kernel[(triton.cdiv(L, bm), B * H)](
                 _make_3d_desc(q, [B * H, L, D], [1, bm, D]),
                 _make_3d_desc(k, [B * KV_H, L, D], [1, bn, D]),
