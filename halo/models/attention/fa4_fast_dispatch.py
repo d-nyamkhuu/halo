@@ -57,11 +57,14 @@ _SINK_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _PLAIN_TENSOR_TYPES = (torch.Tensor, torch.nn.Parameter)
 
 _UNSUPPORTED = object()
+_VARLEN_SELF_CHECK_SHAPES = 2
 _capture_lock = threading.RLock()
 _fa4_fwd_cache: dict[tuple[Any, ...], Any] = {}
 _fa4_bwd_cache: dict[tuple[Any, ...], Any] = {}
 _verified_fwd_keys: set[tuple[Any, ...]] = set()
 _verified_bwd_keys: set[tuple[Any, ...]] = set()
+_verified_varlen_fwd: dict[tuple[Any, ...], set[tuple[Any, ...]]] = {}
+_verified_varlen_bwd: dict[tuple[Any, ...], set[tuple[Any, ...]]] = {}
 _self_check_skips: dict[str, int] = {"fwd": 0, "bwd": 0}
 _warned_version_mismatch: set[str | None] = set()
 
@@ -72,9 +75,38 @@ def clear_fa4_fast_dispatch_cache() -> None:
     _fa4_bwd_cache.clear()
     _verified_fwd_keys.clear()
     _verified_bwd_keys.clear()
+    _verified_varlen_fwd.clear()
+    _verified_varlen_bwd.clear()
     _self_check_skips["fwd"] = 0
     _self_check_skips["bwd"] = 0
     _warned_version_mismatch.clear()
+
+
+def _varlen_family(base_key: tuple[Any, ...]) -> tuple[Any, ...] | None:
+    """Shape-independent structural family for a varlen ``base_key``, or ``None`` for dense keys."""
+    if not base_key[0]:
+        return None
+    return (
+        base_key[1],
+        base_key[2],
+        base_key[3][-2:],
+        base_key[5][-2:],
+        base_key[7][-2:],
+        base_key[9],
+        base_key[12],
+        *base_key[15:],
+    )
+
+
+def _store_plan(cache: dict[tuple[Any, ...], Any], key: tuple[Any, ...], plan: Any, *, is_varlen: bool) -> None:
+    if len(cache) >= _MAX_PLAN_CACHE:
+        if not is_varlen:
+            return
+        evict = next((k for k in cache if k[0][0]), None)
+        if evict is None:
+            return
+        cache.pop(evict, None)
+    cache[key] = plan
 
 
 def _installed_fa4_version() -> str | None:
@@ -126,7 +158,7 @@ def _ulp_lowprec(ref: torch.Tensor) -> float:
     return 2.0 ** (math.floor(math.log2(max_val)) - mantissa_bits)
 
 
-def _dkdv_within_ulp(got: torch.Tensor, ref: torch.Tensor) -> tuple[bool, float, float]:
+def _grad_within_ulp(got: torch.Tensor, ref: torch.Tensor) -> tuple[bool, float, float]:
     """Accept bitwise match or scale-aware <= ``_BWD_DKDV_MAX_ULPS`` ulps of ``max|ref|`` (rejects NaN/Inf)."""
     if _tensors_bitwise_equal(got, ref):
         return True, 0.0, 0.0
@@ -137,6 +169,9 @@ def _dkdv_within_ulp(got: torch.Tensor, ref: torch.Tensor) -> tuple[bool, float,
     diff = float((got.float() - ref.float()).abs().max())
     bound = _BWD_DKDV_MAX_ULPS * _ulp_lowprec(ref)
     return diff <= bound, diff, bound
+
+
+_dkdv_within_ulp = _grad_within_ulp
 
 
 def _has_self_check_headroom(device: torch.device, extra_bytes: int) -> bool:
@@ -447,9 +482,14 @@ class _FastFA4Func(torch.autograd.Function):
             )
 
         plan = _fa4_fwd_cache.get(fwd_key)
+        is_varlen = bool(fwd_key[0][0])
+        fwd_fam = (_varlen_family(fwd_key[0]), fwd_key[1]) if is_varlen else None
         inputs = (q, k, v, learnable_sink, cu_seqlens_q, cu_seqlens_k)
         if isinstance(plan, _ReplayPlan):
-            if fwd_key in _verified_fwd_keys:
+            is_verified = fwd_key in _verified_fwd_keys or (
+                fwd_fam is not None and len(_verified_varlen_fwd.get(fwd_fam, ())) >= _VARLEN_SELF_CHECK_SHAPES
+            )
+            if is_verified:
                 out, lse = _execute_plan(plan, inputs, q.device)
             else:
                 extra_bytes = q.numel() * q.element_size() + ((q.numel() // q.shape[-1]) * 4 if needs_lse else 0)
@@ -464,11 +504,15 @@ class _FastFA4Func(torch.autograd.Function):
                             f"FA4 fast dispatch forward replay raised {type(exc).__name__}: {exc}; demoting key"
                         )
                         _fa4_fwd_cache[fwd_key] = _UNSUPPORTED
+                        if fwd_fam is not None:
+                            _verified_varlen_fwd.pop(fwd_fam, None)
                         out, lse = _cold_fwd()[:2]
                     else:
                         ref_out, ref_lse = _cold_fwd()[:2]
                         if _tensors_bitwise_equal(out, ref_out) and _tensors_bitwise_equal(lse, ref_lse):
                             _verified_fwd_keys.add(fwd_key)
+                            if fwd_fam is not None:
+                                _verified_varlen_fwd.setdefault(fwd_fam, set()).add(fwd_key)
                         else:
                             logger.warning(
                                 "FA4 fast dispatch forward self-check mismatch "
@@ -476,8 +520,10 @@ class _FastFA4Func(torch.autograd.Function):
                                 f"lse_max_abs={_tensor_max_abs(lse, ref_lse):.3e}); demoting key to stock path"
                             )
                             _fa4_fwd_cache[fwd_key] = _UNSUPPORTED
+                            if fwd_fam is not None:
+                                _verified_varlen_fwd.pop(fwd_fam, None)
                             out, lse = ref_out, ref_lse
-        elif plan is _UNSUPPORTED or len(_fa4_fwd_cache) >= _MAX_PLAN_CACHE:
+        elif plan is _UNSUPPORTED or (not is_varlen and len(_fa4_fwd_cache) >= _MAX_PLAN_CACHE):
             out, lse = _cold_fwd()[:2]
         else:
             res, state, alloc_rec = _run_with_capture(interface_mod, _cold_fwd)
@@ -485,7 +531,9 @@ class _FastFA4Func(torch.autograd.Function):
             if not state.did_compile:
                 cu_aliased = cu_seqlens_q is not None and cu_seqlens_q is cu_seqlens_k
                 captured = _compile_plan(inputs, (out, lse), state, alloc_rec, cu_aliased=cu_aliased)
-                _fa4_fwd_cache[fwd_key] = captured if captured is not None else _UNSUPPORTED
+                _store_plan(
+                    _fa4_fwd_cache, fwd_key, captured if captured is not None else _UNSUPPORTED, is_varlen=is_varlen
+                )
 
         ctx.save_for_backward(q, k, v, learnable_sink, out, lse, cu_seqlens_q, cu_seqlens_k)
         ctx.softmax_scale = softmax_scale
@@ -559,9 +607,14 @@ class _FastFA4Func(torch.autograd.Function):
                 os.environ.get("FLASH_ATTENTION_HD256_GENERIC_BWD"),
             )
             plan = _fa4_bwd_cache.get(bwd_key)
+            is_varlen = bool(bwd_key[0][0])
+            bwd_fam = (_varlen_family(bwd_key[0]), bwd_key[3], bwd_key[4], bwd_key[5]) if is_varlen else None
             inputs = (q, k, v, learnable_sink, out, dout, lse, dlse, cu_seqlens_q, cu_seqlens_k)
             if isinstance(plan, _ReplayPlan):
-                if bwd_key in _verified_bwd_keys:
+                is_verified = bwd_key in _verified_bwd_keys or (
+                    bwd_fam is not None and len(_verified_varlen_bwd.get(bwd_fam, ())) >= _VARLEN_SELF_CHECK_SHAPES
+                )
+                if is_verified:
                     dq, dk, dv = _execute_plan(plan, inputs, q.device)
                 else:
                     extra_bytes = 2 * (q.numel() + k.numel() + v.numel()) * q.element_size()
@@ -576,35 +629,47 @@ class _FastFA4Func(torch.autograd.Function):
                                 f"FA4 fast dispatch backward replay raised {type(exc).__name__}: {exc}; demoting key"
                             )
                             _fa4_bwd_cache[bwd_key] = _UNSUPPORTED
+                            if bwd_fam is not None:
+                                _verified_varlen_bwd.pop(bwd_fam, None)
                             dq, dk, dv = _cold_bwd()[:3]
                         else:
                             ref_dq, ref_dk, ref_dv = _cold_bwd()[:3]
-                            ok_q = _tensors_bitwise_equal(dq, ref_dq)
-                            ok_k, dk_d, dk_b = _dkdv_within_ulp(dk, ref_dk)
-                            ok_v, dv_d, dv_b = _dkdv_within_ulp(dv, ref_dv)
+                            ok_q, dq_d, dq_b = _grad_within_ulp(dq, ref_dq)
+                            ok_k, dk_d, dk_b = _grad_within_ulp(dk, ref_dk)
+                            ok_v, dv_d, dv_b = _grad_within_ulp(dv, ref_dv)
                             if ok_q and ok_k and ok_v:
                                 _verified_bwd_keys.add(bwd_key)
-                                if dk_d > 0.0 or dv_d > 0.0:
+                                if bwd_fam is not None:
+                                    _verified_varlen_bwd.setdefault(bwd_fam, set()).add(bwd_key)
+                                if dq_d > 0.0 or dk_d > 0.0 or dv_d > 0.0:
                                     logger.info(
                                         "FA4 fast dispatch backward self-check verified within ULP bound "
-                                        f"(dk={dk_d:.3e}<={dk_b:.3e}, dv={dv_d:.3e}<={dv_b:.3e})"
+                                        f"(dq={dq_d:.3e}<={dq_b:.3e}, dk={dk_d:.3e}<={dk_b:.3e}, "
+                                        f"dv={dv_d:.3e}<={dv_b:.3e})"
                                     )
                             else:
                                 logger.warning(
                                     "FA4 fast dispatch backward self-check mismatch "
-                                    f"(dq_exact={ok_q} dq={_tensor_max_abs(dq, ref_dq):.3e}, "
+                                    f"(dq={dq_d:.3e}/{dq_b:.3e}, "
                                     f"dk={dk_d:.3e}/{dk_b:.3e}, dv={dv_d:.3e}/{dv_b:.3e}); demoting key to stock path"
                                 )
                                 _fa4_bwd_cache[bwd_key] = _UNSUPPORTED
+                                if bwd_fam is not None:
+                                    _verified_varlen_bwd.pop(bwd_fam, None)
                                 dq, dk, dv = ref_dq, ref_dk, ref_dv
                 return (dq, dk, dv, None, *((None,) * 13))
-            if plan is not _UNSUPPORTED and len(_fa4_bwd_cache) < _MAX_PLAN_CACHE:
+            if plan is not _UNSUPPORTED and (is_varlen or len(_fa4_bwd_cache) < _MAX_PLAN_CACHE):
                 res, state, alloc_rec = _run_with_capture(interface_mod, _cold_bwd)
                 dq, dk, dv = res[:3]
                 if not state.did_compile:
                     cu_aliased = cu_seqlens_q is not None and cu_seqlens_q is cu_seqlens_k
                     captured = _compile_plan(inputs, (dq, dk, dv), state, alloc_rec, cu_aliased=cu_aliased)
-                    _fa4_bwd_cache[bwd_key] = captured if captured is not None else _UNSUPPORTED
+                    _store_plan(
+                        _fa4_bwd_cache,
+                        bwd_key,
+                        captured if captured is not None else _UNSUPPORTED,
+                        is_varlen=is_varlen,
+                    )
                 return (dq, dk, dv, None, *((None,) * 13))
 
         dq, dk, dv = _cold_bwd()[:3]

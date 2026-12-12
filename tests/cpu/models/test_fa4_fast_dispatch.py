@@ -484,5 +484,80 @@ def test_fa4_fast_dispatch_arch_gate_version_pin_and_wrapper_stacking(monkeypatc
     assert flash_utils._flash_fn is cute.flash_attn_func
 
 
+def test_fa4_varlen_retires_self_check_and_evicts_fifo(monkeypatch):
+    _, counters, _, varlen_orig = _setup_fake_env(monkeypatch)
+    wrapped = ffd._with_fast_dispatch(varlen_orig, varlen=True)
+
+    def _step(total_q: int, docs: list[int], seed: int):
+        g = torch.Generator().manual_seed(seed)
+        q, k, v = (
+            torch.randn((total_q, 4, 8), generator=g, dtype=torch.bfloat16).requires_grad_(True) for _ in range(3)
+        )
+        cu = torch.tensor([0, *torch.tensor(docs).cumsum(0).tolist()], dtype=torch.int32)
+        out, _ = wrapped(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu,
+            cu_seqlens_k=cu,
+            max_seqlen_q=max(docs),
+            max_seqlen_k=max(docs),
+            softmax_scale=0.25,
+            causal=True,
+            window_size=(127, 0),
+        )
+        out.backward(torch.ones((total_q, 4, 8), dtype=torch.bfloat16))
+
+    _step(8, [8], 1)  # compile
+    _step(8, [8], 2)  # capture shape 1
+    _step(8, [8], 3)  # self-check shape 1
+    _step(12, [6, 6], 4)  # capture shape 2
+    _step(12, [6, 6], 5)  # self-check shape 2 -> retires family self-check
+    assert counters["fwd_wrapper"] == 5 and counters["bwd_wrapper"] == 5
+
+    headroom_calls: list[int] = []
+    monkeypatch.setattr(ffd, "_has_self_check_headroom", lambda *_a: headroom_calls.append(1) or True)
+    _step(16, [8, 8], 6)  # shape 3 layer 0: capture
+    _step(16, [8, 8], 7)  # shape 3 layer 1: immediate fast replay, no self-check
+    assert counters["fwd_wrapper"] == 6 and counters["bwd_wrapper"] == 6 and not headroom_calls
+
+    monkeypatch.setattr(ffd, "_MAX_PLAN_CACHE", 2)
+    _step(20, [10, 10], 8)  # evicts oldest varlen plan and caches shape 4
+    _step(20, [10, 10], 9)  # replays shape 4 without extra wrapper call
+    assert counters["fwd_wrapper"] == 7 and counters["bwd_wrapper"] == 7 and len(ffd._fa4_fwd_cache) <= 2
+
+
+@pytest.mark.parametrize(("dq_delta", "expect_ok"), [(2**-9, True), (50.0, False)], ids=["1ulp-ok", "large-demote"])
+def test_fa4_bwd_dq_ulp_self_check(monkeypatch, dq_delta, expect_ok):
+    _, _, dense_orig, _ = _setup_fake_env(monkeypatch)
+    warns: list[str] = []
+    monkeypatch.setattr(ffd.logger, "warning", lambda msg, *a, **kw: warns.append(str(msg)))
+    wrapped = ffd._with_fast_dispatch(dense_orig, varlen=False)
+    shape = (1, 8, 4, 8)
+
+    def _run():
+        q, k, v = (torch.ones(shape, dtype=torch.bfloat16).requires_grad_(True) for _ in range(3))
+        wrapped(q, k, v, softmax_scale=0.25, causal=True)[0].backward(torch.ones(shape, dtype=torch.bfloat16))
+
+    _run()  # compile
+    _run()  # capture
+    for key, plan in list(ffd._fa4_bwd_cache.items()):
+        if isinstance(plan, ffd._ReplayPlan):
+
+            def _wrap(fn):
+                def _perturbed(*a):
+                    fn(*a)
+                    a[6].add_(dq_delta)
+
+                return _perturbed
+
+            calls = tuple((_wrap(fn) if len(specs) == 11 else fn, specs) for fn, specs in plan.calls)
+            ffd._fa4_bwd_cache[key] = ffd._ReplayPlan(plan.buffers, calls, plan.output_bufs)
+    _run()  # self-check against unperturbed stock reference
+    assert (len(ffd._verified_bwd_keys) == 1) is expect_ok
+    assert (not warns) is expect_ok
+    assert all((p is not ffd._UNSUPPORTED) is expect_ok for p in ffd._fa4_bwd_cache.values())
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
