@@ -11,13 +11,34 @@ import torch
 import triton
 import triton.language as tl
 
-_BLOCK_T = 64
-_BLOCK_C = 128
+from halo.env import env_flag
+from halo.hardware import device_capability
+
+_LEGACY_CONFIG = (64, 128, 4)
+# Per-(major, minor) (BLOCK_T, BLOCK_C, num_warps): 16 elems/thread avoids >255-reg local spills in backward.
+_CONV_CONFIG_BY_CAP: dict[tuple[int, int], tuple[int, int, int]] = {
+    (9, 0): (32, 128, 8),
+    (10, 0): (32, 128, 8),
+    (10, 3): (32, 128, 8),
+    (12, 0): (32, 64, 4),
+    (12, 1): (32, 64, 4),
+}
+_CONV_PORTABLE_CONFIG = (32, 64, 4)
 
 
-def _launch(rows: int, channels: int) -> tuple[tuple[int, int], dict[str, int]]:
-    block_c = min(_BLOCK_C, max(16, triton.next_power_of_2(channels)))
-    return (triton.cdiv(rows, _BLOCK_T), triton.cdiv(channels, block_c)), {"BLOCK_T": _BLOCK_T, "BLOCK_C": block_c}
+def _launch(rows: int, channels: int, device: torch.device | None = None) -> tuple[tuple[int, int], dict[str, int]]:
+    if not env_flag("HALO_INKLING2_SHORT_CONV_OPT", default=True):
+        block_t, max_c, num_warps = _LEGACY_CONFIG
+    elif device is not None and device.type == "cuda":
+        block_t, max_c, num_warps = _CONV_CONFIG_BY_CAP.get(device_capability(device.index), _CONV_PORTABLE_CONFIG)
+    else:
+        block_t, max_c, num_warps = _CONV_PORTABLE_CONFIG
+    block_c = min(max_c, max(16, triton.next_power_of_2(channels)))
+    return (triton.cdiv(rows, block_t), triton.cdiv(channels, block_c)), {
+        "BLOCK_T": block_t,
+        "BLOCK_C": block_c,
+        "num_warps": min(num_warps, 4) if block_c <= 32 else num_warps,
+    }
 
 
 @triton.jit
@@ -64,22 +85,32 @@ def _short_conv_fwd_kernel(
     BLOCK_C: tl.constexpr,
 ):
     rows = tl.program_id(0).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T)
-    cols = tl.program_id(1).to(tl.int64) * BLOCK_C + tl.arange(0, BLOCK_C)
+    cols = tl.program_id(1).to(tl.int64) * BLOCK_C + tl.max_contiguous(tl.arange(0, BLOCK_C), BLOCK_C)
     row_mask = rows < n_rows
     col_mask = cols < C
     t = rows % S
+    m2 = row_mask[:, None] & col_mask[None, :]
+    if HAS_LIMITS:
+        limit = tl.load(limit_ptr + rows, mask=row_mask, other=0)
+    x0 = tl.load(x_ptr + rows[:, None] * C + cols[None, :], mask=m2, other=0.0).to(tl.float32)
     acc = tl.zeros((BLOCK_T, BLOCK_C), dtype=tl.float32)
     for lag in tl.static_range(K):
-        inside = _reach(limit_ptr, rows, t, row_mask, lag, HAS_LIMITS)
-        tap = _context(x_ptr, mask_ptr, rows - lag, cols, inside, col_mask, C, HAS_MASK)
+        inside = row_mask & (t >= lag)
+        if HAS_LIMITS:
+            inside = inside & (limit >= lag)
+        if lag == 0:
+            tap = tl.where(inside[:, None], x0, 0.0)
+            if HAS_MASK:
+                keep = tl.load(mask_ptr + rows, mask=inside, other=0.0)
+                tap = tap * keep[:, None]
+        else:
+            tap = _context(x_ptr, mask_ptr, rows - lag, cols, inside, col_mask, C, HAS_MASK)
         w = tl.load(weight_ptr + cols * K + (K - 1 - lag), mask=col_mask, other=0.0).to(tl.float32)
         acc += tap * w[None, :]
     if HAS_BIAS:
         b = tl.load(bias_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
         acc += b[None, :]
-    m2 = row_mask[:, None] & col_mask[None, :]
-    residual = tl.load(x_ptr + rows[:, None] * C + cols[None, :], mask=m2, other=0.0).to(tl.float32)
-    conv_out = (acc + residual) * inv_scale
+    conv_out = (acc + x0) * inv_scale
     if ROUND_CONV_TO_X:
         conv_out = conv_out.to(x_ptr.dtype.element_ty).to(tl.float32)
     if HAS_RESIDUAL_ADD:
@@ -116,7 +147,7 @@ def _short_conv_bwd_kernel(
 ):
     block = tl.program_id(0).to(tl.int64)
     rows = block * BLOCK_T + tl.arange(0, BLOCK_T)
-    cols = tl.program_id(1).to(tl.int64) * BLOCK_C + tl.arange(0, BLOCK_C)
+    cols = tl.program_id(1).to(tl.int64) * BLOCK_C + tl.max_contiguous(tl.arange(0, BLOCK_C), BLOCK_C)
     row_mask = rows < n_rows
     col_mask = cols < C
     t = rows % S
@@ -140,15 +171,21 @@ def _short_conv_bwd_kernel(
     if WRITE_X:
         dcontext = tl.zeros((BLOCK_T, BLOCK_C), dtype=tl.float32)
         for lag in tl.static_range(K):
-            ahead = rows + lag
-            ahead_row = row_mask & (ahead < n_rows) & (t + lag < S)
-            reaches = _reach(limit_ptr, ahead, t + lag, ahead_row, lag, HAS_LIMITS)
-            ahead_raw = tl.load(
-                grad_ptr + ahead[:, None] * C + cols[None, :], mask=reaches[:, None] & col_mask[None, :], other=0.0
-            ).to(tl.float32)
-            if ROUND_GRAD_TO_X:
-                ahead_raw = ahead_raw.to(x_ptr.dtype.element_ty).to(tl.float32)
-            ahead_grad = ahead_raw * inv_scale
+            if lag == 0:
+                reaches = _reach(limit_ptr, rows, t, row_mask, 0, HAS_LIMITS)
+                ahead_grad = tl.where(reaches[:, None], grad, 0.0)
+            else:
+                ahead = rows + lag
+                ahead_row = row_mask & (ahead < n_rows) & (t + lag < S)
+                reaches = _reach(limit_ptr, ahead, t + lag, ahead_row, lag, HAS_LIMITS)
+                ahead_raw = tl.load(
+                    grad_ptr + ahead[:, None] * C + cols[None, :],
+                    mask=reaches[:, None] & col_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                if ROUND_GRAD_TO_X:
+                    ahead_raw = ahead_raw.to(x_ptr.dtype.element_ty).to(tl.float32)
+                ahead_grad = ahead_raw * inv_scale
             w = tl.load(weight_ptr + cols * K + (K - 1 - lag), mask=col_mask, other=0.0).to(tl.float32)
             dcontext += ahead_grad * w[None, :]
         if HAS_MASK:
@@ -170,7 +207,7 @@ class _ShortConvolution(torch.autograd.Function):
         target_dtype = x.dtype if out_dtype is None else out_dtype
         out = torch.empty(x.shape, device=x.device, dtype=target_dtype)
         inv_scale = 1.0 / math.sqrt(kernel_size + 1)
-        grid, tiles = _launch(rows, channels)
+        grid, tiles = _launch(rows, channels, x.device)
         args = (rows, seq, channels, inv_scale)
         flags = {"K": kernel_size, "HAS_MASK": mask is not None, "HAS_LIMITS": limits is not None}
         round_conv_to_x = res_add is not None or target_dtype != x.dtype

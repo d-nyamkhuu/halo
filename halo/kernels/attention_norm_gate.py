@@ -9,8 +9,29 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.env import env_flag
+from halo.hardware import device_capability
+
 _CLIP_BLOCK_T = 16
-_GATE_BLOCK_N = 1024
+_LEGACY_GATE_CONFIG = (1024, 4)
+# Per-(major, minor) (BLOCK_N, num_warps) for 128-bit vectorized sigmoid-gate elementwise passes.
+_GATE_CONFIG_BY_CAP: dict[tuple[int, int], tuple[int, int]] = {
+    (9, 0): (4096, 8),
+    (10, 0): (4096, 8),
+    (10, 3): (4096, 8),
+    (12, 0): (4096, 8),
+    (12, 1): (4096, 8),
+}
+_GATE_PORTABLE_CONFIG = (4096, 8)
+
+
+def _gate_config(device: torch.device | None) -> tuple[int, int]:
+    if not env_flag("HALO_INKLING2_GATE_MUL_OPT", default=True):
+        return _LEGACY_GATE_CONFIG
+    if device is not None and device.type == "cuda":
+        return _GATE_CONFIG_BY_CAP.get(device_capability(device.index), _GATE_PORTABLE_CONFIG)
+    return _GATE_PORTABLE_CONFIG
+
 
 _CLIP_NO_SPEC = ["B", "S", "pos_stride_b", "n_rows"]
 _RMS_NO_SPEC = ["B", "S", "n_rows"]
@@ -219,11 +240,17 @@ def _rms_norm_transpose_bwd_kernel(
 
 @triton.jit(do_not_specialize=_GATE_NO_SPEC)
 def _sigmoid_gate_mul_fwd_kernel(a_ptr, g_ptr, out_ptr, n_elements, BLOCK_N: tl.constexpr):
-    offs = tl.program_id(0).to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
-    mask = offs < n_elements
-    a = tl.load(a_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    g = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    tl.store(out_ptr + offs, a * _safe_sigmoid(g), mask=mask)
+    base = tl.program_id(0).to(tl.int64) * BLOCK_N
+    offs = base + tl.max_contiguous(tl.arange(0, BLOCK_N), BLOCK_N)
+    if base + BLOCK_N <= n_elements:
+        a = tl.load(a_ptr + offs).to(tl.float32)
+        g = tl.load(g_ptr + offs).to(tl.float32)
+        tl.store(out_ptr + offs, a * _safe_sigmoid(g))
+    else:
+        mask = offs < n_elements
+        a = tl.load(a_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        g = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        tl.store(out_ptr + offs, a * _safe_sigmoid(g), mask=mask)
 
 
 @triton.jit(do_not_specialize=_GATE_NO_SPEC)
@@ -238,16 +265,27 @@ def _sigmoid_gate_mul_bwd_kernel(
     WRITE_G: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    offs = tl.program_id(0).to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
-    mask = offs < n_elements
-    go = tl.load(go_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    g = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    s = _safe_sigmoid(g)
-    if WRITE_A:
-        tl.store(da_ptr + offs, go * s, mask=mask)
-    if WRITE_G:
-        a = tl.load(a_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        tl.store(dg_ptr + offs, go * a * s * (1.0 - s), mask=mask)
+    base = tl.program_id(0).to(tl.int64) * BLOCK_N
+    offs = base + tl.max_contiguous(tl.arange(0, BLOCK_N), BLOCK_N)
+    if base + BLOCK_N <= n_elements:
+        go = tl.load(go_ptr + offs).to(tl.float32)
+        g = tl.load(g_ptr + offs).to(tl.float32)
+        s = _safe_sigmoid(g)
+        if WRITE_A:
+            tl.store(da_ptr + offs, go * s)
+        if WRITE_G:
+            a = tl.load(a_ptr + offs).to(tl.float32)
+            tl.store(dg_ptr + offs, go * a * s * (1.0 - s))
+    else:
+        mask = offs < n_elements
+        go = tl.load(go_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        g = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        s = _safe_sigmoid(g)
+        if WRITE_A:
+            tl.store(da_ptr + offs, go * s, mask=mask)
+        if WRITE_G:
+            a = tl.load(a_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            tl.store(dg_ptr + offs, go * a * s * (1.0 - s), mask=mask)
 
 
 class _FusedL2Clip(torch.autograd.Function):
@@ -413,7 +451,10 @@ class _FusedSigmoidGateMul(torch.autograd.Function):
         n = a.numel()
         out = torch.empty_like(a)
         if n > 0:
-            _sigmoid_gate_mul_fwd_kernel[(triton.cdiv(n, _GATE_BLOCK_N),)](a, g, out, n, BLOCK_N=_GATE_BLOCK_N)
+            block_n, num_warps = _gate_config(a.device)
+            _sigmoid_gate_mul_fwd_kernel[(triton.cdiv(n, block_n),)](
+                a, g, out, n, BLOCK_N=block_n, num_warps=num_warps
+            )
         ctx.save_for_backward(a, g)
         return out
 
@@ -428,7 +469,8 @@ class _FusedSigmoidGateMul(torch.autograd.Function):
         da = torch.empty_like(a) if need_a else None
         dg = torch.empty_like(g) if need_g else None
         if n > 0:
-            _sigmoid_gate_mul_bwd_kernel[(triton.cdiv(n, _GATE_BLOCK_N),)](
+            block_n, num_warps = _gate_config(a.device)
+            _sigmoid_gate_mul_bwd_kernel[(triton.cdiv(n, block_n),)](
                 go,
                 a,
                 g,
@@ -437,7 +479,8 @@ class _FusedSigmoidGateMul(torch.autograd.Function):
                 n,
                 WRITE_A=need_a,
                 WRITE_G=need_g,
-                BLOCK_N=_GATE_BLOCK_N,
+                BLOCK_N=block_n,
+                num_warps=num_warps,
             )
         return da, dg
 
