@@ -31,7 +31,7 @@ def inkling2_triton_attn_enabled() -> bool:
 
 
 def inkling2_triton_attn_tma_enabled() -> bool:
-    """Whether the SM90/SM100/SM120 zero-spill TMA + transposed-dKV relative-attention kernels are enabled."""
+    """Whether the SM90/SM100/SM120 TMA + transposed-dKV relative-attention kernels are enabled."""
     return env_flag("HALO_INKLING2_TRITON_ATTN_TMA", default=True)
 
 
@@ -1194,7 +1194,7 @@ def _bwd_dq_tma_tiles(head_dim: int, device_index: int) -> tuple[int, int, int, 
 
 
 def _bwd_dkv_tma_tiles(head_dim: int, device_index: int, split_heads: bool) -> tuple[int, int, int, int, bool]:
-    """Return ``(BLOCK_M, BLOCK_N, num_warps, num_stages, two_loops)`` for zero-spill Ring-TMA backward ``dKV``."""
+    """Return ``(BLOCK_M, BLOCK_N, num_warps, num_stages, two_loops)`` for Ring-TMA backward ``dKV``."""
     cap = device_capability(device_index)
     smem = device_smem_optin_bytes(device_index)
     if head_dim < 128:
@@ -1203,6 +1203,9 @@ def _bwd_dkv_tma_tiles(head_dim: int, device_index: int, split_heads: bool) -> t
         stages = 3 if smem >= 96 * 1024 else 2
         return (32, 64, 4, stages, split_heads)
     if cap in ((10, 0), (10, 3)):
+        # More pipelining pays for the higher register pressure on the unsplit D128 GQA grid.
+        if not split_heads and head_dim == 128 and smem >= 112 * 1024 and env_flag("HALO_INKLING2_DKV_4W", True):
+            return (32, 64, 4, 3, True)
         return (32, 64, 8, 2, True)
     if cap in ((12, 0), (12, 1)):
         return (64, 64, 8, 2, False)

@@ -113,7 +113,7 @@ def test_tma_tiles_and_kill_switch(monkeypatch):
                 (64, 32, 4, 3, True),
                 (64, 32, 4, 3, True),
                 (32, 64, 8, 2, True),
-                (32, 64, 8, 2, True),
+                (32, 64, 4, 3, True),
             ),
             (
                 (10, 3),
@@ -121,7 +121,7 @@ def test_tma_tiles_and_kill_switch(monkeypatch):
                 (64, 32, 4, 3, True),
                 (64, 32, 4, 3, True),
                 (32, 64, 8, 2, True),
-                (32, 64, 8, 2, True),
+                (32, 64, 4, 3, True),
             ),
             (
                 (12, 0),
@@ -158,7 +158,11 @@ def test_tma_tiles_and_kill_switch(monkeypatch):
                 assert rel_attn._fwd_tma_tiles(128, 0) == exp_fwd
                 assert rel_attn._bwd_dq_tma_tiles(128, 0) == exp_dq
                 assert rel_attn._bwd_dkv_tma_tiles(128, 0, True) == exp_dkv_split
+                monkeypatch.delenv("HALO_INKLING2_DKV_4W", raising=False)
                 assert rel_attn._bwd_dkv_tma_tiles(128, 0, False) == exp_dkv_grp
+                if cap in ((10, 0), (10, 3)):
+                    monkeypatch.setenv("HALO_INKLING2_DKV_4W", "0")
+                    assert rel_attn._bwd_dkv_tma_tiles(128, 0, False) == (32, 64, 8, 2, True)
     finally:
         rel_attn.device_capability.cache_clear()
         rel_attn.device_smem_optin_bytes.cache_clear()
