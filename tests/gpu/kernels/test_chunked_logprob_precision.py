@@ -170,8 +170,11 @@ def run(ctx) -> dict:
         "weight_grad_rel_fro_vs_fp64": dw_err < GRAD_REL_FRO,
         "fp32_hidden_grad_rel_fro_vs_fp64": dh_fp32_err < GRAD_FP32_REL_FRO,
         "fp32_weight_grad_rel_fro_vs_fp64": dw_fp32_err < GRAD_FP32_REL_FRO,
-        "tiles_ran_compiled": counters["stats"]["unique_graphs"] >= 2,
     }
+    # The initial CUDA sweeps have one target and no bias. Their contiguous logits tiles
+    # use Triton by default, so only the fallback creates Dynamo graphs here.
+    if not head_logprobs.head_logprobs_triton_enabled():
+        checks["tiles_ran_compiled"] = counters["stats"]["unique_graphs"] >= 2
 
     for name, head in (
         ("plain", {}),
