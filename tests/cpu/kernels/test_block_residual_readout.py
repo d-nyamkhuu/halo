@@ -102,5 +102,10 @@ def test_split_h_kill_switch_and_rank_uniform(monkeypatch):
         block_residual_mod.device_capability.cache_clear()
 
 
+def test_block_residual_strides_stay_specializable() -> None:
+    assert block_residual_mod._FWD_NO_SPECIALIZE == ["num_tokens", "num_blocks", "num_states"]
+    assert block_residual_mod._BWD_NO_SPECIALIZE == ["num_tokens", "num_blocks", "num_states"]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

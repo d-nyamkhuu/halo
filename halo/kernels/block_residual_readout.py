@@ -19,25 +19,10 @@ _MAX_STATES = 64
 _SPLIT_H_MAX_MAIN = 2048
 _SPLIT_H_DEFAULT_OFF_CAPS = frozenset({(12, 0), (12, 1)})
 
-_FWD_NO_SPECIALIZE = [
-    "stride_b_tok",
-    "stride_b_blk",
-    "stride_p_tok",
-    "num_tokens",
-    "num_blocks",
-    "num_states",
-]
-_BWD_NO_SPECIALIZE = [
-    "stride_b_tok",
-    "stride_b_blk",
-    "stride_p_tok",
-    "stride_db_tok",
-    "stride_db_blk",
-    "stride_dp_tok",
-    "num_tokens",
-    "num_blocks",
-    "num_states",
-]
+# Specialize row/block strides on divisibility-by-16 so block/partial loads and stores vectorize to 128-bit ``v4.b32``;
+# only token/block/state counts vary across non-divisible values between warm-up and training steps.
+_FWD_NO_SPECIALIZE = ["num_tokens", "num_blocks", "num_states"]
+_BWD_NO_SPECIALIZE = ["num_tokens", "num_blocks", "num_states"]
 
 
 def block_residual_split_h_enabled(device_index: int | None = None) -> bool:
@@ -266,47 +251,33 @@ def _block_residual_fwd_multi_kernel(
     n_offs = tl.arange(0, BLOCK_N)
     n_mask = n_offs < num_states
 
-    rstd_vec = tl.zeros((BLOCK_N,), dtype=tl.float32)
-    logit_mat = tl.full((BLOCK_N, BLOCK_Q), -float("inf"), dtype=tl.float32)
-
-    for n in range(num_blocks):
-        s_base = block_ptr + tok * stride_b_tok + n * stride_b_blk
-        sq_sum = tl.full((), 0.0, dtype=tl.float32)
-        dot_raw = tl.zeros((BLOCK_Q,), dtype=tl.float32)
-        for start in range(0, hidden_size, BLOCK_H):
-            h = start + tl.arange(0, BLOCK_H)
-            m = h < hidden_size
-            s_vec = tl.load(s_base + h, mask=m, other=0.0).to(tl.float32)
-            sq_sum += tl.sum(s_vec * s_vec, axis=0)
-            q_mat = tl.load(
-                queries_ptr + q_offs[:, None] * hidden_size + h[None, :],
-                mask=q_mask[:, None] & m[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            dot_raw += tl.sum(q_mat * s_vec[None, :], axis=1)
-        rstd = tl.rsqrt(sq_sum / hidden_size + eps)
-        logits = dot_raw * (rstd * scale)
-        rstd_vec = tl.where(n_offs == n, rstd, rstd_vec)
-        logit_mat = tl.where(n_offs[:, None] == n, logits[None, :], logit_mat)
-
+    sq_vec = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    dot_mat = tl.zeros((BLOCK_N, BLOCK_Q), dtype=tl.float32)
     p_base = partial_ptr + tok * stride_p_tok
-    p_sq = tl.full((), 0.0, dtype=tl.float32)
-    p_dot = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+
+    # Outer over H-tiles loads q_mat once per tile instead of repeating num_blocks+1 times.
     for start in range(0, hidden_size, BLOCK_H):
         h = start + tl.arange(0, BLOCK_H)
         m = h < hidden_size
-        p_vec = tl.load(p_base + h, mask=m, other=0.0).to(tl.float32)
-        p_sq += tl.sum(p_vec * p_vec, axis=0)
         q_mat = tl.load(
             queries_ptr + q_offs[:, None] * hidden_size + h[None, :],
             mask=q_mask[:, None] & m[None, :],
             other=0.0,
         ).to(tl.float32)
-        p_dot += tl.sum(q_mat * p_vec[None, :], axis=1)
-    p_rstd = tl.rsqrt(p_sq / hidden_size + eps)
-    p_logits = p_dot * (p_rstd * scale)
-    rstd_vec = tl.where(n_offs == num_blocks, p_rstd, rstd_vec)
-    logit_mat = tl.where(n_offs[:, None] == num_blocks, p_logits[None, :], logit_mat)
+        for n in range(num_blocks):
+            s_vec = tl.load(block_ptr + tok * stride_b_tok + n * stride_b_blk + h, mask=m, other=0.0).to(tl.float32)
+            sq_tile = tl.sum(s_vec * s_vec, axis=0)
+            dot_tile = tl.sum(q_mat * s_vec[None, :], axis=1)
+            sq_vec = tl.where(n_offs == n, sq_vec + sq_tile, sq_vec)
+            dot_mat = tl.where(n_offs[:, None] == n, dot_mat + dot_tile[None, :], dot_mat)
+        p_vec = tl.load(p_base + h, mask=m, other=0.0).to(tl.float32)
+        sq_vec = tl.where(n_offs == num_blocks, sq_vec + tl.sum(p_vec * p_vec, axis=0), sq_vec)
+        dot_mat = tl.where(
+            n_offs[:, None] == num_blocks, dot_mat + tl.sum(q_mat * p_vec[None, :], axis=1)[None, :], dot_mat
+        )
+
+    rstd_vec = tl.where(n_mask, tl.rsqrt(sq_vec / hidden_size + eps), 0.0)
+    logit_mat = tl.where(n_mask[:, None] & q_mask[None, :], dot_mat * (rstd_vec[:, None] * scale), -float("inf"))
 
     max_logits = tl.max(logit_mat, axis=0)
     ex = tl.where(n_mask[:, None] & q_mask[None, :], tl.exp(logit_mat - max_logits[None, :]), 0.0)
@@ -599,37 +570,12 @@ def _block_residual_bwd_multi_kernel(
     ).to(tl.float32)
     gs_mat = tl.zeros((BLOCK_N, BLOCK_Q), dtype=tl.float32)
     qs_mat = tl.zeros((BLOCK_N, BLOCK_Q), dtype=tl.float32)
-
-    for n in range(num_blocks):
-        s_base = block_ptr + tok * stride_b_tok + n * stride_b_blk
-        gs = tl.zeros((BLOCK_Q,), dtype=tl.float32)
-        qs = tl.zeros((BLOCK_Q,), dtype=tl.float32)
-        for start in range(0, hidden_size, BLOCK_H):
-            h = start + tl.arange(0, BLOCK_H)
-            m = h < hidden_size
-            s_vec = tl.load(s_base + h, mask=m, other=0.0).to(tl.float32)
-            q_mat = tl.load(
-                queries_ptr + q_offs[:, None] * hidden_size + h[None, :],
-                mask=q_mask[:, None] & m[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            g_mat = tl.load(
-                grad_out_ptr + (tok * NUM_QUERIES + q_offs[:, None]) * hidden_size + h[None, :],
-                mask=q_mask[:, None] & m[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            gs += tl.sum(g_mat * s_vec[None, :], axis=1)
-            qs += tl.sum(q_mat * s_vec[None, :], axis=1)
-        gs_mat = tl.where(n_offs[:, None] == n, gs[None, :], gs_mat)
-        qs_mat = tl.where(n_offs[:, None] == n, qs[None, :], qs_mat)
-
     p_base = partial_ptr + tok * stride_p_tok
-    p_gs = tl.zeros((BLOCK_Q,), dtype=tl.float32)
-    p_qs = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+
+    # Outer over H-tiles loads q_mat and g_mat once per tile instead of repeating num_blocks+1 times.
     for start in range(0, hidden_size, BLOCK_H):
         h = start + tl.arange(0, BLOCK_H)
         m = h < hidden_size
-        p_vec = tl.load(p_base + h, mask=m, other=0.0).to(tl.float32)
         q_mat = tl.load(
             queries_ptr + q_offs[:, None] * hidden_size + h[None, :],
             mask=q_mask[:, None] & m[None, :],
@@ -640,10 +586,19 @@ def _block_residual_bwd_multi_kernel(
             mask=q_mask[:, None] & m[None, :],
             other=0.0,
         ).to(tl.float32)
-        p_gs += tl.sum(g_mat * p_vec[None, :], axis=1)
-        p_qs += tl.sum(q_mat * p_vec[None, :], axis=1)
-    gs_mat = tl.where(n_offs[:, None] == num_blocks, p_gs[None, :], gs_mat)
-    qs_mat = tl.where(n_offs[:, None] == num_blocks, p_qs[None, :], qs_mat)
+        for n in range(num_blocks):
+            s_vec = tl.load(block_ptr + tok * stride_b_tok + n * stride_b_blk + h, mask=m, other=0.0).to(tl.float32)
+            gs_tile = tl.sum(g_mat * s_vec[None, :], axis=1)
+            qs_tile = tl.sum(q_mat * s_vec[None, :], axis=1)
+            gs_mat = tl.where(n_offs[:, None] == n, gs_mat + gs_tile[None, :], gs_mat)
+            qs_mat = tl.where(n_offs[:, None] == n, qs_mat + qs_tile[None, :], qs_mat)
+        p_vec = tl.load(p_base + h, mask=m, other=0.0).to(tl.float32)
+        gs_mat = tl.where(
+            n_offs[:, None] == num_blocks, gs_mat + tl.sum(g_mat * p_vec[None, :], axis=1)[None, :], gs_mat
+        )
+        qs_mat = tl.where(
+            n_offs[:, None] == num_blocks, qs_mat + tl.sum(q_mat * p_vec[None, :], axis=1)[None, :], qs_mat
+        )
 
     dw_mat = rstd_vec[:, None] * gs_mat
     w_dw_sum = tl.sum(tl.where(nq_mask, w_mat * dw_mat, 0.0), axis=0)
@@ -661,41 +616,16 @@ def _block_residual_bwd_multi_kernel(
         tl.where(nq_mask, w_mat * gs_mat + alpha_dz_mat * qs_mat, 0.0), axis=1
     )
 
-    if WRITE_BLOCK:
-        for n in range(num_blocks):
-            rstd = tl.sum(tl.where(n_offs == n, rstd_vec, 0.0), axis=0)
-            c_n = tl.sum(tl.where(n_offs == n, c_vec, 0.0), axis=0)
-            w = tl.sum(tl.where(n_offs[:, None] == n, w_mat, 0.0), axis=0)
-            alpha_dz = tl.sum(tl.where(n_offs[:, None] == n, alpha_dz_mat, 0.0), axis=0)
-            s_base = block_ptr + tok * stride_b_tok + n * stride_b_blk
-            ds_base = dblock_ptr + tok * stride_db_tok + n * stride_db_blk
-            for start in range(0, hidden_size, BLOCK_H):
-                h = start + tl.arange(0, BLOCK_H)
-                m = h < hidden_size
-                s_vec = tl.load(s_base + h, mask=m, other=0.0).to(tl.float32)
-                q_mat = tl.load(
-                    queries_ptr + q_offs[:, None] * hidden_size + h[None, :],
-                    mask=q_mask[:, None] & m[None, :],
-                    other=0.0,
-                ).to(tl.float32)
-                g_mat = tl.load(
-                    grad_out_ptr + (tok * NUM_QUERIES + q_offs[:, None]) * hidden_size + h[None, :],
-                    mask=q_mask[:, None] & m[None, :],
-                    other=0.0,
-                ).to(tl.float32)
-                d_s_hat = tl.sum(w[:, None] * g_mat + alpha_dz[:, None] * q_mat, axis=0)
-                tl.store(ds_base + h, rstd * (d_s_hat - c_n * s_vec), mask=m)
-
-    if WRITE_PARTIAL:
-        p_rstd = tl.sum(tl.where(n_offs == num_blocks, rstd_vec, 0.0), axis=0)
-        p_c = tl.sum(tl.where(n_offs == num_blocks, c_vec, 0.0), axis=0)
-        p_w = tl.sum(tl.where(n_offs[:, None] == num_blocks, w_mat, 0.0), axis=0)
-        p_alpha_dz = tl.sum(tl.where(n_offs[:, None] == num_blocks, alpha_dz_mat, 0.0), axis=0)
-        dp_base = dpartial_ptr + tok * stride_dp_tok
+    if WRITE_BLOCK or WRITE_PARTIAL:
+        if WRITE_PARTIAL:
+            p_rstd = tl.sum(tl.where(n_offs == num_blocks, rstd_vec, 0.0), axis=0)
+            p_c = tl.sum(tl.where(n_offs == num_blocks, c_vec, 0.0), axis=0)
+            p_w = tl.sum(tl.where(n_offs[:, None] == num_blocks, w_mat, 0.0), axis=0)
+            p_alpha_dz = tl.sum(tl.where(n_offs[:, None] == num_blocks, alpha_dz_mat, 0.0), axis=0)
+            dp_base = dpartial_ptr + tok * stride_dp_tok
         for start in range(0, hidden_size, BLOCK_H):
             h = start + tl.arange(0, BLOCK_H)
             m = h < hidden_size
-            p_vec = tl.load(p_base + h, mask=m, other=0.0).to(tl.float32)
             q_mat = tl.load(
                 queries_ptr + q_offs[:, None] * hidden_size + h[None, :],
                 mask=q_mask[:, None] & m[None, :],
@@ -706,8 +636,25 @@ def _block_residual_bwd_multi_kernel(
                 mask=q_mask[:, None] & m[None, :],
                 other=0.0,
             ).to(tl.float32)
-            d_p_hat = tl.sum(p_w[:, None] * g_mat + p_alpha_dz[:, None] * q_mat, axis=0)
-            tl.store(dp_base + h, p_rstd * (d_p_hat - p_c * p_vec), mask=m)
+            if WRITE_BLOCK:
+                for n in range(num_blocks):
+                    rstd = tl.sum(tl.where(n_offs == n, rstd_vec, 0.0), axis=0)
+                    c_n = tl.sum(tl.where(n_offs == n, c_vec, 0.0), axis=0)
+                    w = tl.sum(tl.where(n_offs[:, None] == n, w_mat, 0.0), axis=0)
+                    alpha_dz = tl.sum(tl.where(n_offs[:, None] == n, alpha_dz_mat, 0.0), axis=0)
+                    s_vec = tl.load(block_ptr + tok * stride_b_tok + n * stride_b_blk + h, mask=m, other=0.0).to(
+                        tl.float32
+                    )
+                    d_s_hat = tl.sum(w[:, None] * g_mat + alpha_dz[:, None] * q_mat, axis=0)
+                    tl.store(
+                        dblock_ptr + tok * stride_db_tok + n * stride_db_blk + h,
+                        rstd * (d_s_hat - c_n * s_vec),
+                        mask=m,
+                    )
+            if WRITE_PARTIAL:
+                p_vec = tl.load(p_base + h, mask=m, other=0.0).to(tl.float32)
+                d_p_hat = tl.sum(p_w[:, None] * g_mat + p_alpha_dz[:, None] * q_mat, axis=0)
+                tl.store(dp_base + h, p_rstd * (d_p_hat - p_c * p_vec), mask=m)
 
 
 def _flatten_states(block_states: torch.Tensor, partial: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -759,6 +706,8 @@ class _BlockResidualReadout(torch.autograd.Function):
             block_h = _block_h(hidden, num_queries)
             block_n = _block_n(num_states)
             warps = _num_warps(block_h, num_queries)
+            b_st0 = b_flat.stride(0) if num_blocks > 0 else 0
+            b_st1 = b_flat.stride(1) if num_blocks > 0 else 0
             if num_queries == 1:
                 split_dims = _split_h_dims(hidden) if block_residual_split_h_enabled(partial.device.index) else None
                 if split_dims is not None:
@@ -775,8 +724,8 @@ class _BlockResidualReadout(torch.autograd.Function):
                     weights,
                     q_2d,
                     rstd,
-                    b_flat.stride(0),
-                    b_flat.stride(1),
+                    b_st0,
+                    b_st1,
                     p_flat.stride(0),
                     num_tokens,
                     num_blocks,
@@ -801,8 +750,8 @@ class _BlockResidualReadout(torch.autograd.Function):
                     out,
                     rstd,
                     weights,
-                    b_flat.stride(0),
-                    b_flat.stride(1),
+                    b_st0,
+                    b_st1,
                     p_flat.stride(0),
                     num_tokens,
                     num_blocks,
@@ -850,6 +799,10 @@ class _BlockResidualReadout(torch.autograd.Function):
             block_h = _block_h(hidden, num_queries)
             block_n = _block_n(num_states)
             warps = _num_warps(block_h, num_queries)
+            b_st0 = b_flat.stride(0) if num_blocks > 0 else 0
+            b_st1 = b_flat.stride(1) if num_blocks > 0 else 0
+            db_st0 = dblock.stride(0) if needs_block and num_blocks > 0 else 0
+            db_st1 = dblock.stride(1) if needs_block and num_blocks > 0 else 0
             if num_queries == 1:
                 split_dims = _split_h_dims(hidden) if block_residual_split_h_enabled(p_flat.device.index) else None
                 if split_dims is not None:
@@ -869,11 +822,11 @@ class _BlockResidualReadout(torch.autograd.Function):
                     dblock,
                     dpartial,
                     dz_rstd,
-                    b_flat.stride(0),
-                    b_flat.stride(1),
+                    b_st0,
+                    b_st1,
                     p_flat.stride(0),
-                    dblock.stride(0),
-                    dblock.stride(1),
+                    db_st0,
+                    db_st1,
                     dpartial.stride(0) if needs_partial else 0,
                     num_tokens,
                     num_blocks,
@@ -902,11 +855,11 @@ class _BlockResidualReadout(torch.autograd.Function):
                     dblock,
                     dpartial,
                     dz_rstd,
-                    b_flat.stride(0),
-                    b_flat.stride(1),
+                    b_st0,
+                    b_st1,
                     p_flat.stride(0),
-                    dblock.stride(0),
-                    dblock.stride(1),
+                    db_st0,
+                    db_st1,
                     dpartial.stride(0) if needs_partial else 0,
                     num_tokens,
                     num_blocks,
@@ -991,8 +944,8 @@ class _BlockResidualReadoutRMSNorm(torch.autograd.Function):
                 weights,
                 nw,
                 out_rstd,
-                b_flat.stride(0),
-                b_flat.stride(1),
+                b_flat.stride(0) if num_blocks > 0 else 0,
+                b_flat.stride(1) if num_blocks > 0 else 0,
                 p_flat.stride(0),
                 num_tokens,
                 num_blocks,
@@ -1058,11 +1011,11 @@ class _BlockResidualReadoutRMSNorm(torch.autograd.Function):
                 dblock,
                 dpartial,
                 dz_rstd,
-                b_flat.stride(0),
-                b_flat.stride(1),
+                b_flat.stride(0) if num_blocks > 0 else 0,
+                b_flat.stride(1) if num_blocks > 0 else 0,
                 p_flat.stride(0),
-                dblock.stride(0),
-                dblock.stride(1),
+                dblock.stride(0) if needs_block and num_blocks > 0 else 0,
+                dblock.stride(1) if needs_block and num_blocks > 0 else 0,
                 dpartial.stride(0) if needs_partial else 0,
                 num_tokens,
                 num_blocks,
