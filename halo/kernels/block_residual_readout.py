@@ -21,8 +21,7 @@ _SPLIT_H_DEFAULT_OFF_CAPS = frozenset({(12, 0), (12, 1)})
 
 # Specialize row/block strides on divisibility-by-16 so block/partial loads and stores vectorize to 128-bit ``v4.b32``;
 # only token/block/state counts vary across non-divisible values between warm-up and training steps.
-_FWD_NO_SPECIALIZE = ["num_tokens", "num_blocks", "num_states"]
-_BWD_NO_SPECIALIZE = ["num_tokens", "num_blocks", "num_states"]
+_NO_SPECIALIZE = ["num_tokens", "num_blocks", "num_states"]
 
 
 def block_residual_split_h_enabled(device_index: int | None = None) -> bool:
@@ -68,7 +67,7 @@ def _block_n(num_states: int) -> int:
     return max(16, triton.next_power_of_2(num_states))
 
 
-@triton.jit(do_not_specialize=_FWD_NO_SPECIALIZE)
+@triton.jit(do_not_specialize=_NO_SPECIALIZE)
 def _block_residual_fwd_q1_kernel(
     block_ptr,
     partial_ptr,
@@ -221,7 +220,7 @@ def _block_residual_fwd_q1_kernel(
             tl.store(out_ptr + tok * hidden_size + h, out_vec, mask=m)
 
 
-@triton.jit(do_not_specialize=_FWD_NO_SPECIALIZE)
+@triton.jit(do_not_specialize=_NO_SPECIALIZE)
 def _block_residual_fwd_multi_kernel(
     block_ptr,
     partial_ptr,
@@ -310,7 +309,7 @@ def _block_residual_fwd_multi_kernel(
         )
 
 
-@triton.jit(do_not_specialize=_BWD_NO_SPECIALIZE)
+@triton.jit(do_not_specialize=_NO_SPECIALIZE)
 def _block_residual_bwd_q1_kernel(
     block_ptr,
     partial_ptr,
@@ -523,7 +522,7 @@ def _block_residual_bwd_q1_kernel(
                 tl.store(dp_base + h, p_rstd * (p_w * g_tile + p_alpha_dz * q_tile - p_c * p_tile), mask=m)
 
 
-@triton.jit(do_not_specialize=_BWD_NO_SPECIALIZE)
+@triton.jit(do_not_specialize=_NO_SPECIALIZE)
 def _block_residual_bwd_multi_kernel(
     block_ptr,
     partial_ptr,
@@ -685,6 +684,10 @@ def _flatten_states(block_states: torch.Tensor, partial: torch.Tensor) -> tuple[
     return b_flat, p_flat
 
 
+def _block_strides(tensor: torch.Tensor, active: bool) -> tuple[int, int]:
+    return (tensor.stride(0), tensor.stride(1)) if active else (0, 0)
+
+
 class _BlockResidualReadout(torch.autograd.Function):
     @staticmethod
     def forward(ctx, block_states: torch.Tensor, partial: torch.Tensor, queries: torch.Tensor, eps: float):
@@ -703,18 +706,10 @@ class _BlockResidualReadout(torch.autograd.Function):
         scale = hidden**-0.5
 
         if num_tokens > 0:
-            block_h = _block_h(hidden, num_queries)
             block_n = _block_n(num_states)
-            warps = _num_warps(block_h, num_queries)
-            b_st0 = b_flat.stride(0) if num_blocks > 0 else 0
-            b_st1 = b_flat.stride(1) if num_blocks > 0 else 0
+            b_st0, b_st1 = _block_strides(b_flat, num_blocks > 0)
             if num_queries == 1:
-                split_dims = _split_h_dims(hidden) if block_residual_split_h_enabled(partial.device.index) else None
-                if split_dims is not None:
-                    block_h, h_tail = split_dims
-                    single_tile, has_tail, warps = True, True, 4
-                else:
-                    h_tail, single_tile, has_tail = 64, hidden <= block_h, False
+                block_h, h_tail, single_tile, has_tail, warps = _resolve_q1_tile(hidden, partial.device.index)
                 _block_residual_fwd_q1_kernel[(num_tokens,)](
                     b_flat,
                     p_flat,
@@ -743,6 +738,7 @@ class _BlockResidualReadout(torch.autograd.Function):
                     num_warps=warps,
                 )
             else:
+                block_h = _block_h(hidden, num_queries)
                 _block_residual_fwd_multi_kernel[(num_tokens,)](
                     b_flat,
                     p_flat,
@@ -763,7 +759,7 @@ class _BlockResidualReadout(torch.autograd.Function):
                     BLOCK_Q=_block_q(num_queries),
                     BLOCK_N=block_n,
                     BLOCK_H=block_h,
-                    num_warps=warps,
+                    num_warps=_num_warps(block_h, num_queries),
                 )
 
         ctx.save_for_backward(b_flat, p_flat, q_2d, rstd, weights)
@@ -796,20 +792,11 @@ class _BlockResidualReadout(torch.autograd.Function):
 
         if num_tokens > 0 and (needs_block or needs_partial or needs_queries):
             go = grad_out.contiguous().view(num_tokens, num_queries, hidden)
-            block_h = _block_h(hidden, num_queries)
             block_n = _block_n(num_states)
-            warps = _num_warps(block_h, num_queries)
-            b_st0 = b_flat.stride(0) if num_blocks > 0 else 0
-            b_st1 = b_flat.stride(1) if num_blocks > 0 else 0
-            db_st0 = dblock.stride(0) if needs_block and num_blocks > 0 else 0
-            db_st1 = dblock.stride(1) if needs_block and num_blocks > 0 else 0
+            b_st0, b_st1 = _block_strides(b_flat, num_blocks > 0)
+            db_st0, db_st1 = _block_strides(dblock, needs_block and num_blocks > 0)
             if num_queries == 1:
-                split_dims = _split_h_dims(hidden) if block_residual_split_h_enabled(p_flat.device.index) else None
-                if split_dims is not None:
-                    block_h, h_tail = split_dims
-                    single_tile, has_tail, warps = True, True, 4
-                else:
-                    h_tail, single_tile, has_tail = 64, hidden <= block_h, False
+                block_h, h_tail, single_tile, has_tail, warps = _resolve_q1_tile(hidden, p_flat.device.index)
                 _block_residual_bwd_q1_kernel[(num_tokens,)](
                     b_flat,
                     p_flat,
@@ -845,6 +832,7 @@ class _BlockResidualReadout(torch.autograd.Function):
                     num_warps=warps,
                 )
             else:
+                block_h = _block_h(hidden, num_queries)
                 _block_residual_bwd_multi_kernel[(num_tokens,)](
                     b_flat,
                     p_flat,
@@ -873,7 +861,7 @@ class _BlockResidualReadout(torch.autograd.Function):
                     WRITE_DZ_RSTD=needs_queries,
                     BLOCK_N=block_n,
                     BLOCK_H=block_h,
-                    num_warps=warps,
+                    num_warps=_num_warps(block_h, num_queries),
                 )
 
         dqueries = None
@@ -944,8 +932,7 @@ class _BlockResidualReadoutRMSNorm(torch.autograd.Function):
                 weights,
                 nw,
                 out_rstd,
-                b_flat.stride(0) if num_blocks > 0 else 0,
-                b_flat.stride(1) if num_blocks > 0 else 0,
+                *_block_strides(b_flat, num_blocks > 0),
                 p_flat.stride(0),
                 num_tokens,
                 num_blocks,
@@ -1011,11 +998,9 @@ class _BlockResidualReadoutRMSNorm(torch.autograd.Function):
                 dblock,
                 dpartial,
                 dz_rstd,
-                b_flat.stride(0) if num_blocks > 0 else 0,
-                b_flat.stride(1) if num_blocks > 0 else 0,
+                *_block_strides(b_flat, num_blocks > 0),
                 p_flat.stride(0),
-                dblock.stride(0) if needs_block and num_blocks > 0 else 0,
-                dblock.stride(1) if needs_block and num_blocks > 0 else 0,
+                *_block_strides(dblock, needs_block and num_blocks > 0),
                 dpartial.stride(0) if needs_partial else 0,
                 num_tokens,
                 num_blocks,

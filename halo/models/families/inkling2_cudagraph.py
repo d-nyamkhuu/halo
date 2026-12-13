@@ -1,7 +1,8 @@
 """Scoped whole-trunk CUDA graph capture for small-batch Inkling 2 / Inkling-2-Mini training.
 
 Captures one forward and one backward graph over the text decoder trunk (including looped passes and EP1 MoE) when
-``B*S <= 4096`` and gradient checkpointing is off; large-batch rows stay eager with zero graph-pool memory."""
+``B*S <= 4096`` (``<= 8192`` on >= 140 GiB GPUs with >= 96 GiB free) and gradient checkpointing is off; larger rows
+stay eager with zero graph-pool memory."""
 
 from __future__ import annotations
 
@@ -318,16 +319,14 @@ def _resolved_max_tokens(device: torch.device, max_tokens: int | None) -> int:
     if max_tokens is not None:
         return max_tokens
     total_bytes = torch.cuda.get_device_properties(device).total_memory
-    if total_bytes >= _LARGE_HBM_BYTES:
-        return _LARGE_HBM_CUDA_GRAPH_MAX_TOKENS
-    return DEFAULT_CUDA_GRAPH_MAX_TOKENS
+    return _LARGE_HBM_CUDA_GRAPH_MAX_TOKENS if total_bytes >= _LARGE_HBM_BYTES else DEFAULT_CUDA_GRAPH_MAX_TOKENS
 
 
 def _has_memory_headroom(device: torch.device, num_tokens: int = DEFAULT_CUDA_GRAPH_MAX_TOKENS) -> bool:
     free_bytes, total_bytes = torch.cuda.mem_get_info(device)
     if num_tokens > DEFAULT_CUDA_GRAPH_MAX_TOKENS:
         slack = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
-        return total_bytes >= _LARGE_HBM_BYTES and (free_bytes + slack) >= _LARGE_HBM_MIN_FREE_BYTES
+        return (free_bytes + slack) >= _LARGE_HBM_MIN_FREE_BYTES
     min_free = _MIN_FREE_BYTES if total_bytes >= _SMALL_GPU_THRESHOLD_BYTES else int(total_bytes * 0.25)
     return free_bytes >= min_free
 

@@ -20,8 +20,6 @@ _CONV_CONFIG_BY_CAP: dict[tuple[int, int], tuple[int, int, int]] = {
     (9, 0): (32, 128, 8),
     (10, 0): (32, 128, 8),
     (10, 3): (32, 128, 8),
-    (12, 0): (32, 64, 4),
-    (12, 1): (32, 64, 4),
 }
 _CONV_PORTABLE_CONFIG = (32, 64, 4)
 

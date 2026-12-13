@@ -495,7 +495,8 @@ _D_REL_PROJ_STRIPES = 64
 
 
 def _ring_extent(extent: int) -> int:
-    """Collision-free ring width ``E_ring`` (multiple of 64, 128B-aligned for bf16/fp16) for 64-column or narrower loads."""
+    """Collision-free ring width ``E_ring`` (multiple of 64, 128B-aligned for bf16/fp16) for ``BLOCK_N <= 64`` reads
+    at any ``BLOCK_M``; full-tile ``dbias`` writes require ``BLOCK_M <= 64``."""
     return triton.cdiv(extent, _RING_TILE) * _RING_TILE + _RING_TILE
 
 

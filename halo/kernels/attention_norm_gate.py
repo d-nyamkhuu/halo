@@ -10,27 +10,12 @@ import triton
 import triton.language as tl
 
 from halo.env import env_flag
-from halo.hardware import device_capability
 
 _CLIP_BLOCK_T = 16
-_LEGACY_GATE_CONFIG = (1024, 4)
-# Per-(major, minor) (BLOCK_N, num_warps) for 128-bit vectorized sigmoid-gate elementwise passes.
-_GATE_CONFIG_BY_CAP: dict[tuple[int, int], tuple[int, int]] = {
-    (9, 0): (4096, 8),
-    (10, 0): (4096, 8),
-    (10, 3): (4096, 8),
-    (12, 0): (4096, 8),
-    (12, 1): (4096, 8),
-}
-_GATE_PORTABLE_CONFIG = (4096, 8)
 
 
-def _gate_config(device: torch.device | None) -> tuple[int, int]:
-    if not env_flag("HALO_INKLING2_GATE_MUL_OPT", default=True):
-        return _LEGACY_GATE_CONFIG
-    if device is not None and device.type == "cuda":
-        return _GATE_CONFIG_BY_CAP.get(device_capability(device.index), _GATE_PORTABLE_CONFIG)
-    return _GATE_PORTABLE_CONFIG
+def _gate_config(_device: torch.device | None = None) -> tuple[int, int]:
+    return (4096, 8) if env_flag("HALO_INKLING2_GATE_MUL_OPT", default=True) else (1024, 4)
 
 
 _CLIP_NO_SPEC = ["B", "S", "pos_stride_b", "n_rows"]

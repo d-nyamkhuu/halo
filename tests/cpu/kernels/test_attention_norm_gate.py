@@ -57,9 +57,7 @@ def test_fused_rms_norm_and_gate_cpu_match_eager() -> None:
 def test_gate_mul_config_by_arch_and_kill_switch(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_cuda = torch.device("cuda", 0)
     monkeypatch.delenv("HALO_INKLING2_GATE_MUL_OPT", raising=False)
-    for cap in [(9, 0), (10, 0), (10, 3), (12, 0), (8, 0)]:
-        monkeypatch.setattr("halo.kernels.attention_norm_gate.device_capability", lambda _i, c=cap: c)
-        assert _gate_config(fake_cuda) == (4096, 8)
+    assert _gate_config(fake_cuda) == (4096, 8)
     monkeypatch.setenv("HALO_INKLING2_GATE_MUL_OPT", "0")
     assert _gate_config(fake_cuda) == (1024, 4)
 

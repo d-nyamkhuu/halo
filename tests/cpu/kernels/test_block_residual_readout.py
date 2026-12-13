@@ -103,8 +103,7 @@ def test_split_h_kill_switch_and_rank_uniform(monkeypatch):
 
 
 def test_block_residual_strides_stay_specializable() -> None:
-    assert block_residual_mod._FWD_NO_SPECIALIZE == ["num_tokens", "num_blocks", "num_states"]
-    assert block_residual_mod._BWD_NO_SPECIALIZE == ["num_tokens", "num_blocks", "num_states"]
+    assert block_residual_mod._NO_SPECIALIZE == ["num_tokens", "num_blocks", "num_states"]
 
 
 if __name__ == "__main__":
