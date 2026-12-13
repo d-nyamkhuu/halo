@@ -1395,10 +1395,7 @@ class _Inkling2RelativeAttentionFactored(Function):
             e_ring = _ring_extent(extent)
             bias_ring = torch.empty((B * H, L, e_ring), dtype=q.dtype, device=q.device)
             _launch_build_bias_ring(rel_states_c, rel_proj_c, bias_ring, B, H, L, extent, e_ring)
-            use_wide_fwd = gqa > 1 and (
-                not split_dkv_heads or B * H * triton.cdiv(L, 128) >= 2 * device_sm_count(dev_idx)
-            )
-            bm, bn, nw, ns, two_loops = _fwd_tma_tiles(D, dev_idx, grouped=use_wide_fwd)
+            bm, bn, nw, ns, two_loops = _fwd_tma_tiles(D, dev_idx, grouped=gqa > 1 and not split_dkv_heads)
             _rel_attn_fwd_tma_kernel[(triton.cdiv(L, bm), B * H)](
                 _make_3d_desc(q, [B * H, L, D], [1, bm, D]),
                 _make_3d_desc(k, [B * KV_H, L, D], [1, bn, D]),
