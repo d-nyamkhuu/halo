@@ -21,10 +21,15 @@ from halo.log import report_backend
 
 logger = logging.getLogger(__name__)
 
-# Small-batch token cap: Inkling 2 Mini is CPU/launch-bound at 1024x1..4096x1 and GPU-bound (>=99% active) above 4096.
+# Small-batch token cap: Inkling 2 Mini is CPU/launch-bound at 1024x1..4096x1 on 80-96 GiB GPUs, and at 8192x1 on
+# large-HBM GPUs (>=140 GiB, e.g. B200/B300) where gc_plan turns off checkpointing with 50+ GiB headroom.
 DEFAULT_CUDA_GRAPH_MAX_TOKENS = 4096
-# Keep >=12 GiB free before capturing on >=32 GiB GPUs (or >=25% free on smaller test GPUs) so capture never OOMs.
+_LARGE_HBM_BYTES = 140 * 2**30
+_LARGE_HBM_CUDA_GRAPH_MAX_TOKENS = 8192
+# Keep >=12 GiB free before capturing <=4096 tokens on >=32 GiB GPUs (or >=25% free on smaller test GPUs), and
+# >=96 GiB free+slack before capturing >4096 tokens so whole-trunk graph pool allocations never risk OOM.
 _MIN_FREE_BYTES = 12 * 2**30
+_LARGE_HBM_MIN_FREE_BYTES = 96 * 2**30
 _SMALL_GPU_THRESHOLD_BYTES = 32 * 2**30
 # Cap packed static trainable-grad buffer at 2 GiB (LoRA is ~30 MiB; full-FT 25B would exceed this and stay eager).
 _MAX_TRAINABLE_GRAD_BYTES = 2 * 2**30
@@ -309,8 +314,20 @@ def _fast_replay_eligible(model: nn.Module, captured: _CapturedTrunk) -> bool:
     )
 
 
-def _has_memory_headroom(device: torch.device) -> bool:
+def _resolved_max_tokens(device: torch.device, max_tokens: int | None) -> int:
+    if max_tokens is not None:
+        return max_tokens
+    total_bytes = torch.cuda.get_device_properties(device).total_memory
+    if total_bytes >= _LARGE_HBM_BYTES:
+        return _LARGE_HBM_CUDA_GRAPH_MAX_TOKENS
+    return DEFAULT_CUDA_GRAPH_MAX_TOKENS
+
+
+def _has_memory_headroom(device: torch.device, num_tokens: int = DEFAULT_CUDA_GRAPH_MAX_TOKENS) -> bool:
     free_bytes, total_bytes = torch.cuda.mem_get_info(device)
+    if num_tokens > DEFAULT_CUDA_GRAPH_MAX_TOKENS:
+        slack = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+        return total_bytes >= _LARGE_HBM_BYTES and (free_bytes + slack) >= _LARGE_HBM_MIN_FREE_BYTES
     min_free = _MIN_FREE_BYTES if total_bytes >= _SMALL_GPU_THRESHOLD_BYTES else int(total_bytes * 0.25)
     return free_bytes >= min_free
 
@@ -345,7 +362,8 @@ def _capture_trunk(
     if not trainable_params and not inputs_embeds.requires_grad:
         return None
     device = inputs_embeds.device
-    if not _has_memory_headroom(device):
+    num_tokens = int(inputs_embeds.shape[0]) * int(inputs_embeds.shape[1])
+    if not _has_memory_headroom(device, num_tokens):
         report_backend("inkling2_cudagraph", "eager", reason="low_memory_headroom")
         return None
 
@@ -410,6 +428,9 @@ def _capture_trunk(
                 torch.autograd.grad(w_out, grad_targets, grad_outputs=w_grad, allow_unused=True)
             del w_obj, w_out, w_grad
 
+        capture_stream.synchronize()
+        torch.cuda.empty_cache()
+
         _clear_position_caches(static_pos_ids)
         with (
             torch.cuda.graph(fwd_graph, pool=pool, stream=capture_stream),
@@ -463,7 +484,7 @@ def run_graphed_inkling2_text_model(
     kwargs: dict[str, Any],
     *,
     supports_attention: Callable[[nn.Module, torch.Tensor], bool],
-    max_tokens: int = DEFAULT_CUDA_GRAPH_MAX_TOKENS,
+    max_tokens: int | None = None,
 ):
     """Run ``model`` through a captured forward/backward CUDA graph when eligible, else fall back to ``upstream``."""
     if not inkling2_cuda_graphs_enabled():
@@ -506,8 +527,9 @@ def run_graphed_inkling2_text_model(
         return None
     batch, seq_len = int(ref_tensor.shape[0]), int(ref_tensor.shape[1])
     num_tokens = batch * seq_len
-    if num_tokens <= 0 or num_tokens > max_tokens:
-        if num_tokens > max_tokens:
+    effective_max_tokens = _resolved_max_tokens(ref_tensor.device, max_tokens)
+    if num_tokens <= 0 or num_tokens > effective_max_tokens:
+        if num_tokens > effective_max_tokens:
             report_backend("inkling2_cudagraph", "eager", reason="tokens_above_threshold", tokens=num_tokens)
         return None
     # ``_cuda_document_limits`` avoids host-syncing ``torch.nonzero`` only on single-row (B=1) packed/unpacked inputs.

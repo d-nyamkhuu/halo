@@ -16,7 +16,9 @@ from halo.models.families.inkling2_cudagraph import (
     _ALLOWED_KWARGS,
     DEFAULT_CUDA_GRAPH_MAX_TOKENS,
     _clear_position_caches,
+    _has_memory_headroom,
     _pack_grads_for_graph,
+    _resolved_max_tokens,
     _trunk_submodules_eligible,
     clear_inkling2_cuda_graphs,
     get_inkling2_cuda_graph_stats,
@@ -158,6 +160,24 @@ def test_allowed_kwargs_accepts_sft_loss_kwargs_and_rejects_attention_overrides(
         assert key in _ALLOWED_KWARGS
     for key in ("seq_idx", "cu_seq_lens_q", "cu_seq_lens_k", "tree_attention"):
         assert key not in _ALLOWED_KWARGS
+
+
+def test_memory_scaled_max_tokens_and_headroom(monkeypatch):
+    dev = torch.device("cuda", 0)
+    for total_gib, expected in ((80, 4096), (96, 4096), (178, 8192), (288, 8192)):
+        monkeypatch.setattr(
+            torch.cuda, "get_device_properties", lambda _d, g=total_gib: SimpleNamespace(total_memory=g * 2**30)
+        )
+        assert _resolved_max_tokens(dev, None) == expected
+        assert _resolved_max_tokens(dev, 2048) == 2048
+
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d=None: 57 * 2**30)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d=None: 51 * 2**30)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None: (121 * 2**30, 178 * 2**30))
+    assert _has_memory_headroom(dev, 8192) is True
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None: (80 * 2**30, 141 * 2**30))
+    assert _has_memory_headroom(dev, 8192) is False
+    assert _has_memory_headroom(dev, 4096) is True
 
 
 if __name__ == "__main__":
