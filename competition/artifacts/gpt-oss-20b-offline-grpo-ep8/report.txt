@@ -1,0 +1,8 @@
+gpt-oss-20b-offline-grpo-ep8: base 4a6c0a604202, head 89e4fa63520e
+point                   base samples/s/GPU  head samples/s/GPU  speedup  base GiB  head GiB  checks
+seq 6k, batch 8                       16.1                23.7    1.465      68.7      40.4  finite_loss ok, batch_digests ok, step1_loss ok
+gain (geometric mean over 1 of 1 points): -
+FAIL PREVIEW at 1 repeat per side, never a judged result. One launch a side has no spread: each point's speedup is the ratio of its two launches, with no noise margin and no verdict; loss_mean, where the row lists it, is not computed; a loss or signal check's band is its floor alone, so a FAIL there may be noise to confirm at 2 repeats
+
+No result block:
+- a check failed: PREVIEW at 1 repeat per side, never a judged result. One launch a side has no spread: each point's speedup is the ratio of its two launches, with no noise margin and no verdict; loss_mean, where the row lists it, is not computed; a loss or signal check's band is its floor alone, so a FAIL there may be noise to confirm at 2 repeats

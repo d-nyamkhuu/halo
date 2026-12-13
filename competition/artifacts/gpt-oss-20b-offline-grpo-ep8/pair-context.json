@@ -1,0 +1,55 @@
+{
+  "note": "Discarded warm-ups are for context only. Each mean covers steps 2\u2013100.",
+  "pairs": [
+    {
+      "launch": "warm-up",
+      "directories": [
+        "warm-up-base",
+        "warm-up-head"
+      ],
+      "step1": [
+        0.03293650224804878,
+        0.033264726400375366
+      ],
+      "means_2_100": [
+        -0.13057462560633817,
+        -0.13056693141433326
+      ],
+      "tip_minus_base": 7.694192004914502e-06,
+      "abs_percent": 0.0058925629456608765,
+      "digests_equal": true
+    },
+    {
+      "launch": "measured 1",
+      "directories": [
+        "base-1",
+        "head-1"
+      ],
+      "step1": [
+        0.03293650224804878,
+        0.033264726400375366
+      ],
+      "means_2_100": [
+        -0.13029653895081897,
+        -0.13056935057646096
+      ],
+      "tip_minus_base": -0.00027281162564199435,
+      "abs_percent": 0.20937749217188983,
+      "digests_equal": true
+    }
+  ],
+  "same_sha_spreads": {
+    "base": {
+      "low": -0.13057462560633817,
+      "high": -0.13029653895081897,
+      "range_abs": 0.0002780866555192052,
+      "range_percent_of_first": 0.21297143624029408
+    },
+    "head": {
+      "low": -0.13056935057646096,
+      "high": -0.13056693141433326,
+      "range_abs": 2.4191621277036557e-06,
+      "range_percent_of_first": 0.0018528138032338616
+    }
+  }
+}
