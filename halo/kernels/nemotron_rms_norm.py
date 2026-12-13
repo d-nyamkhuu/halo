@@ -15,7 +15,7 @@ import triton
 import triton.language as tl
 
 from halo.env import env_flag
-from halo.hardware import device_capability, device_sm_count
+from halo.hardware import device_sm_count
 from halo.kernels.triton_fast_launch import launch_triton_fast
 from halo.log import report_backend
 
@@ -27,16 +27,8 @@ class _ArchTuning:
     bwd_ctas_per_sm: int
 
 
-# Per-(major, minor) tuning across Hopper (SM90), datacenter Blackwell (SM100/103), and workstation Blackwell (SM120),
-# plus a conservative portable fallback for any other architecture.
-# bwd_ctas_per_sm=2 keeps 1 balanced wave (n_regs=80 @ 8 warps = 20,480 regs/CTA -> <=3 CTAs/SM max) and halves
-# the partial weight-gradient reduction buffer.
-_ARCH_TUNING: dict[tuple[int, int], _ArchTuning] = {
-    (9, 0): _ArchTuning(fwd_warps=8, bwd_warps=8, bwd_ctas_per_sm=2),
-    (10, 0): _ArchTuning(fwd_warps=8, bwd_warps=8, bwd_ctas_per_sm=2),
-    (10, 3): _ArchTuning(fwd_warps=8, bwd_warps=8, bwd_ctas_per_sm=2),
-    (12, 0): _ArchTuning(fwd_warps=8, bwd_warps=8, bwd_ctas_per_sm=2),
-}
+# Uniform tuning across SM90, SM100/103, SM120, and portable fallback: bwd_ctas_per_sm=2 keeps 1 balanced wave
+# (n_regs=80 @ 8 warps = 20,480 regs/CTA -> <=3 CTAs/SM max) and halves the partial weight-gradient reduction buffer.
 _PORTABLE_TUNING = _ArchTuning(fwd_warps=8, bwd_warps=8, bwd_ctas_per_sm=2)
 
 
@@ -62,10 +54,8 @@ def nemotron_norm_fusion_enabled() -> bool:
     return env_flag("HALO_NEMOTRON_NORM_FUSION", default=True)
 
 
-def _arch_tuning(device: torch.device) -> _ArchTuning:
-    if device.type != "cuda":
-        return _PORTABLE_TUNING
-    return _ARCH_TUNING.get(device_capability(device.index), _PORTABLE_TUNING)
+def _arch_tuning(_device: torch.device) -> _ArchTuning:
+    return _PORTABLE_TUNING
 
 
 def _warps_for_block(block: int, target_warps: int) -> int:
@@ -74,12 +64,6 @@ def _warps_for_block(block: int, target_warps: int) -> int:
     if block <= 1024:
         return min(4, target_warps)
     return target_warps
-
-
-def _device_index(device: torch.device) -> int | None:
-    if device.type != "cuda":
-        return None
-    return torch.cuda.current_device() if device.index is None else device.index
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -182,7 +166,7 @@ class _NemotronRMSNormFn(torch.autograd.Function):
                 (n_rows,),
                 (x_c.dtype, w_c.dtype, width, block, num_warps),
                 (x_c, w_c, y, rstd, n_rows, float(eps), width, block),
-                device_index=_device_index(x_c.device),
+                device_index=x_c.device.index,
                 kwargs={"num_warps": num_warps},
             )
         ctx.save_for_backward(x_c, w_c, rstd)
@@ -250,7 +234,7 @@ class _NemotronRMSNormFn(torch.autograd.Function):
                 need_dx,
                 compute_dw,
             ),
-            device_index=_device_index(x_c.device),
+            device_index=x_c.device.index,
             kwargs={"num_warps": num_warps},
         )
         dx_out = dx.view(orig_shape) if need_dx else None

@@ -30,7 +30,6 @@ logger = logging.getLogger(__name__)
 
 MXFP8_BLOCK_SIZE = 32
 _WARPS_4 = {"num_warps": 4}
-_WARPS_8 = {"num_warps": 8}
 
 # Exact (major, minor) Blackwell capabilities with native block-scaled MXFP8 MMA.
 # (12, 1) is supported via HALO_FP8_EXPERTS=1; Hopper (9, 0) and older stay on BF16.

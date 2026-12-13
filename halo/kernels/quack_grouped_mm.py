@@ -94,10 +94,6 @@ _fast_plan_cache: dict[tuple, tuple] = {}
 _sm90_tile_semaphores: dict[tuple[int, int], torch.Tensor] = {}
 
 
-def _report_backend(component: str, choice: str, **detail: object) -> None:
-    report_backend(component, choice, **detail)
-
-
 def _format_schedule(sched: QuackScheduleConfig, cap: tuple[int, int]) -> str:
     mode = ("clc" if cap[0] >= 10 else "dynamic") if sched.dynamic_scheduler else "static"
     return f"{sched.tile_m}x{sched.tile_n},c{sched.cluster_m}x{sched.cluster_n},{mode}"
@@ -607,7 +603,7 @@ def _launch_quack_fast(
     uses_semaphore = sched.dynamic_scheduler and cap[0] <= 9
     sem = _acquire_zeroed_tile_semaphore(mat_a.device) if uses_semaphore else None
 
-    _report_backend("grouped_mm", "quack", schedule=_format_schedule(sched, cap), patch=patch_state)
+    report_backend("grouped_mm", "quack", schedule=_format_schedule(sched, cap), patch=patch_state)
 
     # Cold call: delegate full validation, CuTe-DSL compilation, and plan construction to upstream quack.gemm.gemm.
     plan = gemm_dispatch(
@@ -691,7 +687,7 @@ def quack_grouped_mm_2d3d(
         if patch_state == PATCH_STATE_UNUSABLE:
             raise RuntimeError("QuACK ragged-TMA patch state is UNUSABLE.")
         sched = resolve_quack_schedule(mat_a.device.index, varlen_m=True, ep_size=ep_size, total_rows=M, num_experts=E)
-        _report_backend(
+        report_backend(
             "grouped_mm",
             "quack",
             schedule=_format_schedule(sched, device_capability(mat_a.device.index)),
@@ -749,7 +745,7 @@ def quack_grouped_mm_2d2d(
         sched = resolve_quack_schedule(
             mat_a.device.index, varlen_m=False, ep_size=ep_size, total_rows=M, num_experts=E
         )
-        _report_backend(
+        report_backend(
             "grouped_mm",
             "quack",
             schedule=_format_schedule(sched, device_capability(mat_a.device.index)),

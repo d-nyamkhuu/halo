@@ -129,7 +129,6 @@ class OfflineGRPOTrainer(
         pc = self.parallelism_config
         eligible = (
             getattr(self, "_packs_offline_rows", False)
-            and config.gradient_checkpointing
             and self.args.gradient_accumulation_steps == 1
             and self.args.per_device_train_batch_size > 1
             and not pc.is_tp_mode

@@ -10,7 +10,6 @@ import triton
 import triton.language as tl
 
 from halo.env import env_flag
-from halo.hardware import device_capability
 from halo.kernels.histogram import sync_free_bincount
 from halo.kernels.triton_fast_launch import launch_triton_fast
 
@@ -19,14 +18,7 @@ _UNPERMUTE_ROWS_PER_CTA = 4
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
 _SMALL_INDEX_ROWS = 16
 _SCATTER_MAX_TOP_K = 16
-# Per-(major, minor) (BLOCK_H, num_warps) for 1-read token-scatter permute: 128-bit vectorized loads/stores
-# (1024 BF16 elems / 128 threads = 16 B/thread) at full occupancy on SM90, SM100/103, and SM120.
-_SCATTER_CONFIG_BY_CAP: dict[tuple[int, int], tuple[int, int]] = {
-    (9, 0): (1024, 4),
-    (10, 0): (1024, 4),
-    (10, 3): (1024, 4),
-    (12, 0): (1024, 4),
-}
+# 128-bit vectorized loads/stores (1024 BF16 elems / 128 threads = 16 B/thread) across SM90, SM100/103, and SM120.
 _SCATTER_PORTABLE_CONFIG = (1024, 4)
 
 
@@ -35,10 +27,8 @@ def moe_scatter_permute_enabled() -> bool:
     return env_flag("HALO_MOE_SCATTER_PERMUTE", default=True)
 
 
-def _scatter_permute_config(device: torch.device) -> tuple[int, int]:
-    if device.type != "cuda":
-        return _SCATTER_PORTABLE_CONFIG
-    return _SCATTER_CONFIG_BY_CAP.get(device_capability(device.index), _SCATTER_PORTABLE_CONFIG)
+def _scatter_permute_config(_device: torch.device) -> tuple[int, int]:
+    return _SCATTER_PORTABLE_CONFIG
 
 
 @functools.cache

@@ -9,23 +9,14 @@ import torch
 import triton
 import triton.language as tl
 
-from halo.hardware import device_capability, device_sm_count
+from halo.hardware import device_sm_count
 from halo.kernels.triton_fast_launch import launch_triton_fast
 from halo.log import report_backend
 
 # Default rows per backward program (CPU/interpret fallback and test-overridable tiling knob).
 _DEFAULT_ROWS_PER_PROGRAM = 64
 _ROWS_PER_PROGRAM = _DEFAULT_ROWS_PER_PROGRAM
-
-# Per-(major, minor) target CTAs per SM for the persistent backward grid across Hopper (SM90),
-# datacenter Blackwell (SM100/103), and workstation Blackwell (SM120), plus a portable fallback.
-_BWD_CTAS_PER_SM_BY_CAP: dict[tuple[int, int], int] = {
-    (9, 0): 4,
-    (10, 0): 4,
-    (10, 3): 4,
-    (12, 0): 4,
-}
-_PORTABLE_BWD_CTAS_PER_SM = 4
+_BWD_CTAS_PER_SM = 4
 
 
 def _bwd_num_blocks(rows: int, num_groups: int, device: torch.device) -> int:
@@ -35,8 +26,7 @@ def _bwd_num_blocks(rows: int, num_groups: int, device: torch.device) -> int:
         return 0
     if device.type != "cuda" or _ROWS_PER_PROGRAM != _DEFAULT_ROWS_PER_PROGRAM:
         return triton.cdiv(rows, _ROWS_PER_PROGRAM)
-    ctas_per_sm = _BWD_CTAS_PER_SM_BY_CAP.get(device_capability(device.index), _PORTABLE_BWD_CTAS_PER_SM)
-    target_ctas = ctas_per_sm * device_sm_count(device.index)
+    target_ctas = _BWD_CTAS_PER_SM * device_sm_count(device.index)
     target_blocks = max(1, triton.cdiv(target_ctas, max(1, num_groups)))
     return min(rows, target_blocks)
 

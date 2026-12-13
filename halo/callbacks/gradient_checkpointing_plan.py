@@ -351,7 +351,6 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         self.plan: GradientCheckpointingPlan | None = None
         self._steps_begun = 0
         self._probe: StepMemoryProbe | None = None
-
         self._token_limit: int | None = None
 
     def select_for_packed_batch(self, model, tokens: int, rows: int) -> None:
@@ -395,8 +394,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         world = step_memory_across_ranks(reading)
         budget = plan_budget_bytes(world, self.total_device_bytes, self.context.ep_group_size)
         if self._token_limit is not None:
-            # Spend at most one third of the observed headroom. Allow 1.5x as many tokens,
-            # retaining another factor of two for the rest of the graph and routing skew.
+            # Spend at most one third of the observed headroom (safe up to 1.5x tokens while base token-scaled peak < headroom).
             budget = world.peak + (budget - world.peak) // 3
             logger.info("Packed checkpoint plan through %d tokens per rank", self._token_limit)
         every_n, unchecked_layers, predicted = resolve_plan_policy(
