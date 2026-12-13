@@ -95,65 +95,73 @@ def test_tma_tiles_and_kill_switch(monkeypatch):
                 (9, 0),
                 228 * 1024,
                 (64, 32, 4, 3, True),
-                (64, 32, 4, 3, True),
-                (32, 64, 4, 3, True),
-                (32, 64, 4, 3, False),
+                (64, 32, 4, 3, True, False),
+                (32, 64, 4, 3, True, False),
+                (32, 64, 4, 3, False, False),
             ),
             (
                 (9, 0),
                 80 * 1024,
                 (64, 32, 4, 2, True),
-                (64, 32, 4, 2, True),
-                (32, 64, 4, 2, True),
-                (32, 64, 4, 2, False),
+                (64, 32, 4, 2, True, False),
+                (32, 64, 4, 2, True, False),
+                (32, 64, 4, 2, False, False),
             ),
             (
                 (10, 0),
                 100 * 1024,
                 (64, 32, 4, 3, True),
-                (64, 32, 4, 2, True),
-                (32, 64, 8, 2, True),
-                (32, 64, 8, 2, True),
+                (64, 32, 4, 2, True, False),
+                (32, 64, 8, 2, True, False),
+                (32, 64, 8, 2, True, False),
+            ),
+            (
+                (10, 0),
+                140 * 1024,
+                (64, 32, 4, 3, True),
+                (64, 32, 4, 3, True, False),
+                (32, 64, 8, 2, True, False),
+                (32, 64, 4, 3, True, False),
             ),
             (
                 (10, 0),
                 228 * 1024,
                 (64, 32, 4, 3, True),
-                (64, 32, 4, 3, True),
-                (32, 64, 8, 2, True),
-                (32, 64, 4, 3, True),
+                (64, 64, 4, 3, True, True),
+                (64, 64, 8, 3, True, True),
+                (64, 64, 8, 3, True, True),
             ),
             (
                 (10, 3),
                 228 * 1024,
                 (64, 32, 4, 3, True),
-                (64, 32, 4, 3, True),
-                (32, 64, 8, 2, True),
-                (32, 64, 4, 3, True),
+                (64, 64, 4, 3, True, True),
+                (64, 64, 8, 3, True, True),
+                (64, 64, 8, 3, True, True),
             ),
             (
                 (12, 0),
                 99 * 1024,
                 (64, 32, 4, 2, False),
-                (64, 64, 8, 2, False),
-                (64, 64, 8, 2, False),
-                (64, 64, 8, 2, False),
+                (64, 64, 8, 2, False, False),
+                (64, 64, 8, 2, False, False),
+                (64, 64, 8, 2, False, False),
             ),
             (
                 (12, 1),
                 99 * 1024,
                 (64, 32, 4, 2, False),
-                (64, 64, 8, 2, False),
-                (64, 64, 8, 2, False),
-                (64, 64, 8, 2, False),
+                (64, 64, 8, 2, False, False),
+                (64, 64, 8, 2, False, False),
+                (64, 64, 8, 2, False, False),
             ),
             (
                 (13, 0),
                 99 * 1024,
                 (64, 32, 4, 2, False),
-                (64, 32, 4, 2, False),
-                (32, 64, 8, 2, False),
-                (32, 64, 8, 2, False),
+                (64, 32, 4, 2, False, False),
+                (32, 64, 8, 2, False, False),
+                (32, 64, 8, 2, False, False),
             ),
         ):
             rel_attn.device_capability.cache_clear()
@@ -164,18 +172,28 @@ def test_tma_tiles_and_kill_switch(monkeypatch):
                 patch.object(torch.cuda, "get_device_properties", return_value=props),
             ):
                 monkeypatch.delenv("HALO_INKLING2_FWD_128", raising=False)
+                monkeypatch.delenv("HALO_INKLING2_BWD_WS", raising=False)
+                monkeypatch.delenv("HALO_INKLING2_DKV_4W", raising=False)
                 assert rel_attn._fwd_tma_tiles(128, 0) == exp_fwd
                 wide = cap in ((10, 0), (10, 3)) and smem >= 112 * 1024
                 assert rel_attn._fwd_tma_tiles(128, 0, grouped=True) == ((128, 32, 4, 3, True) if wide else exp_fwd)
                 monkeypatch.setenv("HALO_INKLING2_FWD_128", "0")
                 assert rel_attn._fwd_tma_tiles(128, 0, grouped=True) == exp_fwd
-                assert rel_attn._bwd_dq_tma_tiles(128, 0) == exp_dq
+                dq_tiles = rel_attn._bwd_dq_tma_tiles(128, 0)
+                assert dq_tiles == exp_dq
+                # dbias_ring width is ceil(extent/64)*64 + 64, so BLOCK_M > 64 would collide on cyclic writes.
+                assert dq_tiles[0] <= 64
                 assert rel_attn._bwd_dkv_tma_tiles(128, 0, True) == exp_dkv_split
-                monkeypatch.delenv("HALO_INKLING2_DKV_4W", raising=False)
                 assert rel_attn._bwd_dkv_tma_tiles(128, 0, False) == exp_dkv_grp
                 if cap in ((10, 0), (10, 3)):
+                    monkeypatch.setenv("HALO_INKLING2_BWD_WS", "0")
+                    dq_stages = 3 if smem >= 112 * 1024 else 2
+                    assert rel_attn._bwd_dq_tma_tiles(128, 0) == (64, 32, 4, dq_stages, True, False)
+                    assert rel_attn._bwd_dkv_tma_tiles(128, 0, True) == (32, 64, 8, 2, True, False)
+                    exp_grp_no_ws = (32, 64, 4, 3, True, False) if smem >= 112 * 1024 else (32, 64, 8, 2, True, False)
+                    assert rel_attn._bwd_dkv_tma_tiles(128, 0, False) == exp_grp_no_ws
                     monkeypatch.setenv("HALO_INKLING2_DKV_4W", "0")
-                    assert rel_attn._bwd_dkv_tma_tiles(128, 0, False) == (32, 64, 8, 2, True)
+                    assert rel_attn._bwd_dkv_tma_tiles(128, 0, False) == (32, 64, 8, 2, True, False)
     finally:
         rel_attn.device_capability.cache_clear()
         rel_attn.device_smem_optin_bytes.cache_clear()

@@ -866,6 +866,7 @@ def _rel_attn_bwd_dq_dbias_tma_kernel(
     TWO_LOOPS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    WARP_SPECIALIZE: tl.constexpr = False,
 ):
     """Zero-spill Ring-TMA ``dQ`` + ``dbias_ring`` pass with hardware TMA loads and stores (zero scalar ``b16`` ops)."""
     q_tile = (tl.num_programs(0) - 1 - tl.program_id(0)) if REVERSE_CAUSAL else tl.program_id(0)
@@ -895,7 +896,7 @@ def _rel_attn_bwd_dq_dbias_tma_kernel(
     offs_n_rel = tl.arange(0, BLOCK_N)
 
     if TWO_LOOPS:
-        for kv0 in tl.range(kv_lo, nobias_hi, BLOCK_N):
+        for kv0 in tl.range(kv_lo, nobias_hi, BLOCK_N, warp_specialize=WARP_SPECIALIZE):
             offs_n = kv0 + offs_n_rel
             n_mask = offs_n < L
             k = desc_k.load([bkv, kv0, 0]).reshape(BLOCK_N, HEAD_DIM)
@@ -910,7 +911,7 @@ def _rel_attn_bwd_dq_dbias_tma_kernel(
             ds = p * (dp - delta[:, None])
             dq = tl.dot(ds.to(k.dtype), k, acc=dq)
 
-        for kv0 in tl.range(nobias_hi, kv_hi, BLOCK_N):
+        for kv0 in tl.range(nobias_hi, kv_hi, BLOCK_N, warp_specialize=WARP_SPECIALIZE):
             offs_n = kv0 + offs_n_rel
             n_mask = offs_n < L
             k = desc_k.load([bkv, kv0, 0]).reshape(BLOCK_N, HEAD_DIM)
@@ -989,6 +990,7 @@ def _rel_attn_bwd_dkv_tma_kernel(
     TWO_LOOPS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    WARP_SPECIALIZE: tl.constexpr = False,
 ):
     """Transposed Ring-TMA ``dKV`` pass (``qkT = k @ q^T``, ``dpT = v @ do^T``) loading ``bias_ring`` at constant
     ring column ``c0 = kv0 % E_ring`` via hardware TMA with pre-loop binary search on monotonic ``first``."""
@@ -1046,7 +1048,7 @@ def _rel_attn_bwd_dkv_tma_kernel(
         bh = b * H + h
 
         if TWO_LOOPS:
-            for q0 in tl.range(q_lo, bias_hi, BLOCK_M):
+            for q0 in tl.range(q_lo, bias_hi, BLOCK_M, warp_specialize=WARP_SPECIALIZE):
                 offs_m = q0 + offs_m_rel
                 m_mask = offs_m < L
                 first_q = tl.load(first_base + offs_m, mask=m_mask, other=L)
@@ -1071,7 +1073,7 @@ def _rel_attn_bwd_dkv_tma_kernel(
                 dsT = pT * (dpT - delta[None, :])
                 dk = tl.dot(dsT.to(q.dtype), q, acc=dk)
 
-            for q0 in tl.range(bias_hi, q_hi, BLOCK_M):
+            for q0 in tl.range(bias_hi, q_hi, BLOCK_M, warp_specialize=WARP_SPECIALIZE):
                 offs_m = q0 + offs_m_rel
                 m_mask = offs_m < L
                 first_q = tl.load(first_base + offs_m, mask=m_mask, other=L)
@@ -1179,40 +1181,48 @@ def _fwd_tma_tiles(head_dim: int, device_index: int, *, grouped: bool = False) -
     return (64, 32, 4, 2, False)
 
 
-def _bwd_dq_tma_tiles(head_dim: int, device_index: int) -> tuple[int, int, int, int, bool]:
-    """Return ``(BLOCK_M, BLOCK_N, num_warps, num_stages, two_loops)`` for zero-spill Ring-TMA backward ``dQ``."""
+def _bwd_dq_tma_tiles(head_dim: int, device_index: int) -> tuple[int, int, int, int, bool, bool]:
+    """Return ``(BLOCK_M, BLOCK_N, num_warps, num_stages, two_loops, warp_specialize)`` for Ring-TMA backward ``dQ``."""
     cap = device_capability(device_index)
     smem = device_smem_optin_bytes(device_index)
     if head_dim < 128:
-        return (64, 64, 4, 2, cap not in ((12, 0), (12, 1)))
+        return (64, 64, 4, 2, cap not in ((12, 0), (12, 1)), False)
     if cap == (9, 0):
         stages = 3 if smem >= 112 * 1024 else 2
-        return (64, 32, 4, stages, True)
+        return (64, 32, 4, stages, True, False)
     if cap in ((10, 0), (10, 3)):
+        # Keep BLOCK_M=64 to stay collision-free on dbias_ring (E_ring = ceil(extent/64)*64 + 64); 64x64 w4s3 WS=1
+        # compiles with 0 spills and 164.7 KiB max SMEM (never use BM=128 or s=2 WS=1 here).
+        if head_dim == 128 and smem >= 168 * 1024 and env_flag("HALO_INKLING2_BWD_WS", True):
+            return (64, 64, 4, 3, True, True)
         stages = 3 if smem >= 112 * 1024 else 2
-        return (64, 32, 4, stages, True)
+        return (64, 32, 4, stages, True, False)
     if cap in ((12, 0), (12, 1)):
-        return (64, 64, 8, 2, False)
-    return (64, 32, 4, 2, False)
+        return (64, 64, 8, 2, False, False)
+    return (64, 32, 4, 2, False, False)
 
 
-def _bwd_dkv_tma_tiles(head_dim: int, device_index: int, split_heads: bool) -> tuple[int, int, int, int, bool]:
-    """Return ``(BLOCK_M, BLOCK_N, num_warps, num_stages, two_loops)`` for Ring-TMA backward ``dKV``."""
+def _bwd_dkv_tma_tiles(head_dim: int, device_index: int, split_heads: bool) -> tuple[int, int, int, int, bool, bool]:
+    """Return ``(BLOCK_M, BLOCK_N, num_warps, num_stages, two_loops, warp_specialize)`` for Ring-TMA backward ``dKV``."""
     cap = device_capability(device_index)
     smem = device_smem_optin_bytes(device_index)
     if head_dim < 128:
-        return (64, 64, 4, 2, cap not in ((12, 0), (12, 1)))
+        return (64, 64, 4, 2, cap not in ((12, 0), (12, 1)), False)
     if cap == (9, 0):
         stages = 3 if smem >= 96 * 1024 else 2
-        return (32, 64, 4, stages, split_heads)
+        return (32, 64, 4, stages, split_heads, False)
     if cap in ((10, 0), (10, 3)):
-        # SM100 uses 255 registers with 86 spills here but beats the eight-warp unsplit D128 grid.
+        # SM100 64x64 w8s3 WS=1 eliminates all 86 register spills (168 regs, 157.6 KiB SMEM, 512 TMEM) for both
+        # grouped and split-head dKV while remaining bitwise identical to 32x64.
+        if head_dim == 128 and smem >= 168 * 1024 and env_flag("HALO_INKLING2_BWD_WS", True):
+            return (64, 64, 8, 3, True, True)
+        # Fallback: SM100 uses 255 registers with 86 spills here but beats the eight-warp unsplit D128 grid.
         if not split_heads and head_dim == 128 and smem >= 112 * 1024 and env_flag("HALO_INKLING2_DKV_4W", True):
-            return (32, 64, 4, 3, True)
-        return (32, 64, 8, 2, True)
+            return (32, 64, 4, 3, True, False)
+        return (32, 64, 8, 2, True, False)
     if cap in ((12, 0), (12, 1)):
-        return (64, 64, 8, 2, False)
-    return (32, 64, 8, 2, False)
+        return (64, 64, 8, 2, False, False)
+    return (32, 64, 8, 2, False, False)
 
 
 def _make_3d_desc(t: torch.Tensor, shape: list[int], block_shape: list[int]):
@@ -1336,7 +1346,7 @@ def _choose_split_dkv(
     if device is not None and device.type == "cuda" and inkling2_triton_attn_tma_enabled():
         dev_idx = _resolve_device_index(device)
         if device_capability(dev_idx) >= (9, 0) and D >= 64:
-            _, bn, _, _, _ = _bwd_dkv_tma_tiles(D, dev_idx, False)
+            _, bn, _, _, _, _ = _bwd_dkv_tma_tiles(D, dev_idx, False)
             grouped_ctas = B * KV_H * triton.cdiv(L, bn)
             if grouped_ctas >= 8 * device_sm_count(dev_idx):
                 return False
@@ -1385,7 +1395,10 @@ class _Inkling2RelativeAttentionFactored(Function):
             e_ring = _ring_extent(extent)
             bias_ring = torch.empty((B * H, L, e_ring), dtype=q.dtype, device=q.device)
             _launch_build_bias_ring(rel_states_c, rel_proj_c, bias_ring, B, H, L, extent, e_ring)
-            bm, bn, nw, ns, two_loops = _fwd_tma_tiles(D, dev_idx, grouped=gqa > 1 and not split_dkv_heads)
+            use_wide_fwd = gqa > 1 and (
+                not split_dkv_heads or B * H * triton.cdiv(L, 128) >= 2 * device_sm_count(dev_idx)
+            )
+            bm, bn, nw, ns, two_loops = _fwd_tma_tiles(D, dev_idx, grouped=use_wide_fwd)
             _rel_attn_fwd_tma_kernel[(triton.cdiv(L, bm), B * H)](
                 _make_3d_desc(q, [B * H, L, D], [1, bm, D]),
                 _make_3d_desc(k, [B * KV_H, L, D], [1, bn, D]),
@@ -1504,7 +1517,7 @@ class _Inkling2RelativeAttentionFactored(Function):
             dbias_ring = torch.empty((B * H, L, e_ring), dtype=q.dtype, device=q.device) if needs_dbias else bias_ring
 
             if needs_dq or needs_dbias:
-                bm, bn, nw, ns, two_loops = _bwd_dq_tma_tiles(D, dev_idx)
+                bm, bn, nw, ns, two_loops, dq_ws = _bwd_dq_tma_tiles(D, dev_idx)
                 _rel_attn_bwd_dq_dbias_tma_kernel[(triton.cdiv(L, bm), B * H)](
                     _make_3d_desc(q, [B * H, L, D], [1, bm, D]),
                     _make_3d_desc(k, [B * KV_H, L, D], [1, bn, D]),
@@ -1532,13 +1545,14 @@ class _Inkling2RelativeAttentionFactored(Function):
                     TWO_LOOPS=two_loops,
                     BLOCK_M=bm,
                     BLOCK_N=bn,
+                    WARP_SPECIALIZE=dq_ws,
                     num_warps=nw,
                     num_stages=ns,
                 )
 
             if needs_dk or needs_dv:
                 split = ctx.split_dkv_heads and gqa > 1
-                dkv_bm, dkv_bn, dkv_nw, dkv_ns, dkv_two_loops = _bwd_dkv_tma_tiles(D, dev_idx, split)
+                dkv_bm, dkv_bn, dkv_nw, dkv_ns, dkv_two_loops, dkv_ws = _bwd_dkv_tma_tiles(D, dev_idx, split)
                 if split:
                     dk_buf = torch.empty((B, H, L, D), dtype=torch.float32, device=q.device)
                     dv_buf = torch.empty((B, H, L, D), dtype=torch.float32, device=q.device)
@@ -1575,6 +1589,7 @@ class _Inkling2RelativeAttentionFactored(Function):
                     TWO_LOOPS=dkv_two_loops,
                     BLOCK_M=dkv_bm,
                     BLOCK_N=dkv_bn,
+                    WARP_SPECIALIZE=dkv_ws,
                     num_warps=dkv_nw,
                     num_stages=dkv_ns,
                 )
