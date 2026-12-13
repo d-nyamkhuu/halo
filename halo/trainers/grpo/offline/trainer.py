@@ -44,6 +44,7 @@ from halo.data.collators.offline_grpo import (
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
@@ -303,6 +304,7 @@ class OfflineGRPOTrainer(
             if self.ref_model is not None:
                 self.ref_model.to("cpu")
                 self.ref_model = None
+        self._warm_trl_logprob_kernels()
 
     def _loss_logits_width(self) -> LogitsWidth | None:
         """One logit past the completion is kept for the next-token shift. ``None`` under PP, where the last stage's
@@ -461,6 +463,8 @@ class OfflineGRPOTrainer(
             logits = logits[:, :-1, :]  # (B, L-1, V)
 
             input_ids = input_ids[:, -logits_to_keep:]
+            if env_flag("HALO_TRL_LOGPROB_WARM", True):  # offset 0 and stride T: one Triton class per row count
+                input_ids = input_ids.clone(memory_format=torch.contiguous_format)
             logits = logits[:, -logits_to_keep:]
             selected_logps = selective_log_softmax(logits, input_ids)
         else:
@@ -471,6 +475,21 @@ class OfflineGRPOTrainer(
             else:
                 selected_logps, _ = self._chunked_completion_logps(model, input_ids, attention_mask, logits_to_keep)
         return selected_logps
+
+    def _warm_trl_logprob_kernels(self) -> None:
+        """Compiles TRL's ``logprob_entropy`` forward and backward for each row-count class (1, other, multiple of 16)
+        at init, so variable completion lengths never compile mid-step. ``HALO_TRL_LOGPROB_WARM=0`` skips it."""
+        device = self.accelerator.device
+        if not (self._scores_full_logits and env_flag("HALO_TRL_LOGPROB_WARM", True)) or device.type != "cuda":
+            return
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        weight = unwrapped.get_output_embeddings().weight
+        dtype = torch.bfloat16 if self.args.bf16 else torch.float16 if self.args.fp16 else weight.dtype
+        vocab = self._head_transform(unwrapped).vocab_size or weight.shape[0]
+        with torch.enable_grad():
+            for rows in (1, 2, 16):
+                logits = torch.zeros(1, rows, vocab, dtype=dtype, device=device, requires_grad=True)
+                selective_log_softmax(logits, torch.zeros(1, rows, dtype=torch.long, device=device)).sum().backward()
 
     @property
     def _scores_full_logits(self) -> bool:
