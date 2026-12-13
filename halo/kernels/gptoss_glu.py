@@ -15,14 +15,7 @@ import halo.kernels.moe_permute as _moe_permute
 from halo.env import env_flag
 from halo.kernels.fused_glu import fused_glu_enabled, gptoss_glu_eager
 from halo.kernels.moe_permute import MoEExpertBiasGather
-
-try:
-    from halo.kernels.triton_fast_launch import launch_triton_fast
-except ImportError:
-
-    def launch_triton_fast(jit_fn, grid, _cache_key, args, *, device_index, kwargs=None):
-        jit_fn[grid](*args, **(kwargs or {}))
-
+from halo.kernels.triton_fast_launch import launch_triton_fast
 
 _FWD_BLOCK_M = 256
 _FWD_NUM_WARPS = 4
@@ -30,12 +23,6 @@ _FWD_NUM_WARPS = 4
 # (139 -> ~32 regs), and higher SPLIT_R breaks routing-skew tail stragglers on wide Hopper/Blackwell GPUs.
 _BWD_BLOCK_M = 256
 _BWD_NUM_WARPS = 4
-_FWD_KWARGS = {"num_warps": _FWD_NUM_WARPS}
-_BWD_KWARGS = {"num_warps": _BWD_NUM_WARPS}
-_SPLIT_R_MIN_ROWS_PER_SPLIT = 64
-_SPLIT_R_MAX_PROGRAMS = 1024
-_SPLIT_R_SMS_MULT = 8
-_SPLIT_R_CAP = 32
 
 _BALANCED_GLU_MIN_ROWS = 32
 _BALANCED_GLU_SM_MULT = 8
@@ -60,13 +47,6 @@ def _glu_balanced_config(device: torch.device | None) -> tuple[int, int, int, in
     if device is None or device.type != "cuda":
         return _GLU_BALANCED_FALLBACK
     return _GLU_BALANCED_CONFIGS.get(_hardware.device_capability(device), _GLU_BALANCED_FALLBACK)
-
-
-def _max_split_programs(device: torch.device | None) -> int:
-    if device is None or device.type != "cuda":
-        return _SPLIT_R_MAX_PROGRAMS
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    return max(256, _SPLIT_R_SMS_MULT * _hardware.device_sm_count(idx))
 
 
 @triton.jit
@@ -407,20 +387,6 @@ def _interleaved_bias_glu_bwd_balanced_kernel(
         e += 1
 
 
-def _split_r(num_experts: int, n_rows: int, device: torch.device | None = None) -> int:
-    """Power-of-2 row split factor per expert so wide GPUs stay saturated under routing skew without atomics."""
-    if num_experts <= 0 or n_rows < _SPLIT_R_MIN_ROWS_PER_SPLIT:
-        return 1
-    max_by_experts = max(1, _max_split_programs(device) // num_experts)
-    # Assume hot experts carry up to ~4x mean load when sizing splits.
-    skew_splits = (4 * n_rows) // max(num_experts * _SPLIT_R_MIN_ROWS_PER_SPLIT, 1)
-    target = max(1, min(_SPLIT_R_CAP, max_by_experts, skew_splits))
-    split = 1
-    while split * 2 <= target:
-        split *= 2
-    return split
-
-
 class _FusedInterleavedBiasGptOssGLU(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -442,7 +408,7 @@ class _FusedInterleavedBiasGptOssGLU(torch.autograd.Function):
         has_bias = bias_c is not None
         same_bias_dtype = has_bias and bias_c.dtype == gate_up.dtype
         if n_rows > 0:
-            split_r = _split_r(num_experts, n_rows, gate_up.device)
+            split_r = _moe_permute._bias_split_r(num_experts, n_rows, gate_up.device)
             bias_arg = bias_c if has_bias else gate_up
             grid = (num_experts * split_r, triton.cdiv(width, _FWD_BLOCK_M))
             launch_triton_fast(
@@ -467,7 +433,7 @@ class _FusedInterleavedBiasGptOssGLU(torch.autograd.Function):
                     _FWD_BLOCK_M,
                 ),
                 device_index=gate_up.device.index,
-                kwargs=_FWD_KWARGS,
+                kwargs={"num_warps": _FWD_NUM_WARPS},
             )
         ctx.save_for_backward(gate_up, bias_c, offs_c)
         ctx.alpha = alpha
@@ -488,7 +454,7 @@ class _FusedInterleavedBiasGptOssGLU(torch.autograd.Function):
             return d_gate_up, grad_bias, None, None, None, None
 
         grad_out = grad_out.contiguous()
-        split_r = _split_r(num_experts, n_rows, gate_up.device)
+        split_r = _moe_permute._bias_split_r(num_experts, n_rows, gate_up.device)
         # Always allocate the partial bias buffer in fp32 so dbias_ptr keeps one pointer dtype across all split_r
         # values, avoiding mid-run Triton recompilation / CUDA lazy loads when EP receive sizes cross split boundaries.
         db_buf = (
@@ -538,7 +504,7 @@ class _FusedInterleavedBiasGptOssGLU(torch.autograd.Function):
                 _BWD_BLOCK_M,
             ),
             device_index=gate_up.device.index,
-            kwargs=_BWD_KWARGS,
+            kwargs={"num_warps": _BWD_NUM_WARPS},
         )
         if not need_bias_grad:
             grad_bias = None
@@ -580,7 +546,7 @@ class _BalancedInterleavedBiasGptOssGLU(torch.autograd.Function):
                 min_rows=_BALANCED_GLU_MIN_ROWS,
             )
             bias_arg = bias_c if has_bias else gate_up
-            _moe_permute._launch_balanced(
+            launch_triton_fast(
                 _interleaved_bias_glu_fwd_balanced_kernel,
                 (num_row_tiles, n_col_tiles),
                 (
@@ -612,7 +578,7 @@ class _BalancedInterleavedBiasGptOssGLU(torch.autograd.Function):
                     fwd_block_m,
                 ),
                 device_index=gate_up.device.index,
-                kwargs=_moe_permute._WARPS_KWARGS.get(fwd_warps) or {"num_warps": fwd_warps},
+                kwargs={"num_warps": fwd_warps},
             )
         ctx.save_for_backward(gate_up, bias_c, offs_c)
         ctx.alpha = alpha
@@ -649,7 +615,7 @@ class _BalancedInterleavedBiasGptOssGLU(torch.autograd.Function):
         )
         bias_arg = bias if has_bias else gate_up
         same_bias_dtype = has_bias and bias.dtype == gate_up.dtype
-        _moe_permute._launch_balanced(
+        launch_triton_fast(
             _interleaved_bias_glu_bwd_balanced_kernel,
             (num_row_tiles, n_col_tiles),
             (
@@ -690,7 +656,7 @@ class _BalancedInterleavedBiasGptOssGLU(torch.autograd.Function):
                 bwd_block_m,
             ),
             device_index=gate_up.device.index,
-            kwargs=_moe_permute._WARPS_KWARGS.get(bwd_warps) or {"num_warps": bwd_warps},
+            kwargs={"num_warps": bwd_warps},
         )
         grad_bias = (
             _moe_permute.reduce_dbias_mid_tail(db_buf, offs, num_row_tiles, chunk, bias.dtype)

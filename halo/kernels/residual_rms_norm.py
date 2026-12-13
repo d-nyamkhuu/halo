@@ -9,17 +9,7 @@ import triton.language as tl
 
 import halo.hardware as _hardware
 from halo.env import env_flag
-
-try:
-    from halo.kernels.triton_fast_launch import launch_triton_fast
-except ImportError:
-
-    def launch_triton_fast(jit_fn, grid, _cache_key, args, *, device_index, kwargs=None):
-        jit_fn[grid](*args, **(kwargs or {}))
-
-
-_FP_NO_FUSION = {"enable_fp_fusion": False}
-_BWD_KWARGS = {"num_warps": 8, "enable_fp_fusion": False}
+from halo.kernels.triton_fast_launch import launch_triton_fast
 
 
 def residual_rms_norm_enabled() -> bool:
@@ -109,7 +99,7 @@ class _AddRMSNorm(torch.autograd.Function):
                 (residual_c.dtype, delta_c.dtype, weight_c.dtype, width, eps),
                 (residual_c, delta_c, weight_c, s, y, rstd, width, eps, block),
                 device_index=residual_c.device.index,
-                kwargs=_FP_NO_FUSION,
+                kwargs={"enable_fp_fusion": False},
             )
         ctx.save_for_backward(s, weight_c, rstd)
         return y, s
@@ -169,7 +159,7 @@ class _AddRMSNorm(torch.autograd.Function):
                 needs_w,
             ),
             device_index=dev,
-            kwargs=_BWD_KWARGS,
+            kwargs={"num_warps": 8, "enable_fp_fusion": False},
         )
         dw = dw_part.sum(dim=0).to(weight.dtype) if needs_w else None
         return (dx if needs_r else None), (dx if needs_d else None), dw, None

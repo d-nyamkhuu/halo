@@ -10,23 +10,11 @@ import triton
 import triton.language as tl
 
 from halo.env import env_flag
+from halo.kernels.triton_fast_launch import launch_triton_fast
 from halo.log import report_backend
-
-try:
-    from halo.kernels.triton_fast_launch import launch_triton_fast
-except ImportError:
-
-    def launch_triton_fast(jit_fn, grid, _cache_key, args, *, device_index, kwargs=None):
-        jit_fn[grid](*args, **(kwargs or {}))
-
 
 _MAX_FUSED_EXPERTS = 256
 _MAX_FUSED_TOPK = 16
-_WARP_KWARGS = {2: {"num_warps": 2}, 4: {"num_warps": 4}}
-
-
-def _report_router_backend(choice: str) -> None:
-    report_backend("router", choice)
 
 
 def fused_router_enabled() -> bool:
@@ -308,7 +296,7 @@ class _FusedSigmoidTopKRouter(torch.autograd.Function):
                     norm_topk_prob,
                 ),
                 device_index=logits_c.device.index,
-                kwargs=_WARP_KWARGS[num_warps],
+                kwargs={"num_warps": num_warps},
             )
         ctx.save_for_backward(sel_scores, indices)
         ctx.num_experts = num_experts
@@ -354,7 +342,7 @@ class _FusedSigmoidTopKRouter(torch.autograd.Function):
                     ctx.norm_topk_prob,
                 ),
                 device_index=gw_c.device.index,
-                kwargs=_WARP_KWARGS[num_warps],
+                kwargs={"num_warps": num_warps},
             )
         return grad_logits, None, None, None, None, None, None, None
 
@@ -376,7 +364,7 @@ class _FusedSoftmaxTopKRouter(torch.autograd.Function):
                 (logits_c.dtype, num_experts, top_k),
                 (logits_c, indices, weights, n_rows, logits_c.stride(0), num_experts, e_pad, top_k, k_pad),
                 device_index=logits_c.device.index,
-                kwargs=_WARP_KWARGS[num_warps],
+                kwargs={"num_warps": num_warps},
             )
         ctx.save_for_backward(weights, indices)
         ctx.num_experts = num_experts
@@ -405,7 +393,7 @@ class _FusedSoftmaxTopKRouter(torch.autograd.Function):
                 (gw_c.dtype, ctx.logits_dtype, num_experts, ctx.top_k),
                 (gw_c, weights, indices, grad_logits, n_rows, gw_c.stride(0), num_experts, e_pad, ctx.top_k, k_pad),
                 device_index=gw_c.device.index,
-                kwargs=_WARP_KWARGS[num_warps],
+                kwargs={"num_warps": num_warps},
             )
         return grad_logits, None
 
@@ -422,7 +410,7 @@ def fused_sigmoid_topk_router(
     routed_scaling_factor: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused sigmoid + non-differentiable bias + (group-limited) top-k + unbiased renorm + scale."""
-    _report_router_backend("fused_sigmoid")
+    report_backend("router", "fused_sigmoid")
     return _FusedSigmoidTopKRouter.apply(
         logits, bias, top_k, n_group, topk_group, norm_topk_prob, norm_eps, routed_scaling_factor
     )
@@ -430,7 +418,7 @@ def fused_sigmoid_topk_router(
 
 def fused_softmax_topk_router(logits: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused top-k on raw logits + softmax over selected logits."""
-    _report_router_backend("fused_softmax")
+    report_backend("router", "fused_softmax")
     return _FusedSoftmaxTopKRouter.apply(logits, top_k)
 
 

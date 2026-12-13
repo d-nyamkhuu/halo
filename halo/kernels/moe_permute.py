@@ -4,7 +4,6 @@ reduce through ``inv_map`` in fp32 instead of the bf16 CAS-loop ``index_add_`` t
 from __future__ import annotations
 
 import functools
-from typing import Any
 
 import torch
 import triton
@@ -13,27 +12,18 @@ import triton.language as tl
 import halo.hardware as _hardware
 from halo.env import env_flag
 from halo.kernels.histogram import sync_free_bincount
-
-try:
-    from halo.kernels.triton_fast_launch import launch_triton_fast
-except ImportError:
-
-    def launch_triton_fast(jit_fn, grid, _cache_key, args, *, device_index, kwargs=None):
-        jit_fn[grid](*args, **(kwargs or {}))
-
+from halo.kernels.triton_fast_launch import launch_triton_fast
 
 _BLOCK_H = 1024
 _UNPERMUTE_ROWS_PER_CTA = 4
 _SEG_BWD_BLOCK_H = 1024
 _SEG_BWD_NUM_WARPS = 8
-_SEG_BWD_KWARGS = {"num_warps": _SEG_BWD_NUM_WARPS}
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
 _SMALL_INDEX_ROWS = 16
 # Dynamic row-split bounds for per-expert bias reduction: saturates wide GPUs and breaks routing
 # skew without atomics while keeping the fp32 partial buffer small (<=1024 rows).
 _BIAS_SUM_BLOCK_COLS = 256
 _BIAS_SUM_NUM_WARPS = 4
-_BIAS_SUM_KWARGS = {"num_warps": _BIAS_SUM_NUM_WARPS}
 _BIAS_SPLIT_R_MIN_ROWS = 64
 _BIAS_SPLIT_R_MAX_PROGRAMS = 1024
 _BIAS_SPLIT_R_SMS_MULT = 8
@@ -53,25 +43,6 @@ def unpermute_bwd_balanced_enabled() -> bool:
 _BALANCED_MIN_ROWS = 32
 _BALANCED_SM_MULT = 8
 _REDUCE_DBIAS_BLOCK_W = 256
-_REDUCE_DBIAS_KWARGS = {"num_warps": 4}
-_WARPS_KWARGS: dict[int, dict[str, int]] = {w: {"num_warps": w} for w in (2, 4, 8)}
-
-try:
-    from halo.kernels.triton_fast_launch import launch_triton_fast as _launch_balanced
-except ImportError:
-
-    def _launch_balanced(
-        jit_fn: Any,
-        grid: tuple[int, ...],
-        _cache_key: tuple[Any, ...],
-        args: tuple[Any, ...],
-        *,
-        device_index: int | None,
-        kwargs: dict[str, Any] | None = None,
-    ) -> None:
-        """Fallback launcher when ``halo.kernels.triton_fast_launch`` is unavailable."""
-        del _cache_key, device_index
-        jit_fn[grid](*args, **(kwargs or {}))
 
 
 # Exact (major, minor) -> (block_h, num_warps, sm_mult, isolate_l2_col_waves) for balanced unpermute backward.
@@ -357,7 +328,7 @@ def reduce_dbias_mid_tail(
     width = db_part.shape[1]
     out = torch.empty((num_experts, width), device=db_part.device, dtype=bias_dtype)
     if num_experts > 0 and width > 0:
-        _launch_balanced(
+        launch_triton_fast(
             _reduce_dbias_mid_tail_kernel,
             (num_experts, triton.cdiv(width, _REDUCE_DBIAS_BLOCK_W)),
             (db_part.dtype, offs.dtype, out.dtype, width),
@@ -372,7 +343,7 @@ def reduce_dbias_mid_tail(
                 _REDUCE_DBIAS_BLOCK_W,
             ),
             device_index=db_part.device.index,
-            kwargs=_REDUCE_DBIAS_KWARGS,
+            kwargs={"num_warps": 4},
         )
     return out
 
@@ -536,13 +507,13 @@ def _run_balanced_unpermute_bwd(
         block_h,
         num_warps,
     )
-    launch_kwargs = _WARPS_KWARGS.get(num_warps) or {"num_warps": num_warps}
+    launch_kwargs = {"num_warps": num_warps}
     dev_idx = grad_out.device.index
     grad_out_stride = grad_out.stride(0)
     weight_grad_int = int(weight_grad)
     col_waves = [(c, 1) for c in range(n_col_tiles)] if use_l2_waves else [(0, n_col_tiles)]
     for col_off, col_w in col_waves:
-        _launch_balanced(
+        launch_triton_fast(
             _weighted_unpermute_bwd_balanced_kernel,
             (num_row_tiles, col_w),
             cache_key,
@@ -724,7 +695,7 @@ def _reduce_sorted_bias_grad(grad_out: torch.Tensor, ends: torch.Tensor, bias_dt
                 _BIAS_SUM_BLOCK_COLS,
             ),
             device_index=grad_out.device.index,
-            kwargs=_BIAS_SUM_KWARGS,
+            kwargs={"num_warps": _BIAS_SUM_NUM_WARPS},
         )
         if split_r == 1:
             return partial.to(bias_dtype)
@@ -854,7 +825,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                     _SEG_BWD_BLOCK_H,
                 ),
                 device_index=grad_out.device.index,
-                kwargs=_SEG_BWD_KWARGS,
+                kwargs={"num_warps": _SEG_BWD_NUM_WARPS},
             )
             grad_weights = (
                 (grad_w_part.squeeze(1) if n_col_tiles == 1 else grad_w_part.sum(dim=1))
