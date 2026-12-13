@@ -105,3 +105,7 @@ def test_kill_switch_restores_sliced_targets_and_skips_warm(spy, monkeypatch):
     assert targets[-1].storage_offset() == 13 and targets[-1].stride() == (20, 1)
     _stub()._warm_trl_logprob_kernels()
     assert len(targets) == 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
