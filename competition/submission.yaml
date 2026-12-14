@@ -9,7 +9,7 @@ title: "Packed varlen offline GRPO, QuACK MoE, skew-balanced unpermute/GLU, SM10
 description: >-
   Accelerates GPT-OSS-20B offline GRPO, SFT, online GRPO, and vLLM weight sync (+11,195/-629 source
   lines across halo/ and scripts/, 0 changes to scripts/benchmarks/): packs 8-row offline GRPO
-  micro-batches into one varlen forward (8x fewer EP8 collectives), warms TRL's log-prob Triton
+  micro-batches into one varlen forward (no compute or EP8 traffic spent on padding), warms TRL's log-prob Triton
   variants at init so no kernel compiles inside training, dispatches expert GEMMs via QuACK 0.6.4
   (CLC 256x256 on SM100/103, dynamic scheduler on SM90), packs gate-up with skew-balanced
   token-tiled unpermute backward and fused bias-GLU, adds SM100 FA4 sliding opt and self-checked
