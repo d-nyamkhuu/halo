@@ -95,7 +95,7 @@ builds_on:
   - "PyTorch CUDA Graphs and vLLM NCCL weight transfer"
   - "gigatoken (0.9.0), PyArrow (24.0.0), Awkward (2.12.0), TRL (1.14.2) _TRL_PACKERS"
   - "TRL (1.14.2) selective_log_softmax / logprob_entropy Triton kernel: warmed at init, not modified"
-writeup: "https://nyamkhuu-halo-optimization-writeups.hf.space/opt-gpt-oss.html"
+writeup: "https://nyamkhuu-halo-optimization-writeups.static.hf.space/opt-gpt-oss.html"
 artifacts:
   - "competition/artifacts/gpt-oss-20b-offline-grpo-ep8/result.json"
   - "competition/artifacts/gpt-oss-20b-offline-grpo-ep8/report.txt"
