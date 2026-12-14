@@ -119,7 +119,7 @@ builds_on:
   - "PyTorch CUDA Graphs and ATen addmm_ / cuBLAS alpha"
   - "vLLM Inkling dynamic short-convolution tap sum (d98eaeac8) and transformers#51355 (message_input recompute concept)"
   - "gigatoken (0.9.0), PyArrow (24.0.0), Awkward (2.12.0), TRL (1.14.2) _TRL_PACKERS"
-writeup: "https://nyamkhuu-halo-optimization-writeups.hf.space/opt-inkling.html"
+writeup: "https://nyamkhuu-halo-optimization-writeups.static.hf.space/opt-inkling.html"
 artifacts:
   - "competition/artifacts/inkling2-mini-sft-lora-1gpu/result.json"
   - "competition/artifacts/inkling2-mini-sft-lora-1gpu/report.txt"
