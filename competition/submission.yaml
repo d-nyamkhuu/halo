@@ -94,7 +94,7 @@ builds_on:
   - "Liger-Kernel (0.8.4): https://github.com/linkedin/Liger-Kernel"
   - "gigatoken (0.9.0), PyArrow (24.0.0), Awkward (2.12.0), TRL (1.14.2) _TRL_PACKERS"
   - "L2-local Mamba-2 scan grid ordering principle from NVIDIA/Megatron-LM#9855 and vllm-project/vllm#69207"
-writeup: "https://nyamkhuu-halo-optimization-writeups.hf.space/opt-nemotron.html"
+writeup: "https://nyamkhuu-halo-optimization-writeups.static.hf.space/opt-nemotron.html"
 artifacts:
   - "competition/artifacts/nemotron-3.5-lightning-offline-grpo-ep8/result.json"
   - "competition/artifacts/nemotron-3.5-lightning-offline-grpo-ep8/report.txt"
